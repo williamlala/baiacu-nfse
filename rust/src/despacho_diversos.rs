@@ -136,6 +136,14 @@ pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Opt
             backup::fazer_acompanhando(texto(a, "destino")?, &lista_de_textos(a, "partes"), avisar)
         })(),
         "backup.em_andamento" => Ok(json!(backup::em_andamento())),
+        "backup.automatico_situacao" => crate::backup_auto::situacao(),
+        "backup.automatico_salvar" => (|| {
+            let cfg: crate::backup_auto::Config = serde_json::from_value(
+                a.get("config").cloned().unwrap_or(Value::Null),
+            )?;
+            crate::backup_auto::salvar(cfg)
+        })(),
+        "backup.automatico" => crate::backup_auto::executar(logico(a, "agora_mesmo"), avisar),
         "backup.examinar" => {
             (|| backup::examinar(texto(a, "origem")?, texto_ou(a, "senha_mestra", "")))()
         }

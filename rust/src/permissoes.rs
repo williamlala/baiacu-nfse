@@ -587,6 +587,8 @@ pub fn checar_metodo(method: &str, args: &Value) -> Res<()> {
         ("cofre.gerar_danfse", "consultar") => "consultar.pdf",
         ("correio.enviar_nfse", "emitir") => "emitir.email",
         ("consulta.cnpj", "prestadores") => "prestadores.consulta",
+        // Configurações › Prestador: quem destravou a edição do cadastro pode completá-lo pelo CNPJ.
+        ("consulta.cnpj", "config") => "config.prestador",
         ("cadastro.save_servico", "emitir") => "emitir.tributos",
         _ => {
             let Some(regra) = catalogo()

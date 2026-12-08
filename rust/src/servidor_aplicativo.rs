@@ -341,6 +341,9 @@ fn permitido(metodo: &str) -> bool {
     matches!(
         metodo,
         "dashboard.resumo"
+            | "dashboard.limite_anual"
+            | "dashboard.limite_parametros"
+            | "dashboard.salvar_limite_parametros"
             | "permissoes.carregar"
             | "permissoes.validar"
             | "permissoes.salvar"
@@ -372,6 +375,7 @@ fn permitido(metodo: &str) -> bool {
             | "cadastro.delete_prestador"
             | "cadastro.active_cert"
             | "cadastro.cert_info"
+            | "cadastro.certificados_vencendo"
             | "cadastro.cert_subject"
             | "cadastro.cert_proprio"
             | "cadastro.cert_da_emissao"
@@ -460,6 +464,7 @@ fn permitido(metodo: &str) -> bool {
             | "correio.testar"
             | "correio.enviar_nfse"
             | "emissao.preview"
+            | "emissao.aliquota_municipal"
             | "emissao.enqueue_pendente"
             | "emissao.arquivar_dps_descartada"
             | "emissao.emitir"

@@ -134,10 +134,134 @@ fn ibge_do_cep(cep: &str) -> String {
 /// O cadastro não existe nesta base (as bases não atualizam juntas: confere na próxima).
 const NAO_ENCONTRADO: &str = "_NaoEncontrado";
 
-/// Formato da BrasilAPI — e da Minha Receita, que é a fonte dela.
+/// Data da Receita (AAAA-MM-DD, com ou sem hora, ou DD/MM/AAAA) como AAAA-MM-DD; '' se não for data.
+fn data_iso(texto: &str) -> String {
+    let t = aparar(texto);
+    let t = t.get(..10).unwrap_or(t);
+    ["%Y-%m-%d", "%d/%m/%Y"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(t, f).ok())
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// S/N/verdadeiro/falso da Receita; `None` quando o valor não diz.
+fn sim_ou_nao(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match aparar(s).to_uppercase().as_str() {
+            "S" | "SIM" | "TRUE" => Some(true),
+            "N" | "NAO" | "NÃO" | "FALSE" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Uma opção pelo Simples ou pelo MEI, como a Receita publica. `conhecida` falso: a fonte não
+/// trouxe a informação (formato sem o campo).
+struct Opcao {
+    conhecida: bool,
+    marcada: Option<bool>,
+    desde: String,
+    ate: String,
+}
+
+impl Opcao {
+    /// Vale hoje? Uma exclusão pode estar agendada: a opção vale até a data dela.
+    fn vigente(&self, hoje: &str) -> bool {
+        let marcada = self.marcada == Some(true)
+            || (self.marcada == Some(false) && !self.ate.is_empty() && self.ate.as_str() > hoje);
+        marcada
+            && (self.desde.is_empty() || self.desde.as_str() <= hoje)
+            && (self.ate.is_empty() || self.ate.as_str() > hoje)
+    }
+
+    fn sigla(&self, hoje: &str) -> &'static str {
+        match (self.conhecida, self.vigente(hoje)) {
+            (false, _) => "",
+            (true, true) => "S",
+            (true, false) => "N",
+        }
+    }
+}
+
+/// Acrescenta o regime do Simples Nacional na resposta. `opSimpNac` da NFS-e: 2 (MEI), 3 (ME/EPP
+/// optante), 1 (não optante) ou '' quando a fonte não informou.
+fn com_regime(mut v: Value, simples: Opcao, mei: Opcao, extras: &[(&str, String)]) -> Value {
+    let hoje = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let op = if mei.conhecida && mei.vigente(&hoje) {
+        "2"
+    } else if simples.conhecida && simples.vigente(&hoje) {
+        "3"
+    } else if simples.conhecida {
+        "1"
+    } else {
+        ""
+    };
+    if let Some(m) = v.as_object_mut() {
+        let mut por = |k: &str, valor: String| {
+            m.insert(k.to_string(), Value::String(valor));
+        };
+        por("opSimpNac", op.to_string());
+        por("simples", simples.sigla(&hoje).to_string());
+        por("simples_desde", simples.desde);
+        por("simples_ate", simples.ate);
+        por("mei", mei.sigla(&hoje).to_string());
+        por("mei_desde", mei.desde);
+        por("mei_ate", mei.ate);
+        for (k, valor) in extras {
+            por(k, valor.clone());
+        }
+    }
+    v
+}
+
+/// Formato da BrasilAPI — e da Minha Receita, que é a fonte dela. Sem registro no arquivo do
+/// Simples, as duas devolvem `null` na opção: a empresa não é optante.
 fn de_brasilapi(d: &Value) -> Res<Value> {
+    let opcao = |chave: &str, desde: &str, ate: &str| Opcao {
+        conhecida: d.get(chave).is_some(),
+        marcada: sim_ou_nao(d.get(chave)),
+        desde: data_iso(&campo(d, desde)),
+        ate: data_iso(&campo(d, ate)),
+    };
+    let simples = opcao(
+        "opcao_pelo_simples",
+        "data_opcao_pelo_simples",
+        "data_exclusao_do_simples",
+    );
+    let mei = opcao(
+        "opcao_pelo_mei",
+        "data_opcao_pelo_mei",
+        "data_exclusao_do_mei",
+    );
+    // Forma de tributação mais recente (Lucro Presumido, Lucro Real…), quando a base traz.
+    let tributacao = d
+        .get("regime_tributario")
+        .and_then(Value::as_array)
+        .and_then(|lista| lista.iter().max_by_key(|r| r.get("ano").and_then(Value::as_i64)))
+        .map(|r| {
+            let forma = campo(r, "forma_de_tributacao");
+            let ano = campo(r, "ano");
+            if forma.is_empty() || ano.is_empty() { forma } else { format!("{forma} em {ano}") }
+        })
+        .unwrap_or_default();
+    let extras = [
+        ("nome_fantasia", campo(d, "nome_fantasia")),
+        ("situacao", campo(d, "descricao_situacao_cadastral")),
+        ("porte", campo(d, "porte")),
+        ("inicio_atividade", data_iso(&campo(d, "data_inicio_atividade"))),
+        ("natureza_juridica", campo(d, "natureza_juridica")),
+        ("tributacao", tributacao),
+        ("atualizado_em", String::new()),
+    ];
+    Ok(com_regime(dados_brasilapi(d), simples, mei, &extras))
+}
+
+fn dados_brasilapi(d: &Value) -> Value {
     let ibge = only_digits(&campo(d, "codigo_municipio_ibge"));
-    Ok(objeto(&[
+    objeto(&[
         (
             "xNome",
             ou(campo(d, "razao_social"), campo(d, "nome_fantasia")),
@@ -162,7 +286,7 @@ fn de_brasilapi(d: &Value) -> Res<Value> {
                 String::new()
             },
         ),
-    ]))
+    ])
 }
 
 fn de_receitaws(d: &Value) -> Res<Value> {
@@ -170,8 +294,35 @@ fn de_receitaws(d: &Value) -> Res<Value> {
         // A ReceitaWS responde 200 também para "CNPJ inválido"/"não encontrado".
         return Err(Erro::novo(NAO_ENCONTRADO, campo(d, "message")));
     }
+    // "simples" e "simei": {optante, data_opcao, data_exclusao, ultima_atualizacao}.
+    let opcao = |chave: &str| {
+        let o = d.get(chave).filter(|o| o.is_object());
+        Opcao {
+            conhecida: o.is_some(),
+            marcada: o.and_then(|o| sim_ou_nao(o.get("optante"))),
+            desde: o.map(|o| data_iso(&campo(o, "data_opcao"))).unwrap_or_default(),
+            ate: o.map(|o| data_iso(&campo(o, "data_exclusao"))).unwrap_or_default(),
+        }
+    };
+    let atualizado = d
+        .get("simples")
+        .map(|o| data_iso(&campo(o, "ultima_atualizacao")))
+        .unwrap_or_default();
+    let extras = [
+        ("nome_fantasia", campo(d, "fantasia")),
+        ("situacao", campo(d, "situacao")),
+        ("porte", campo(d, "porte")),
+        ("inicio_atividade", data_iso(&campo(d, "abertura"))),
+        ("natureza_juridica", campo(d, "natureza_juridica")),
+        ("tributacao", String::new()),
+        ("atualizado_em", atualizado),
+    ];
+    Ok(com_regime(dados_receitaws(d), opcao("simples"), opcao("simei"), &extras))
+}
+
+fn dados_receitaws(d: &Value) -> Value {
     let fone = campo(d, "telefone");
-    Ok(objeto(&[
+    objeto(&[
         ("xNome", ou(campo(d, "nome"), campo(d, "fantasia"))),
         ("CEP", only_digits(&campo(d, "cep"))),
         ("xLgr", campo(d, "logradouro")),
@@ -183,28 +334,41 @@ fn de_receitaws(d: &Value) -> Res<Value> {
         ("fone", only_digits(fone.split('/').next().unwrap_or(""))),
         ("email", campo(d, "email")),
         ("cMun", String::new()),
-    ]))
+    ])
 }
 
-type Conversor = fn(&Value) -> Res<Value>;
+/// Formato da resposta de uma fonte de CNPJ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatoCnpj {
+    /// BrasilAPI e Minha Receita.
+    BrasilApi,
+    ReceitaWs,
+}
 
-const FONTES_CNPJ: [(&str, &str, Conversor); 3] = [
+/// Fontes da consulta de CNPJ, na ordem em que são tentadas: (nome, endereço, formato).
+pub const FONTES_CNPJ: [(&str, &str, FormatoCnpj); 3] = [
     (
         "BrasilAPI",
         "https://brasilapi.com.br/api/cnpj/v1/",
-        de_brasilapi,
+        FormatoCnpj::BrasilApi,
     ),
-    ("Minha Receita", "https://minhareceita.org/", de_brasilapi),
+    ("Minha Receita", "https://minhareceita.org/", FormatoCnpj::BrasilApi),
     (
         "ReceitaWS",
         "https://receitaws.com.br/v1/cnpj/",
-        de_receitaws,
+        FormatoCnpj::ReceitaWs,
     ),
 ];
 
 /// Dados cadastrais do CNPJ. Se um serviço estiver fora do ar, tenta o seguinte; só falha quando
-/// nenhum responde.
+/// nenhum responde. Além do endereço e dos contatos, traz o regime do Simples Nacional (`opSimpNac`,
+/// `simples`, `mei` e as datas), o porte, a situação e o início da atividade.
 pub fn consultar_cnpj(cnpj: &str) -> Res<Value> {
+    consultar_cnpj_em(cnpj, &FONTES_CNPJ)
+}
+
+/// A consulta de CNPJ numa lista de fontes escolhida (os testes usam servidores locais).
+pub fn consultar_cnpj_em(cnpj: &str, fontes: &[(&str, &str, FormatoCnpj)]) -> Res<Value> {
     // CNPJ pode ser ALFANUMÉRICO: ficam os dígitos e as letras de A a Z.
     let cnpj: String = cnpj
         .to_uppercase()
@@ -216,14 +380,18 @@ pub fn consultar_cnpj(cnpj: &str) -> Res<Value> {
     }
     let mut falhas: Vec<String> = Vec::new();
     let mut nao_encontrado = false;
-    for (nome, url, converter) in FONTES_CNPJ {
+    for &(nome, url, formato) in fontes {
         let tentativa = (|| -> Res<Value> {
             let r = get(&format!("{url}{cnpj}"))?;
             if r.status == 400 || r.status == 404 {
                 return Err(Erro::novo(NAO_ENCONTRADO, ""));
             }
             conferir(&r)?;
-            converter(&json_de(&r)?)
+            let d = json_de(&r)?;
+            match formato {
+                FormatoCnpj::BrasilApi => de_brasilapi(&d),
+                FormatoCnpj::ReceitaWs => de_receitaws(&d),
+            }
         })();
         let mut out = match tentativa {
             Ok(v) => v,
@@ -252,6 +420,9 @@ pub fn consultar_cnpj(cnpj: &str) -> Res<Value> {
             if let Some(m) = out.as_object_mut() {
                 m.insert("cMun".into(), Value::String(ibge));
             }
+        }
+        if let Some(m) = out.as_object_mut() {
+            m.insert("fonte".into(), Value::String(nome.to_string()));
         }
         return Ok(out);
     }

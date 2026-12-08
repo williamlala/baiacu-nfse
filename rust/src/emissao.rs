@@ -491,6 +491,12 @@ pub fn preview_emissao_com(
         "resumo": crate::resumo_dps::resumo(&montada.xml)?,
         "xml": String::from_utf8_lossy(&montada.bonito),
         "validation_issues": varredura.get("issues_count").cloned().unwrap_or(json!(0)),
+        // O que perguntar ao ADN sobre a alíquota do município (a tela consulta depois, sem
+        // segurar a prévia). O certificado é o que a emissão usaria.
+        "aliquota_consulta": crate::parametros_municipais::consulta_da_dps(
+            &montada.xml,
+            &cadastro::cert_da_emissao(prestador, form).unwrap_or_default(),
+        ),
         "avisos_tributacao": avisos_tributacao(
             form,
             rtc_exigido,
@@ -3051,20 +3057,31 @@ pub fn montar_cancelamento(
     Ok((xml::para_bytes(&raiz, true), id))
 }
 
-fn pasta_dos_esquemas() -> Res<(PathBuf, String)> {
+/// XSD e versão do evento conforme o leiaute que a SEFIN aceita no ambiente da nota: na
+/// homologação, desde 08/12/2026, o leiaute novo (versão 1.02); em produção, o em vigor (1.01).
+/// Devolve (pasta, versão no nome dos arquivos, atributo `versao` do evento).
+fn esquemas_do_evento(tp_amb: &str) -> Res<(PathBuf, String, String)> {
     let cfg = Ini::de_arquivo(&caminhos::recurso(&["configs"]).join("paths.ini"), false)?;
-    let base = cfg.val("schemas", "dir", "schemas");
-    let versao = cfg.val("schemas", "versao", "1.01");
-    Ok((
-        caminhos::normalizar(&caminhos::absoluto(&base)).join(&versao),
-        versao,
-    ))
+    let base = caminhos::normalizar(&caminhos::absoluto(&cfg.val("schemas", "dir", "schemas")));
+    let arquivos = cfg.val("schemas", "versao", "1.01");
+    if crate::leiaute::aceito_pela_sefin(tp_amb) {
+        let versao = crate::leiaute::versao_dps_do_novo();
+        let versao = if versao.is_empty() { arquivos.clone() } else { versao };
+        return Ok((base.join(crate::leiaute::versao_do_novo()?), arquivos, versao));
+    }
+    Ok((base.join(&arquivos), arquivos.clone(), arquivos))
 }
 
-fn validar_evento(xml_bytes: &[u8]) -> Res<()> {
-    let (pasta, versao) = pasta_dos_esquemas()?;
+/// O atributo `versao` do pedido de registro de evento no ambiente da nota.
+pub fn versao_do_evento(tp_amb: &str) -> Res<String> {
+    Ok(esquemas_do_evento(tp_amb)?.2)
+}
+
+/// Confere o pedido de registro de evento contra o XSD do leiaute do ambiente da nota.
+pub fn validar_evento(xml_bytes: &[u8], tp_amb: &str) -> Res<()> {
+    let (pasta, arquivos, _) = esquemas_do_evento(tp_amb)?;
     let apontamentos = crate::xsd::validar(
-        &pasta.join(format!("pedRegEvento_v{versao}.xsd")),
+        &pasta.join(format!("pedRegEvento_v{arquivos}.xsd")),
         xml_bytes,
     )?;
     let msgs: Vec<&str> = apontamentos
@@ -3107,7 +3124,7 @@ pub fn cancelar_nfse(
         ));
     }
     let (ns_nfse, _) = namespaces()?;
-    let (_, versao) = pasta_dos_esquemas()?;
+    let versao = versao_do_evento(&tp_amb)?;
     let ver_aplic = banco::load_ini(&cadastro::config_prestador_file(prestador), false)?.val(
         "dps",
         "verAplic",
@@ -3126,7 +3143,7 @@ pub fn cancelar_nfse(
         &versao,
         &config_dps::agora_iso(),
     )?;
-    validar_evento(&xml_bytes)?;
+    validar_evento(&xml_bytes, &tp_amb)?;
     let Some(material) = material_do_certificado(prestador, "")? else {
         return Err(Erro::valor(SEM_CERTIFICADO));
     };

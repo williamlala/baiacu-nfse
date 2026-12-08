@@ -16,6 +16,8 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -40,6 +42,62 @@ static PASTA_RECUPERADA: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Impede duas gravações simultâneas, inclusive chamadas de API concorrentes.
 pub fn em_andamento() -> bool {
     TRAVA_BACKUP.try_lock().is_err()
+}
+
+/// Backups (manual ou automático) em curso neste processo. Enquanto um deles fotografa os
+/// bancos, as outras operações esperam por ele em vez de falhar (`despacho::com_acesso`).
+static BACKUPS_EM_CURSO: AtomicUsize = AtomicUsize::new(0);
+
+/// Quanto uma operação espera o backup em curso soltar os bancos antes de desistir.
+const ESPERA_DO_BACKUP: Duration = Duration::from_secs(120);
+
+pub(crate) const MSG_AINDA_EM_BACKUP: &str =
+    "Um backup está em andamento. Tente de novo em instantes.";
+
+/// Os métodos que fotografam os bancos (pegam a base com exclusividade).
+pub(crate) fn e_backup(metodo: &str) -> bool {
+    matches!(metodo, "backup.fazer" | "backup.automatico")
+}
+
+/// Avisa que há um backup em curso enquanto a marca existir.
+pub(crate) struct MarcaBackup(());
+
+impl Drop for MarcaBackup {
+    fn drop(&mut self) {
+        BACKUPS_EM_CURSO.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn marcar() -> MarcaBackup {
+    BACKUPS_EM_CURSO.fetch_add(1, Ordering::SeqCst);
+    MarcaBackup(())
+}
+
+pub(crate) fn ativo() -> bool {
+    BACKUPS_EM_CURSO.load(Ordering::SeqCst) > 0
+}
+
+/// Com um backup em curso e o prazo de espera ainda aberto, dá um tempo e devolve true (tente
+/// de novo). Sem backup, ou com o prazo vencido, devolve false na hora.
+pub(crate) fn esperar_backup(desde: Instant) -> bool {
+    if !ativo() || desde.elapsed() >= ESPERA_DO_BACKUP {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    true
+}
+
+/// Quanto o backup espera as operações que já estavam em curso soltarem os bancos. Passado
+/// isso, a base está presa por outro processo (o Baiacu Server, por exemplo).
+const ESPERA_DAS_OPERACOES: Duration = Duration::from_secs(15);
+
+/// O backup ainda pode esperar as operações em curso terminarem: dá um tempo e devolve true.
+pub(crate) fn esperar_operacoes(desde: Instant) -> bool {
+    if desde.elapsed() >= ESPERA_DAS_OPERACOES {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    true
 }
 
 struct CopiaAcompanhada<'a, W> {
@@ -76,6 +134,13 @@ const AAD: &[u8] = b"nfse-backup-chave-notas-v1";
 /// Falha com mensagem pronta para o usuário.
 fn erro(msg: impl Into<String>) -> Erro {
     Erro::novo("BackupErro", msg)
+}
+
+/// O backup não começou porque os bancos estavam ocupados: dá para tentar de novo logo.
+pub(crate) const TIPO_OCUPADO: &str = "BackupOcupado";
+
+fn ocupado(msg: impl Into<String>) -> Erro {
+    Erro::novo(TIPO_OCUPADO, msg)
 }
 
 fn arquivo_de(parte: &str) -> &'static str {
@@ -211,12 +276,18 @@ pub fn fazer(destino: &str, partes: &[String]) -> Res<Value> {
 
 /// Grava, confere e publica o backup, avisando o progresso real de cópia e verificação.
 pub fn fazer_acompanhando(destino: &str, partes: &[String], avisar: &dyn Fn(&Value)) -> Res<Value> {
-    let captura = ACESSO.try_write()
-        .map_err(|_| erro("Há operações em andamento. Aguarde para fazer o backup."))?;
+    let inicio = Instant::now();
+    let captura = loop {
+        match ACESSO.try_write() {
+            Ok(captura) => break captura,
+            Err(std::sync::TryLockError::WouldBlock) if esperar_operacoes(inicio) => continue,
+            Err(_) => return Err(ocupado("Há operações em andamento. Aguarde para fazer o backup.")),
+        }
+    };
     verificar_recuperacao()?;
     let _trava = TRAVA_BACKUP
         .try_lock()
-        .map_err(|_| erro("Já existe um backup em andamento."))?;
+        .map_err(|_| ocupado("Já existe um backup em andamento."))?;
     let mut partes = partes_pedidas(partes)?;
     let Some((chave, sal)) = banco::chave_atual() else {
         return Err(Erro::trancado("Só um usuário logado faz backup."));

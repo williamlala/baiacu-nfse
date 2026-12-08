@@ -50,6 +50,15 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
                 logico(a, "assinar"),
             )
         })(),
+        // Alíquota do ISSQN pelos parâmetros do município (ADN), para a prévia.
+        "emissao.aliquota_municipal" => (|| {
+            crate::parametros_municipais::aliquota(
+                texto(a, "prestador")?,
+                texto(a, "ambiente")?,
+                a.get("consulta").unwrap_or(&Value::Null),
+                None,
+            )
+        })(),
         "emissao.aquecer" => {
             crate::validacao::aquecer();
             Ok(Value::Null)

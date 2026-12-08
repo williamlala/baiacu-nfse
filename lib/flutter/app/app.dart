@@ -14,6 +14,7 @@ import '../acesso/acesso.dart';
 import '../diagnostico.dart';
 import '../kit/campo.dart';
 import '../kit/flet.dart';
+import '../kit/tamanhos_arquivo.dart';
 import '../nucleo.dart';
 import '../tema.dart';
 import '../permissoes.dart';
@@ -456,6 +457,161 @@ class App {
     for (final f in List.of(aoMudarCertificados)) {
       f();
     }
+    // Certificado novo pode ter tirado (ou posto) alguém do aviso de vencimento.
+    agendar(const Duration(milliseconds: 400), () => unawaited(conferirCertificados()));
+  }
+
+  // ---- certificados vencendo -------------------------------------------------------- //
+  /// Antecedência do aviso de certificado vencendo, em dias.
+  static const diasAvisoCertificado = 30;
+
+  /// Certificados (próprios e de procuradores, de todos os prestadores que este usuário vê)
+  /// que vencem em até [diasAvisoCertificado] dias ou já venceram, do mais urgente para o
+  /// menos. A faixa da casca e a janela do aviso leem daqui.
+  List<Map<String, dynamic>> certVencendo = const [];
+
+  /// Redesenha só a faixa do aviso (a tela à vista fica como está).
+  final ValueNotifier<int> tiqueCertificados = ValueNotifier(0);
+
+  /// Certificados que o usuário dispensou nesta sessão (arquivo e validade): o aviso só volta
+  /// quando entra um certificado que não está aqui. Renovar um deles não traz o aviso de volta.
+  final Set<String> _certDispensados = {};
+
+  static String _assinaturaCert(Map c) => '${c['cert_name']}|${c['not_after']}';
+
+  bool get avisoCertificado =>
+      certVencendo.any((c) => !_certDispensados.contains(_assinaturaCert(c)));
+
+  void dispensarAvisoCertificado() {
+    _certDispensados.addAll(certVencendo.map(_assinaturaCert));
+    registrar('Aviso de certificado vencendo dispensado nesta sessão.');
+    tiqueCertificados.value++;
+  }
+
+  bool _conferindoCertificados = false;
+  bool _conferirCertificadosDeNovo = false;
+
+  /// Relê os certificados vencendo (ao entrar, quando um certificado muda e de tempos em tempos).
+  /// Um pedido durante a leitura faz outra leitura ao fim dela.
+  Future<void> conferirCertificados() async {
+    if (encerrada) return;
+    if (_conferindoCertificados) {
+      _conferirCertificadosDeNovo = true;
+      return;
+    }
+    _conferindoCertificados = true;
+    _conferirCertificadosDeNovo = false;
+    try {
+      final r = await chamar<List>('cadastro.certificados_vencendo', {
+        'dias': diasAvisoCertificado,
+      });
+      if (encerrada) return;
+      final novos = [for (final c in r) Map<String, dynamic>.from(c as Map)];
+      if ('$novos' == '$certVencendo') return;
+      certVencendo = novos;
+      if (novos.isNotEmpty) {
+        registrar('Certificados vencendo em até $diasAvisoCertificado dias: ${novos.length}.');
+      }
+      tiqueCertificados.value++;
+    } catch (e) {
+      registrar('Conferência dos certificados vencendo: $e', nivel: 'warning');
+    } finally {
+      _conferindoCertificados = false;
+      if (_conferirCertificadosDeNovo && !encerrada) unawaited(conferirCertificados());
+    }
+  }
+
+  /// Abre as Configurações na aba do certificado (registrado pela tela de Configurações).
+  VoidCallback? abrirCertificados;
+
+  // ---- backup automático ------------------------------------------------------------ //
+  /// Último clique, rolagem ou tecla no programa: o backup automático espera o programa parado.
+  DateTime ultimaAtividade = DateTime.now();
+  void marcarAtividade() => ultimaAtividade = DateTime.now();
+
+  /// Quanto tempo sem uso antes de o backup automático começar.
+  static const paradoParaBackup = Duration(minutes: 1);
+
+  /// Sobe quando um backup automático começa ou termina (o cartão dele se redesenha).
+  final ValueNotifier<int> tiqueBackupAutomatico = ValueNotifier(0);
+
+  /// Faz o backup automático se ele venceu e o programa está parado. Com [agoraMesmo] (o botão
+  /// "Fazer agora"), faz na hora. No Modo Cliente os bancos são do servidor: nada a fazer.
+  /// Bancos ocupados por outra operação adiam o backup automático em silêncio (a próxima
+  /// conferência tenta de novo).
+  Future<void> backupAutomatico({bool agoraMesmo = false}) async {
+    if (encerrada || Nucleo.modoCliente || backupEmAndamento) return;
+    bool parado() =>
+        trabalhos == 0 &&
+        DateTime.now().difference(ultimaAtividade) >= paradoParaBackup;
+    if (!agoraMesmo) {
+      if (!parado()) return;
+      try {
+        final s = await chamar<Map>('backup.automatico_situacao');
+        if (s['vencido'] != true) return;
+      } catch (e) {
+        registrar('Backup automático: situação ilegível: $e', nivel: 'warning');
+        return;
+      }
+      if (encerrada || backupEmAndamento || !parado()) return;
+    }
+    backupEmAndamento = true;
+    tiqueBackupAutomatico.value++;
+    // O aviso só aparece quando o backup de fato começa (bancos ocupados não mostram nada).
+    Aviso? h;
+    void andamento(Object? aviso) {
+      if (aviso is! Map || encerrada) return;
+      final msg =
+          'Backup automático: ${aviso['etapa']} — ${aviso['percentual']}%';
+      final atual = h;
+      if (atual == null) {
+        h = toastProgresso(msg);
+      } else {
+        toastAndamento(atual, msg);
+      }
+    }
+
+    void fim(String msg, {bool erro = false}) {
+      final atual = h;
+      if (atual == null) {
+        toast(msg, erro: erro);
+      } else {
+        toastFim(atual, msg, erro: erro);
+      }
+    }
+
+    await emSegundoPlano(() async {
+      try {
+        final r = await chamar<Map>('backup.automatico', {
+          'agora_mesmo': agoraMesmo,
+        }, andamento);
+        if (r['feito'] == true) {
+          final bytes = (r['bytes'] as num?) ?? 0;
+          fim('Backup automático salvo (${tamanhoArquivo(bytes)}): ${r['arquivo']}');
+        } else if (h case final atual?) {
+          expirarAviso(atual);
+        }
+      } on ErroNucleo catch (e) {
+        final ocupado = e.tipo == 'BackupOcupado' || e.tipo == 'BaseEmUso';
+        if (ocupado && !agoraMesmo) {
+          registrar('Backup automático adiado: $e');
+          if (h case final atual?) expirarAviso(atual);
+        } else if (ocupado) {
+          // Nada foi tentado, e o cartão não guarda esta recusa: não manda o usuário para lá.
+          fim('O backup automático não começou: $e', erro: true);
+        } else {
+          fim(
+            'O backup automático falhou: $e Confira em Configurações › Geral › Backup.',
+            erro: true,
+          );
+        }
+      } catch (e) {
+        fim('O backup automático falhou: $e', erro: true);
+      } finally {
+        backupEmAndamento = false;
+        if (!encerrada) tiqueBackupAutomatico.value++;
+      }
+    });
   }
 
   /// Recarrega a página da Consulta (quando ela é a tela à vista).

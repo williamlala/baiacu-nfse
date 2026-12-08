@@ -126,6 +126,33 @@ abstract final class TamanhosDashboard {
   );
   static const repetir = Tamanho(id: 'Dashboard.repetir');
   static const cofre = Tamanho(id: 'Dashboard.cofre');
+
+  /// Engrenagem dos parâmetros, no rodapé do termômetro
+  static const parametrosLimite = Tamanho(
+    largura: 36,
+    altura: 36,
+    id: 'Dashboard.limite.parametros',
+  );
+
+  /// Janela dos parâmetros do limite: data das notas
+  static const campoDataLimite = Tamanho(
+    largura: 220,
+    id: 'Dashboard.limite.campoData',
+  );
+
+  /// Janela dos parâmetros do limite: limite, sublimite e receita de fora do Cofre
+  static const campoValorLimite = Tamanho(
+    largura: 230,
+    id: 'Dashboard.limite.campoValor',
+  );
+
+  /// Janela dos parâmetros do limite: faixas de cor (%)
+  static const campoFaixaLimite = Tamanho(
+    largura: 150,
+    id: 'Dashboard.limite.campoFaixa',
+  );
+  static const salvarParametrosLimite = Tamanho(id: 'Dashboard.limite.salvar');
+  static const cancelarParametrosLimite = Tamanho(id: 'Dashboard.limite.cancelar');
 }
 
 /// Clientes - listagem e pesquisa.
@@ -1303,6 +1330,13 @@ abstract final class TamanhosConfiguracoes {
     id: 'TamanhosConfiguracoes.campoRazaoSocialNome',
   );
 
+  /// Buscar CNPJ (completa os campos vazios do prestador)
+  static const botaoBuscarCNPJ = Tamanho(
+    largura: 40,
+    altura: 40,
+    id: 'TamanhosConfiguracoes.botaoBuscarCNPJ',
+  );
+
   /// Preencher do certificado
   static const botaoPreencherDoCertificado = Tamanho(
     largura: null,
@@ -1895,6 +1929,76 @@ abstract final class TamanhosConfiguracoes {
     id: 'TamanhosConfiguracoes.botaoFazerBackup',
   );
 
+  /// Frequência (backup automático)
+  static const campoFrequenciaBackup = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoFrequenciaBackup',
+  );
+
+  /// O que guardar (backup automático)
+  static const campoPartesBackupAuto = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoPartesBackupAuto',
+  );
+
+  /// Manter (backup automático)
+  static const campoManterBackup = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoManterBackup',
+  );
+
+  /// Horário do backup automático (qualquer ou personalizado)
+  static const campoHorarioBackup = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoHorarioBackup',
+  );
+
+  /// Hora do backup automático com horário personalizado
+  static const campoHoraBackup = Tamanho(
+    largura: 110,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoHoraBackup',
+  );
+
+  /// Dia da semana do backup semanal com horário personalizado
+  static const campoDiaBackup = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoDiaBackup',
+  );
+
+  /// Pasta do backup automático
+  static const rotuloPastaBackupAuto = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.rotuloPastaBackupAuto',
+  );
+
+  /// Escolher pasta… (backup automático)
+  static const botaoPastaBackupAuto = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.botaoPastaBackupAuto',
+  );
+
+  /// Fazer agora (backup automático)
+  static const botaoBackupAgora = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.botaoBackupAgora',
+  );
+
+  /// Situação do backup automático (último e próximo)
+  static const rotuloSituacaoBackupAuto = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.rotuloSituacaoBackupAuto',
+  );
+
   /// Restaurar backup…
   static const botaoRestaurarBackup = Tamanho(
     largura: null,
@@ -2333,6 +2437,13 @@ abstract final class TamanhosEmitir {
     largura: null,
     altura: null,
     id: 'TamanhosEmitir.marcarExibirAssinatura',
+  );
+
+  /// Tentar de novo (alíquota do município, na pré-visualização)
+  static const botaoTentarAliquota = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosEmitir.botaoTentarAliquota',
   );
 
   /// Copiar (XML da pré-visualização)
@@ -3373,6 +3484,72 @@ abstract final class TamanhosNavegacao {
   );
 }
 
+/// Aviso de certificado vencendo: a faixa abaixo da do ambiente e a janela com a lista.
+abstract final class TamanhosAvisoCertificado {
+  /// O certificado de … vence em N dias (…).
+  static const rotuloFaixa = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.rotuloFaixa',
+  );
+
+  /// Ver detalhes (na faixa)
+  static const botaoVer = Tamanho(
+    largura: null,
+    altura: 32,
+    id: 'TamanhosAvisoCertificado.botaoVer',
+  );
+
+  /// Dispensar (o "X" da faixa)
+  static const botaoDispensar = Tamanho(
+    largura: 32,
+    altura: 32,
+    id: 'TamanhosAvisoCertificado.botaoDispensar',
+  );
+
+  /// Nome do prestador (linha da janela)
+  static const rotuloNome = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.rotuloNome',
+  );
+
+  /// Certificado próprio / do procurador · vence em … (linha da janela)
+  static const rotuloSituacao = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.rotuloSituacao',
+  );
+
+  /// Abrir / Trocar e abrir (linha da janela)
+  static const botaoAbrir = Tamanho(
+    largura: 150,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.botaoAbrir',
+  );
+
+  /// Explicação ao pé da janela
+  static const rotuloExplicacao = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.rotuloExplicacao',
+  );
+
+  /// Dispensar nesta sessão (janela)
+  static const botaoDispensarSessao = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.botaoDispensarSessao',
+  );
+
+  /// Fechar (janela)
+  static const botaoFechar = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoCertificado.botaoFechar',
+  );
+}
+
 /// Menu do usuário.
 abstract final class TamanhosMenuUsuario {
   /// Código de autorização (janela de definir/trocar)
@@ -3562,6 +3739,20 @@ abstract final class TamanhosPrestadores {
     largura: 40,
     altura: 40,
     id: 'TamanhosPrestadores.botaoBuscarCNPJ',
+  );
+
+  /// Da Receita: regime, município e telefone que vão junto na criação
+  static const rotuloResumoReceita = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosPrestadores.rotuloResumoReceita',
+  );
+
+  /// Ler certificado
+  static const botaoLerCertificado = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosPrestadores.botaoLerCertificado',
   );
 }
 

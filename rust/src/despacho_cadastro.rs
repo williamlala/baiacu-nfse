@@ -143,6 +143,20 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             }
             js(lista)
         })(),
+        "cadastro.certificados_vencendo" => (|| {
+            let operador = crate::permissoes::operador_atual()?;
+            let mut lista = cadastro::list_prestadores()?;
+            if !operador.is_master() {
+                let permitidos = crate::usuarios::prestadores_permitidos(&operador)?;
+                lista.retain(|p| permitidos.contains(&p.documento));
+            }
+            let dias = a
+                .get("dias")
+                .and_then(Value::as_i64)
+                .unwrap_or(cadastro::DIAS_AVISO_CERTIFICADO)
+                .clamp(1, 365);
+            js(cadastro::certificados_vencendo(&lista, dias)?)
+        })(),
         "cadastro.list_prestadores_para_vincular" => cadastro::list_prestadores().and_then(js),
         "cadastro.ultimo_prestador" => {
             (|| js(cadastro::ultimo_prestador(inteiro(a, "usuario_id")?)?))()
@@ -174,14 +188,31 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             )?)
         })(),
         "cadastro.create_prestador_com_certificado" => (|| {
-            js(cadastro::create_prestador_com_certificado(
+            // "form" (opcional): o cadastro já completado pela consulta do CNPJ.
+            let mut inicial: PrestadorForm = match a.get("form") {
+                Some(f) if f.is_object() => serde_json::from_value(f.clone())?,
+                _ => PrestadorForm::default(),
+            };
+            let nome = texto_ou(a, "xNome", "");
+            if !nome.is_empty() {
+                inicial.xNome = nome.to_string();
+            }
+            js(cadastro::create_prestador_com_certificado_e_dados(
                 texto(a, "documento")?,
-                texto_ou(a, "xNome", ""),
                 texto_ou(a, "tipo_doc", "CNPJ"),
                 texto(a, "caminho")?,
                 texto(a, "senha")?,
                 logico(a, "procurador"),
+                &inicial,
             )?)
+        })(),
+        "cadastro.preencher_prestador" => (|| {
+            let f: PrestadorForm = form(a, "form")?;
+            let dados = a
+                .get("dados")
+                .filter(|d| d.is_object())
+                .ok_or_else(|| Erro::valor("argumento 'dados' ausente"))?;
+            Ok(cadastro::preencher_prestador(&f, dados))
         })(),
 
         // ---- certificado -------------------------------------------------------------- //

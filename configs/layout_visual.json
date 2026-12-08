@@ -510,6 +510,11 @@
     },
     "TamanhosConfiguracoes.rotuloT2:A correlação NBS (Anexo VIII) da Receita difere em parte da planilha publicada; ela só orienta o preenchimento.": {
       "oculto": true
+    },
+    "TamanhosPrestadores.rotuloResumoReceita": {
+      "texto": "Dados da Receita: Regime 3 - ME/EPP (Simples desde 13/01/2011, EMPRESA DE PEQUENO PORTE) · SANTA CRUZ DO SUL/RS · telefone (51) 3717-3888.",
+      "oculto": false,
+      "negrito": true
     }
   }
 }

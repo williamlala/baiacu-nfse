@@ -156,6 +156,7 @@ pub(crate) fn metodo_local(metodo: &str) -> bool {
                 | "consulta.municipios"
                 | "consulta.url_nfse"
                 | "consulta.url_nfse_completa"
+                | "cadastro.preencher_prestador"
                 | "aparencia.validar"
                 | "aparencia.normalizar"
                 | "aparencia.hsv"

@@ -315,6 +315,7 @@ fn operacao_local_cliente(metodo: &str) -> bool {
                 | "consulta.url_nfse_completa"
                 | "cadastro.escolher_prestador_inicial"
                 | "cadastro.prestador_validate"
+                | "cadastro.preencher_prestador"
                 | "cadastro.tomador_validate"
                 | "cadastro.servico_padrao"
                 | "cadastro.calcular_vencimento"

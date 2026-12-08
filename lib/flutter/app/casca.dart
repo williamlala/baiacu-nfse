@@ -5,9 +5,13 @@ library;
 
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../kit/flet.dart';
+import '../kit/formatos.dart' show diaBr;
+import '../kit/tabela.dart' show estiloBotaoDaLinha;
 import '../tema.dart';
 import '../telas/cliente_form.dart' show aquecerMunicipios;
 import '../telas/cofre.dart';
@@ -62,6 +66,8 @@ class _CascaState extends State<Casca> {
     unawaited(lerNivelDoLog());
     _semAnterior = app.semPrestador;
     app.tiqueCasca.addListener(_acessoMudou);
+    HardwareKeyboard.instance.addHandler(_tecla);
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_ponteiro);
     // Com o programa já na tela e parado: o que as listas grandes (catálogos de serviço,
     // municípios) precisam ter pronto é preparado de antemão, aos poucos.
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -90,6 +96,24 @@ class _CascaState extends State<Casca> {
         const Duration(milliseconds: 800),
         () => unawaited(pedirCodigoSeFaltar(app)),
       );
+      // Certificados vencendo (de todos os prestadores que o usuário vê): logo depois de
+      // entrar e, com o programa aberto, a cada 6 h (o prazo corre de um dia para o outro).
+      void certificados() {
+        unawaited(app.conferirCertificados());
+        app.agendar(const Duration(hours: 6), certificados);
+      }
+
+      app.agendar(const Duration(seconds: 3), certificados);
+      // Backup automático: confere de tempos em tempos e só roda vencido e com o programa
+      // parado (no Modo Cliente, não roda: os bancos são do servidor).
+      void backup() {
+        unawaited(app.backupAutomatico());
+        // A cada minuto: o horário marcado sai na hora (a conferência só pergunta ao núcleo
+        // com o programa parado).
+        app.agendar(const Duration(minutes: 1), backup);
+      }
+
+      app.agendar(App.paradoParaBackup + const Duration(seconds: 30), backup);
       if (app.prestador.isEmpty) return;
       app.atualizarLotesPendentes();
       final dono = app.prestador;
@@ -124,7 +148,20 @@ class _CascaState extends State<Casca> {
   @override
   void dispose() {
     app.tiqueCasca.removeListener(_acessoMudou);
+    HardwareKeyboard.instance.removeHandler(_tecla);
+    GestureBinding.instance.pointerRouter.removeGlobalRoute(_ponteiro);
     super.dispose();
+  }
+
+  /// Tecla, clique e rolagem contam como uso do programa (o backup automático espera o
+  /// programa parado). Só observam: nada é consumido.
+  bool _tecla(KeyEvent _) {
+    app.marcarAtividade();
+    return false;
+  }
+
+  void _ponteiro(PointerEvent e) {
+    if (e is PointerDownEvent || e is PointerScrollEvent) app.marcarAtividade();
   }
 
   @override
@@ -243,6 +280,12 @@ class _CascaState extends State<Casca> {
         builder: (context, _, _) =>
             app.prestador.isEmpty ? const SizedBox.shrink() : _faixaAmbiente(),
       ),
+      ValueListenableBuilder<int>(
+        valueListenable: app.tiqueCertificados,
+        builder: (context, _, _) => app.avisoCertificado
+            ? _faixaCertificado()
+            : const SizedBox.shrink(),
+      ),
       Expanded(
         child: lin(
           [
@@ -300,6 +343,213 @@ class _CascaState extends State<Casca> {
       ], idLayout: 'Grupo.casca.lin.3'),
     );
   }
+
+  /// Faixa do aviso de certificado vencendo (ou vencido), abaixo da do ambiente.
+  Widget _faixaCertificado() {
+    final lista = app.certVencendo;
+    final primeiro = lista.first;
+    final texto = lista.length == 1
+        ? 'O certificado de ${_quemCertificado(primeiro)} ${_quandoVence(primeiro)}.'
+        : '${lista.length} certificados precisam de renovação. O primeiro: '
+              '${_quemCertificado(primeiro)}, que ${_quandoVence(primeiro)}.';
+    return SecaoNaTrilha(
+      chave: 'aviso-certificado',
+      nome: 'Aviso de certificado vencendo',
+      child: Ct(
+        padding: const EdgeInsets.fromLTRB(16, 2, 8, 2),
+        cor: corAviso,
+        idLayout: 'Casca.faixaCertificado',
+        child: lin(
+          [
+            Ico(
+              _vencido(primeiro) ? Icons.event_busy : Icons.warning_amber_rounded,
+              cor: Colors.white,
+              idLayout: 'Casca.faixaCertificado.icone',
+            ),
+            Expanded(
+              child: Tx(
+                texto,
+                cor: Colors.white,
+                peso: FontWeight.w600,
+                linhas: 2,
+                corte: TextOverflow.ellipsis,
+                dica: texto,
+                largura: TamanhosAvisoCertificado.rotuloFaixa.largura,
+                altura: TamanhosAvisoCertificado.rotuloFaixa.altura,
+                idLayout: 'TamanhosAvisoCertificado.rotuloFaixa',
+              ),
+            ),
+            Botao.texto(
+              'Ver detalhes',
+              cor: Colors.white,
+              dica: 'Mostra os certificados que vencem em até ${App.diasAvisoCertificado} dias ou já venceram',
+              aoClicar: () => abrirAvisoCertificados(app),
+              largura: TamanhosAvisoCertificado.botaoVer.largura,
+              altura: TamanhosAvisoCertificado.botaoVer.altura,
+              idLayout: 'TamanhosAvisoCertificado.botaoVer',
+            ),
+            BotaoIcone(
+              Icons.close,
+              cor: Colors.white,
+              dica: 'Esconder o aviso até o programa ser aberto de novo',
+              aoClicar: app.dispensarAvisoCertificado,
+              estilo: estiloBotaoDaLinha,
+              largura: TamanhosAvisoCertificado.botaoDispensar.largura,
+              altura: TamanhosAvisoCertificado.botaoDispensar.altura,
+              idLayout: 'TamanhosAvisoCertificado.botaoDispensar',
+            ),
+          ],
+          espaco: 8,
+          idLayout: 'Grupo.casca.faixaCertificado',
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------------------------------- //
+// Aviso de certificado vencendo
+// ------------------------------------------------------------------------------------------- //
+bool _vencido(Map c) => ((c['dias_restantes'] as num?) ?? 0) < 0;
+
+/// "EMPRESA" ou "EMPRESA (procurador FULANO)".
+String _quemCertificado(Map c) {
+  final nome = '${c['nome'] ?? ''}';
+  final procurador = '${c['procurador'] ?? ''}';
+  if (procurador.isEmpty) return nome;
+  final titular = '${c['titular'] ?? ''}'.trim();
+  return '$nome (procurador ${titular.isEmpty ? formatarDocumento(procurador) : titular})';
+}
+
+/// "vence em 12 dias (19/12/2026)", "vence amanhã (…)", "vence hoje (…)", "venceu em 01/12/2026".
+String _quandoVence(Map c) {
+  final dias = ((c['dias_restantes'] as num?) ?? 0).toInt();
+  final data = diaBr(DateTime.tryParse('${c['not_after'] ?? ''}')?.toLocal());
+  final quando = data.isEmpty ? '' : ' ($data)';
+  if (dias < 0) return data.isEmpty ? 'já venceu' : 'venceu em $data';
+  if (dias == 0) return 'vence hoje$quando';
+  if (dias == 1) return 'vence amanhã$quando';
+  return 'vence em $dias dias$quando';
+}
+
+/// Janela com todos os certificados vencendo ou vencidos, cada um com o atalho para o cartão.
+void abrirAvisoCertificados(App app) {
+  app.mostrarDialogo(
+    Dialogo(
+      titulo: (_) => textoTitulo('Certificados vencendo'),
+      largura: 640,
+      conteudo: (context) => col(
+        [
+          // Uma chave por certificado: as linhas repetem o mesmo idLayout.
+          for (final c in app.certVencendo)
+            KeyedSubtree(
+              key: ValueKey('certificado:${c['prestador']}:${c['procurador']}:${c['cert_name']}'),
+              child: _linhaCertificado(context, app, c),
+            ),
+          Tx(
+            'Renove o certificado com a autoridade certificadora e importe o arquivo novo em Configurações › Certificado: o aviso daquele certificado some na hora.',
+            tam: Letra.apoio,
+            cor: Colors.grey.shade700,
+            largura: TamanhosAvisoCertificado.rotuloExplicacao.largura,
+            altura: TamanhosAvisoCertificado.rotuloExplicacao.altura,
+            idLayout: 'TamanhosAvisoCertificado.rotuloExplicacao',
+          ),
+        ],
+        espaco: 12,
+        idLayout: 'Grupo.casca.avisoCertificado',
+      ),
+      acoes: (_) => [
+        Botao.texto(
+          'Esconder até reabrir',
+          dica: 'O aviso volta ao abrir o programa de novo, ou antes, se outro certificado entrar na lista',
+          aoClicar: () {
+            app.fecharDialogo();
+            app.dispensarAvisoCertificado();
+          },
+          largura: TamanhosAvisoCertificado.botaoDispensarSessao.largura,
+          altura: TamanhosAvisoCertificado.botaoDispensarSessao.altura,
+          idLayout: 'TamanhosAvisoCertificado.botaoDispensarSessao',
+        ),
+        Botao(
+          'Fechar',
+          aoClicar: app.fecharDialogo,
+          largura: TamanhosAvisoCertificado.botaoFechar.largura,
+          altura: TamanhosAvisoCertificado.botaoFechar.altura,
+          idLayout: 'TamanhosAvisoCertificado.botaoFechar',
+        ),
+      ],
+      idLayout: 'Janela.casca.avisoCertificado',
+    ),
+  );
+}
+
+Widget _linhaCertificado(BuildContext context, App app, Map<String, dynamic> c) {
+  final doc = '${c['prestador'] ?? ''}';
+  final nome = '${c['nome'] ?? ''}';
+  final atual = doc == app.prestador;
+  final vencido = _vencido(c);
+  final cor = vencido ? Theme.of(context).colorScheme.error : corAviso;
+  final procurador = '${c['procurador'] ?? ''}';
+  final titular = '${c['titular'] ?? ''}'.trim();
+  final tipo = procurador.isEmpty
+      ? 'Certificado próprio'
+      : 'Procurador: ${titular.isEmpty ? formatarDocumento(procurador) : titular}';
+  final situacao = '$tipo · ${_quandoVence(c)}';
+  return lin(
+    [
+      Ico(
+        vencido ? Icons.event_busy : Icons.warning_amber_rounded,
+        cor: cor,
+        idLayout: 'Casca.avisoCertificado.icone',
+      ),
+      Expanded(
+        child: col(
+          [
+            Tx(
+              nome,
+              peso: FontWeight.w600,
+              linhas: 1,
+              corte: TextOverflow.ellipsis,
+              dica: nome,
+              largura: TamanhosAvisoCertificado.rotuloNome.largura,
+              altura: TamanhosAvisoCertificado.rotuloNome.altura,
+              idLayout: 'TamanhosAvisoCertificado.rotuloNome',
+            ),
+            Tx(
+              situacao,
+              tam: Letra.apoio,
+              cor: cor,
+              linhas: 2,
+              corte: TextOverflow.ellipsis,
+              dica: situacao,
+              largura: TamanhosAvisoCertificado.rotuloSituacao.largura,
+              altura: TamanhosAvisoCertificado.rotuloSituacao.altura,
+              idLayout: 'TamanhosAvisoCertificado.rotuloSituacao',
+            ),
+          ],
+          espaco: 2,
+          idLayout: 'Grupo.casca.avisoCertificado.textos',
+        ),
+      ),
+      Botao.contorno(
+        atual ? 'Abrir' : 'Trocar e abrir',
+        icone: atual ? Icons.verified_user_outlined : Icons.swap_horiz,
+        dica: atual
+            ? 'Abre Configurações › Certificado'
+            : 'Troca o prestador ativo para $nome e abre Configurações › Certificado',
+        aoClicar: () {
+          app.fecharDialogo();
+          if (!atual) app.trocarPrestador(doc);
+          app.abrirCertificados?.call();
+        },
+        largura: TamanhosAvisoCertificado.botaoAbrir.largura,
+        altura: TamanhosAvisoCertificado.botaoAbrir.altura,
+        idLayout: 'TamanhosAvisoCertificado.botaoAbrir',
+      ),
+    ],
+    espaco: 12,
+    idLayout: 'Grupo.casca.avisoCertificado.linha',
+  );
 }
 
 /// As telas ficam montadas. Só a da vez aparece, recebe foco e anima.

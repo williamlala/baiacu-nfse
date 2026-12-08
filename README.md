@@ -52,14 +52,24 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 
 ![Dashboard com comparativo anual, tributos retidos e participação de clientes fictícios](assets/images/documentacao/dashboard-financeiro.png)
 
+#### 🌡️ Termômetro do MEI e do Simples
+
+- Compara a receita bruta do ano, pelas notas do Cofre, com o limite do seu regime e mostra quanto ainda falta.
+- A cor avisa antes de o limite chegar: verde, amarelo a partir de 60%, laranja a partir de 80% e vermelho no limite. Passou do limite? O cartão explica o que acontece com o MEI ou com o Simples e lembra de falar com o contador.
+- Mostra a projeção do ano no ritmo atual. Na engrenagem do cartão você ajusta as faixas de cor, um limite próprio e a receita de fora do Cofre.
+
+<p align="center">
+  <img src="assets/images/documentacao/termometro-limite.gif" alt="Termômetro do MEI com a receita do ano subindo e a cor passando de verde para amarelo, laranja e vermelho (dados fictícios)" width="100%">
+</p>
+
 ### 🧾 Emitir notas sem dor de cabeça
 - **Escolha o cliente e o serviço.** Descrição, valor e tributos já vêm do cadastro; você só ajusta o que mudou.
 - **Veja a nota antes de mandar.** Uma prévia mostra tudo em cartões fáceis de ler: quem presta, quem recebe, o serviço, os valores e os impostos.
 - **O programa confere por você.** Antes de transmitir, ele verifica a nota e avisa o que precisa ser corrigido.
+- **Alíquota do ISSQN do município na prévia.** O programa consulta no sistema nacional a alíquota que o município cadastrou para o serviço e estima o ISSQN, para você conferir antes de emitir.
 - **Códigos do IBS/CBS que combinam.** No cadastro do serviço, o indicador da operação (cIndOp), o CST e a classificação tributária (cClassTrib) aparecem filtrados pelo NBS escolhido, conforme a tabela oficial de correlação (Anexo VIII da NFS-e); a tributação integral (CST 000) aparece sempre. A prévia e o lote avisam das combinações que costumam ser recusadas, e as tabelas podem ser atualizadas com um clique.
 - **Caiu a internet?** A nota fica guardada numa fila e você envia depois, sem perder nada e sem refazer.
 - **Errou?** Cancele ou substitua a nota pelo próprio programa.
-
 - **Escolha a data de competência** no calendário. A data de hoje vem preenchida.
 
 ![Tela Emitir com cliente e serviço fictícios selecionados](assets/images/documentacao/emitir-nfse.png)
@@ -92,6 +102,7 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 ### 🏢 Uma empresa ou várias
 - Ideal para **contadores e escritórios**: cadastre vários prestadores, cada um com o próprio certificado digital, numeração e e-mail.
 - Troque de empresa em um clique, sem misturar nada.
+- **Cadastre a empresa pelo CNPJ ou pelo certificado.** A razão social, o telefone, o e-mail, o município e o regime do Simples Nacional (MEI, ME/EPP) vêm da base pública da Receita.
 
 ### 🖥️ Vários computadores com os mesmos dados
 - Com o **Baiacu NFS-e Server**, um computador do escritório guarda os dados de todos, e os outros usam o Baiacu no **Modo Cliente**. Cada pessoa entra com a própria conta, com o nível e as empresas liberadas para ela.
@@ -117,11 +128,13 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 - **Seus dados ficam no seu computador**, guardados num banco **cifrado**. Nada vai para servidores de terceiros; a nota segue só para o sistema nacional da NFS-e.
 - Tudo é protegido por uma **senha mestra**. O certificado digital e as senhas ficam guardados cifrados, nunca soltos em pastas.
 - Crie **usuários com níveis de acesso** diferentes para quem trabalha com você.
-- Faça **backup** de tudo em um arquivo e restaure quando precisar.
+- Faça **backup** de tudo em um arquivo e restaure quando precisar. O **backup automático** grava sozinho, de tempos em tempos ou num horário certo, e guarda as cópias mais recentes.
+- **Aviso de certificado vencendo.** Uma faixa no topo avisa quando um certificado vence em até 30 dias ou já venceu.
 
 ### 📊 Pronto para a Reforma Tributária
 - Já acompanha o leiaute da NFS-e com **IBS e CBS** e os prazos por operação e regime tributário. [Ato Conjunto RFB/CGIBS nº 7/2026](https://www.gov.br/nfse/pt-br/noticias/cgnfs-e-informa-ato-conjunto-rfb-cgibs-no-7-2026-atualiza-o-cronograma-de-obrigatoriedade-de-emissao-da-nfs-e-para-ibs-e-cbs/)
 - Já traz as novas regras para **locação de imóveis**, com vencimento mensal calculado automaticamente.
+- Já emite em homologação no **leiaute 1.02** da NFS-e (Nota Técnica 009), o único que a SEFIN de testes aceita desde 08/12/2026.
 
 ### 🎨 Do seu jeito
 - **Personalize as cores** do programa.
@@ -339,7 +352,7 @@ Sim. O Cofre de notas busca no Ambiente Nacional as notas emitidas para o seu CN
 <details>
 <summary><b>Como recebo as versões novas?</b></summary>
 <br>
-O programa procura versão nova sozinho, na frequência que você escolher nas configurações.
+O programa procura versão nova sozinho, na frequência que você escolher nas configurações, e atualiza com um clique. Quando uma versão troca o atualizador do programa, como a 1.1.0, a cópia instalada pede uma vez a permissão de administrador do Windows.
 </details>
 
 <details>
@@ -351,7 +364,7 @@ Dá. Instale o <b>Baiacu NFS-e Server</b> num computador do escritório e use o 
 <details>
 <summary><b>Várias pessoas usam o mesmo computador. Funciona?</b></summary>
 <br>
-Funciona. O programa fica protegido, com bancos compartilhados cifrados. Desde a versão 1.0.0.3, o serviço **Baiacu NFSe - Dados** abre os bancos sob uma conta virtual própria.
+Funciona. O programa fica protegido, com bancos compartilhados cifrados. Na versão instalada, o serviço **Baiacu NFSe - Dados** abre os bancos sob uma conta virtual própria.
 </details>
 
 <details>

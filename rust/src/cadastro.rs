@@ -551,6 +551,38 @@ pub fn procuradores_info(prestador: &str) -> Res<Vec<Value>> {
         .collect()
 }
 
+/// Dias de antecedência do aviso de certificado vencendo, quando a tela não diz outro.
+pub const DIAS_AVISO_CERTIFICADO: i64 = 30;
+
+/// Os certificados (próprios e de procuradores) dos `prestadores` que vencem em até `dias` dias
+/// ou já venceram, do mais urgente para o menos. Um certificado que não abre fica de fora: quem
+/// avisa dele é o cartão do certificado e a emissão.
+pub fn certificados_vencendo(prestadores: &[PrestadorInfo], dias: i64) -> Res<Vec<Value>> {
+    let mut lista = Vec::new();
+    for p in prestadores {
+        for nome in list_certificados(&p.documento)? {
+            let info = cert_info(&p.documento, Some(&nome))?;
+            let Some(restam) = info["dias_restantes"].as_i64() else {
+                continue;
+            };
+            if info["ok"] != true || restam > dias {
+                continue;
+            }
+            lista.push(json!({
+                "prestador": p.documento,
+                "nome": p.display,
+                "cert_name": nome,
+                "procurador": doc_do_procurador(&nome),
+                "titular": info["titular"],
+                "not_after": info["not_after"],
+                "dias_restantes": restam,
+            }));
+        }
+    }
+    lista.sort_by_key(|v| (v["dias_restantes"].as_i64().unwrap_or(0), v["nome"].as_str().map(sort_nome)));
+    Ok(lista)
+}
+
 // ------------------------------------------------------------------------------- //
 // Tributos do prestador
 // ------------------------------------------------------------------------------- //
@@ -2889,6 +2921,172 @@ impl PrestadorForm {
     }
 }
 
+fn nome_do_regime(op: &str) -> &'static str {
+    match op {
+        "1" => "1 - Não optante",
+        "2" => "2 - MEI",
+        "3" => "3 - ME/EPP",
+        _ => "não informado",
+    }
+}
+
+/// "(51) 3717-3888" para mostrar; outro tamanho sai como veio.
+fn fone_br(digitos: &str) -> String {
+    match digitos.len() {
+        10 => format!("({}) {}-{}", &digitos[..2], &digitos[2..6], &digitos[6..]),
+        11 => format!("({}) {}-{}", &digitos[..2], &digitos[2..7], &digitos[7..]),
+        _ => digitos.to_string(),
+    }
+}
+
+/// "a, b e c".
+fn lista_com_e(itens: &[String]) -> String {
+    match itens {
+        [] => String::new(),
+        [um] => um.clone(),
+        [inicio @ .., ultimo] => format!("{} e {ultimo}", inicio.join(", ")),
+    }
+}
+
+/// O regime como a Receita mostra, para a tela: "3 - ME/EPP (Simples desde 13/01/2011, Empresa
+/// de Pequeno Porte)".
+fn regime_da_receita(dados: &Value) -> String {
+    let t = |k: &str| aparar(dados.get(k).and_then(Value::as_str).unwrap_or("")).to_string();
+    let op = t("opSimpNac");
+    if op.is_empty() {
+        return String::new();
+    }
+    let mut detalhes: Vec<String> = Vec::new();
+    match op.as_str() {
+        "2" if !t("mei_desde").is_empty() => {
+            detalhes.push(format!("MEI desde {}", catalogo::data_br(&t("mei_desde"))))
+        }
+        "3" if !t("simples_desde").is_empty() => {
+            detalhes.push(format!("Simples desde {}", catalogo::data_br(&t("simples_desde"))))
+        }
+        "1" if !t("simples_ate").is_empty() => detalhes.push(format!(
+            "fora do Simples desde {}",
+            catalogo::data_br(&t("simples_ate"))
+        )),
+        "1" if !t("tributacao").is_empty() => detalhes.push(t("tributacao")),
+        _ => {}
+    }
+    if op != "1" {
+        let ate = if op == "2" { t("mei_ate") } else { t("simples_ate") };
+        if !ate.is_empty() {
+            detalhes.push(format!("exclusão marcada para {}", catalogo::data_br(&ate)));
+        }
+    }
+    // O porte (ME ou EPP) só diz algo no regime 3.
+    let porte = t("porte");
+    if op == "3" && !porte.is_empty() && porte.to_uppercase() != "DEMAIS" {
+        detalhes.push(porte);
+    }
+    if detalhes.is_empty() {
+        nome_do_regime(&op).to_string()
+    } else {
+        format!("{} ({})", nome_do_regime(&op), detalhes.join(", "))
+    }
+}
+
+/// Completa o cadastro do prestador com a consulta pública do CNPJ (`consulta.cnpj`). Os campos
+/// de texto só são preenchidos quando estão vazios: nada do que já foi escrito muda. O regime do
+/// Simples (opSimpNac) segue a Receita quando ela informa; com ME/EPP e a apuração vazia, a
+/// sugestão é 1 (tributos federais e municipal pelo Simples). Devolve o formulário novo, o que
+/// mudou, os avisos, a mensagem para a tela e um resumo de uma linha.
+pub fn preencher_prestador(form: &PrestadorForm, dados: &Value) -> Value {
+    let t = |k: &str| aparar(dados.get(k).and_then(Value::as_str).unwrap_or("")).to_string();
+    let mut novo = form.clone();
+    let mut preenchidos: Vec<String> = Vec::new();
+    let mut avisos: Vec<String> = Vec::new();
+    fn completar(campo: &mut String, valor: String, rotulo: &str, lista: &mut Vec<String>) {
+        if aparar(campo).is_empty() && !valor.is_empty() {
+            *campo = valor;
+            lista.push(rotulo.to_string());
+        }
+    }
+    completar(&mut novo.xNome, t("xNome").to_uppercase(), "razão social", &mut preenchidos);
+    let fantasia = t("nome_fantasia");
+    if fantasia.chars().count() <= 40 && fantasia.to_uppercase() != novo.xNome.to_uppercase() {
+        completar(&mut novo.nome_exib, fantasia, "nome de exibição", &mut preenchidos);
+    }
+    completar(&mut novo.fone, only_digits(&t("fone")), "telefone", &mut preenchidos);
+    completar(&mut novo.email, t("email").to_lowercase(), "e-mail", &mut preenchidos);
+    let municipio = only_digits(&t("cMun"));
+    if municipio.len() == 7 {
+        completar(&mut novo.cLocEmi, municipio, "cLocEmi (município)", &mut preenchidos);
+    }
+    let op = t("opSimpNac");
+    let regime = regime_da_receita(dados);
+    if op.is_empty() {
+        avisos.push("A consulta não trouxe o regime do Simples Nacional: confira o opSimpNac.".into());
+    } else if op != novo.opSimpNac {
+        // Vazio (prestador novo): só preenche, sem falar em troca.
+        if !aparar(&novo.opSimpNac).is_empty() {
+            avisos.push(format!(
+                "Regime trocado de {} para {}, como está na Receita.",
+                nome_do_regime(&novo.opSimpNac),
+                nome_do_regime(&op)
+            ));
+        }
+        novo.opSimpNac = op.clone();
+        preenchidos.push("regime (opSimpNac)".into());
+        if op != "3" && !novo.regApTribSN.is_empty() {
+            // a apuração no Simples (regApTribSN) só existe para ME/EPP optante
+            novo.regApTribSN.clear();
+            preenchidos.push("regApTribSN (limpo: só vale para ME/EPP)".into());
+        }
+    }
+    if novo.opSimpNac == "3" && aparar(&novo.regApTribSN).is_empty() {
+        novo.regApTribSN = "1".into();
+        preenchidos.push("regApTribSN (1: federais e municipal pelo Simples)".into());
+    }
+    let situacao = t("situacao");
+    if !situacao.is_empty() && situacao.to_uppercase() != "ATIVA" {
+        avisos.push(format!("Situação do CNPJ na Receita: {situacao}."));
+    }
+    let mut mensagem = if preenchidos.is_empty() {
+        "Nada a completar: os campos já estavam preenchidos.".to_string()
+    } else {
+        format!("Preenchido pelo CNPJ: {}.", lista_com_e(&preenchidos))
+    };
+    if !regime.is_empty() {
+        mensagem.push_str(&format!(" Regime na Receita: {regime}."));
+    }
+    for aviso in &avisos {
+        mensagem.push(' ');
+        mensagem.push_str(aviso);
+    }
+    if !op.is_empty() {
+        mensagem.push_str(
+            " A base pública da Receita pode atrasar até um mês, e a SEFIN confere o regime na emissão.",
+        );
+    }
+    let mut resumo: Vec<String> = Vec::new();
+    if !regime.is_empty() {
+        resumo.push(format!("Regime {regime}"));
+    }
+    let (cidade, uf) = (t("cidade"), t("uf"));
+    if !cidade.is_empty() {
+        resumo.push(if uf.is_empty() { cidade } else { format!("{cidade}/{uf}") });
+    }
+    if !novo.fone.is_empty() {
+        resumo.push(format!("telefone {}", fone_br(&novo.fone)));
+    }
+    if !situacao.is_empty() && situacao.to_uppercase() != "ATIVA" {
+        resumo.push(format!("situação {situacao}"));
+    }
+    json!({
+        "form": novo,
+        "preenchidos": preenchidos,
+        "avisos": avisos,
+        "regime": op,
+        "regime_texto": regime,
+        "mensagem": mensagem,
+        "resumo": if resumo.is_empty() { String::new() } else { format!("Da Receita: {}.", resumo.join(" · ")) },
+    })
+}
+
 const DPS_PADRAO: [(&str, &str); 10] = [
     ("versao", "{auto}"),
     ("tpAmb", AMBIENTE_PRODUCAO),
@@ -2959,6 +3157,28 @@ pub fn save_prestador_form(prestador: &str, form: &PrestadorForm) -> Res<String>
 /// Cria o cadastro de um novo prestador. O certificado e os percentuais de tributos são
 /// configurados depois: cada prestador tem os seus, nada é copiado de outro.
 pub fn create_prestador(documento: &str, x_nome: &str, tipo_doc: &str) -> Res<String> {
+    let inicial = PrestadorForm {
+        xNome: x_nome.to_string(),
+        ..PrestadorForm::default()
+    };
+    criar_prestador(documento, tipo_doc, &inicial)
+}
+
+/// Os dados que o prestador novo já leva (da consulta do CNPJ): o tipo e o documento vêm dos
+/// argumentos, nunca do formulário.
+fn dados_iniciais_validos(inicial: &PrestadorForm) -> Res<()> {
+    let municipio = only_digits(&inicial.cLocEmi);
+    if !municipio.is_empty() && municipio.len() != 7 {
+        return Err(Erro::valor("cLocEmi (município de emissão) deve ter 7 dígitos IBGE."));
+    }
+    if !matches!(inicial.opSimpNac.as_str(), "" | "1" | "2" | "3") {
+        return Err(Erro::valor("opSimpNac deve ser 1, 2 ou 3."));
+    }
+    Ok(())
+}
+
+fn criar_prestador(documento: &str, tipo_doc: &str, inicial: &PrestadorForm) -> Res<String> {
+    dados_iniciais_validos(inicial)?;
     let doc = only_doc(documento);
     if tipo_doc == "CNPJ" && doc.len() != 14 {
         return Err(Erro::valor("CNPJ deve ter 14 caracteres."));
@@ -2983,13 +3203,21 @@ pub fn create_prestador(documento: &str, x_nome: &str, tipo_doc: &str) -> Res<St
     }
     ini.por("prest", "CNPJ", if tipo_doc == "CNPJ" { &doc } else { "" });
     ini.por("prest", "CPF", if tipo_doc == "CPF" { &doc } else { "" });
-    ini.por("prest", "IM", "");
-    ini.por("prest", "xNome", x_nome);
-    ini.por("prest", "fone", "");
-    ini.por("prest", "email", "");
-    ini.por("prest.regTrib", "opSimpNac", "1");
-    ini.por("prest.regTrib", "regApTribSN", "");
-    ini.por("prest.regTrib", "regEspTrib", "0");
+    if !aparar(&inicial.nome_exib).is_empty() {
+        ini.por("prest", "xNomeExib", aparar(&inicial.nome_exib));
+    }
+    ini.por("prest", "IM", &inicial.IM);
+    ini.por("prest", "xNome", &inicial.xNome);
+    ini.por("prest", "fone", &only_digits(&inicial.fone));
+    ini.por("prest", "email", &inicial.email);
+    // Regime que a consulta não trouxe: o padrão de sempre (não optante).
+    let regime = if inicial.opSimpNac.is_empty() { "1" } else { &inicial.opSimpNac };
+    ini.por("prest.regTrib", "opSimpNac", regime);
+    let apuracao = if regime == "3" { inicial.regApTribSN.as_str() } else { "" };
+    ini.por("prest.regTrib", "regApTribSN", apuracao);
+    let especial = if inicial.regEspTrib.is_empty() { "0" } else { &inicial.regEspTrib };
+    ini.por("prest.regTrib", "regEspTrib", especial);
+    ini.por("dps", "cLocEmi", &only_digits(&inicial.cLocEmi));
     banco::save_ini(&config_prestador_file(&doc), &ini)?;
     Ok(doc)
 }
@@ -3005,6 +3233,24 @@ pub fn create_prestador_com_certificado(
     senha: &str,
     procurador: bool,
 ) -> Res<String> {
+    let inicial = PrestadorForm {
+        xNome: x_nome.to_string(),
+        ..PrestadorForm::default()
+    };
+    create_prestador_com_certificado_e_dados(documento, tipo_doc, caminho_pfx, senha, procurador, &inicial)
+}
+
+/// Como `create_prestador_com_certificado`, com o cadastro já preenchido (nome, contatos,
+/// município e regime vindos da consulta do CNPJ). Tudo vai numa gravação só.
+pub fn create_prestador_com_certificado_e_dados(
+    documento: &str,
+    tipo_doc: &str,
+    caminho_pfx: &str,
+    senha: &str,
+    procurador: bool,
+    inicial: &PrestadorForm,
+) -> Res<String> {
+    dados_iniciais_validos(inicial)?;
     let doc = only_doc(documento);
     if tipo_doc == "CNPJ" && doc.len() != 14 {
         return Err(Erro::valor("CNPJ deve ter 14 caracteres."));
@@ -3038,7 +3284,7 @@ pub fn create_prestador_com_certificado(
             format_documento(&doc)
         )));
     }
-    create_prestador(documento, x_nome, tipo_doc)?;
+    criar_prestador(documento, tipo_doc, inicial)?;
     let importado = if de_procurador {
         import_certificate_procurador(&doc, caminho_pfx, senha)
     } else {

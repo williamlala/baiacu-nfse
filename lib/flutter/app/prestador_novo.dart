@@ -82,6 +82,35 @@ String mascaraDocumento(String valor, String? tipo) => ja<String>(
 
 const tiposDocumento = [Opcao('CNPJ', 'CNPJ'), Opcao('CPF', 'CPF')];
 
+/// O nome do titular no sujeito do certificado: o CN do ICP-Brasil é "NOME:DOCUMENTO".
+String nomeDoSujeito(String sujeito) {
+  for (final parte in sujeito.split(',')) {
+    final p = parte.trim();
+    if (p.toUpperCase().startsWith('CN=')) {
+      return p.substring(3).split(':').first.trim();
+    }
+  }
+  return '';
+}
+
+/// Consulta o CNPJ na base pública da Receita e completa o cadastro do prestador: o núcleo
+/// preenche só os campos vazios e põe o regime do Simples que a Receita informa. Devolve
+/// `form` (o cadastro completado), `mensagem` (para o aviso) e `resumo` (uma linha).
+Future<Map> completarPeloCnpj(
+  String cnpj,
+  Map<String, Object?> form, {
+  required String origem,
+}) async {
+  final dados = await chamar<Map>('consulta.cnpj', {
+    'cnpj': cnpj,
+    'origem': origem,
+  });
+  return chamar<Map>('cadastro.preencher_prestador', {
+    'form': form,
+    'dados': dados,
+  });
+}
+
 void abrirNovoPrestador(App app) {
   if (!app.temPermissao('prestadores')) {
     app.exigirPermissao('prestadores', () => abrirNovoPrestador(app));
@@ -92,6 +121,14 @@ void abrirNovoPrestador(App app) {
   late final TextEditingController doc, nome, senhaCert;
   var caminhoCert = '';
   var procurador = false;
+  // Cadastro completado pela consulta do CNPJ (vai junto na criação) e para qual documento.
+  Map<String, Object?>? completado;
+  var completadoDoc = '';
+  var resumoReceita = '';
+  var buscando = false;
+
+  bool completadoVale() =>
+      completado != null && completadoDoc == soDoc(doc.text);
 
   String dicaCert() => procurador
       ? 'Certificado de quem tem procuração eletrônica do prestador na Receita '
@@ -103,35 +140,114 @@ void abrirNovoPrestador(App app) {
       : 'O certificado (e-CNPJ A1) deve ser do MESMO CNPJ informado — '
             'o sistema confere o documento do certificado.';
 
-  void buscar() {
+  /// `automatico`: veio da leitura do certificado; sem a permissão ou sem CNPJ, não pergunta nada.
+  void buscar({bool automatico = false}) {
     if (!app.temPermissao('prestadores.consulta')) {
-      app.exigirPermissao('prestadores.consulta', buscar);
+      if (!automatico) app.exigirPermissao('prestadores.consulta', buscar);
       return;
     }
     final numero = soDoc(doc.text);
-    if (numero.length != 14) {
-      app.toast('Informe um CNPJ (14 caracteres) para buscar.', erro: true);
+    if ((tipo.valor ?? 'CNPJ') != 'CNPJ' || numero.length != 14) {
+      if (!automatico) {
+        app.toast('Informe um CNPJ (14 caracteres) para buscar.', erro: true);
+      }
       return;
     }
+    if (buscando) return;
+    buscando = true;
+    final nomeAntes = nome.text.trim();
     app.toast('Consultando CNPJ…');
     app.emSegundoPlano(() async {
-      Map dados;
+      Map r;
       try {
-        dados = await chamar<Map>('consulta.cnpj', {
-          'cnpj': numero,
-          'origem': 'prestadores',
-        });
+        r = await completarPeloCnpj(numero, {
+          ...(completadoVale()
+              ? completado!
+              // regime vazio: o da Receita entra sem "troca"
+              : {'tipo_doc': 'CNPJ', 'documento': numero, 'opSimpNac': ''}),
+          'xNome': nomeAntes.toUpperCase(),
+        }, origem: 'prestadores');
       } catch (e) {
         app.toast('Falha ao consultar CNPJ: $e', erro: true);
         return;
+      } finally {
+        buscando = false;
       }
-      final x = (dados['xNome'] as String?) ?? '';
-      if (x.isNotEmpty) {
-        app.toast('Nome preenchido pelo CNPJ.');
-        nome.text = x.toUpperCase();
-        d.atualizar();
+      // a janela fechou ou o documento mudou enquanto a consulta andava
+      if (!d.aberto || soDoc(doc.text) != numero) return;
+      final f = Map<String, Object?>.from(r['form'] as Map);
+      completado = f;
+      completadoDoc = numero;
+      resumoReceita = (r['resumo'] as String?) ?? '';
+      final x = (f['xNome'] as String?) ?? '';
+      // só se o nome continua como estava (vazio) quando a consulta saiu
+      if (nomeAntes.isEmpty && nome.text.trim().isEmpty && x.isNotEmpty) {
+        nome.text = x;
       }
+      app.toast((r['mensagem'] as String?) ?? 'Dados preenchidos pelo CNPJ.');
+      d.atualizar();
     });
+  }
+
+  /// Lê o .pfx com a senha: o documento e o nome do titular preenchem os campos vazios, e um
+  /// e-CNPJ já busca o resto na Receita.
+  Future<void> lerCertificado() async {
+    if (caminhoCert.isEmpty) {
+      app.toast('Selecione o certificado (.pfx) do prestador.', erro: true);
+      return;
+    }
+    if (senhaCert.text.trim().isEmpty) {
+      app.toast('Informe a senha do certificado.', erro: true);
+      return;
+    }
+    List lido;
+    try {
+      lido = await chamar<List>('cadastro.inspect_certificate', {
+        'caminho': caminhoCert,
+        'senha': senhaCert.text.trim(),
+      });
+    } catch (e) {
+      app.toast('$e', erro: true);
+      return;
+    }
+    if (!app.viva || !d.aberto) return;
+    final docCert = soDoc('${lido[0]}');
+    final titular = nomeDoSujeito('${lido[1]}');
+    if (procurador) {
+      app.toast(
+        'Certificado de procurador${titular.isEmpty ? '' : ' ($titular)'}: informe o documento do prestador e busque o CNPJ.',
+      );
+      return;
+    }
+    if (docCert.isEmpty) {
+      app.toast(
+        'Não foi possível identificar o CPF/CNPJ do titular deste certificado.',
+        erro: true,
+      );
+      return;
+    }
+    final atual = soDoc(doc.text);
+    // e-CNPJ da matriz serve para a filial: o CNPJ digitado com a mesma raiz fica
+    final mesmaRaiz = atual.length == 14 &&
+        docCert.length == 14 &&
+        atual.substring(0, 8) == docCert.substring(0, 8);
+    if (atual.isNotEmpty && atual != docCert && !mesmaRaiz) {
+      app.toast(
+        'O certificado é do documento ${formatarDocumento(docCert)}, diferente do informado.',
+        erro: true,
+      );
+      return;
+    }
+    if (atual.isEmpty) {
+      tipo.por(docCert.length == 11 ? 'CPF' : 'CNPJ');
+      doc.text = mascaraDocumento(docCert, tipo.valor);
+    }
+    if (nome.text.trim().isEmpty && titular.isNotEmpty) {
+      nome.text = titular.toUpperCase();
+    }
+    d.atualizar();
+    app.toast('Documento e nome lidos do certificado.');
+    if ((tipo.valor ?? 'CNPJ') == 'CNPJ') buscar(automatico: true);
   }
 
   Future<void> escolherCert() async {
@@ -174,6 +290,9 @@ void abrirNovoPrestador(App app) {
           'caminho': caminhoCert,
           'senha': senhaCert.text.trim(),
           'procurador': procurador,
+          // nome, contatos, município e regime trazidos pela consulta do CNPJ
+          if (completadoVale())
+            'form': {...completado!, 'xNome': nome.text.toUpperCase()},
         },
       );
     } catch (e) {
@@ -205,7 +324,9 @@ void abrirNovoPrestador(App app) {
     if (podeOperar) app.trocarPrestador(criado);
     app.toast(
       podeOperar
-          ? 'Prestador criado com certificado. Confira os dados em Configurações.'
+          ? (completadoVale()
+                ? 'Prestador criado com certificado e com os dados da Receita. Confira em Configurações.'
+                : 'Prestador criado com certificado. Confira os dados em Configurações.')
           : 'Prestador criado com certificado. É preciso liberar o vínculo para operá-lo.',
     );
   }
@@ -233,6 +354,15 @@ void abrirNovoPrestador(App app) {
               rotulo: 'Documento',
               largura: TamanhosPrestadores.campoDocumento.largura,
               mascara: (s) => mascaraDocumento(s, tipo.valor),
+              // outro documento: os dados da consulta anterior não valem mais (nem se o
+              // mesmo CNPJ voltar: o resumo sumiu, então nada dele vai junto na criação)
+              aoMudar: (_) {
+                if (completado != null && !completadoVale()) {
+                  completado = null;
+                  resumoReceita = '';
+                  d.atualizar();
+                }
+              },
               altura: TamanhosPrestadores.campoDocumento.altura,
               idLayout: 'TamanhosPrestadores.campoDocumento',
             ),
@@ -261,6 +391,15 @@ void abrirNovoPrestador(App app) {
           quebra: true,
           idLayout: 'Grupo.prestador_novo.lin.2',
         ),
+        if (completadoVale() && resumoReceita.isNotEmpty)
+          Tx(
+            resumoReceita,
+            tam: Letra.apoio,
+            cor: Colors.grey.shade700,
+            largura: TamanhosPrestadores.rotuloResumoReceita.largura,
+            altura: TamanhosPrestadores.rotuloResumoReceita.altura,
+            idLayout: 'TamanhosPrestadores.rotuloResumoReceita',
+          ),
         divisor(),
         Tx(
           'Certificado digital',
@@ -329,6 +468,18 @@ void abrirNovoPrestador(App app) {
               revelarSenha: true,
               altura: TamanhosPrestadores.campoSenhaDoCertificadoPfx.altura,
               idLayout: 'TamanhosPrestadores.campoSenhaDoCertificadoPfx',
+            ),
+            Botao.contorno(
+              'Ler certificado',
+              icone: Icons.badge,
+              desabilitado: caminhoCert.isEmpty,
+              dica: caminhoCert.isEmpty
+                  ? 'Selecione o .pfx e digite a senha.'
+                  : 'Preenche o documento e o nome pelo certificado e busca os dados do CNPJ.',
+              aoClicar: lerCertificado,
+              largura: TamanhosPrestadores.botaoLerCertificado.largura,
+              altura: TamanhosPrestadores.botaoLerCertificado.altura,
+              idLayout: 'TamanhosPrestadores.botaoLerCertificado',
             ),
           ],
           quebra: true,

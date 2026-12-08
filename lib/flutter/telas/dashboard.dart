@@ -10,12 +10,17 @@ import 'package:flutter/services.dart';
 
 import '../app/app.dart';
 import '../kit/flet.dart';
+import '../kit/campo.dart';
 import '../kit/formatos.dart' show brlDigitos;
+import '../kit/tabela.dart' show estiloBotaoDaLinha;
 import 'periodo.dart';
 
 part 'dashboard_graficos.dart';
 
 const _verde = Color(0xff087f70);
+// Amarelo do termômetro: o da barra e o do texto (mais escuro, legível no fundo claro).
+const _amarelo = Color(0xffe0a800);
+const _amareloEscuro = Color(0xff7a5c00);
 const _verdeGrafico = Color(0xff5be0b9);
 const _azulGrafico = Color(0xffaaa7fd);
 const _ambar = Color(0xffeca955);
@@ -100,6 +105,40 @@ class _Resumo {
   final List<int> xmlIlegiveis;
 }
 
+/// Receita bruta do ano comparada ao limite do regime (MEI ou ME/EPP do Simples Nacional).
+class _Limite {
+  _Limite(Map m)
+    : regime = '${m['regime']}',
+      ano = _numero(m, 'ano'),
+      receita = _numero(m, 'receita'),
+      foraDoCofre = (m['fora_do_cofre'] as num?)?.toInt() ?? 0,
+      limite = math.max(1, _numero(m, 'limite')),
+      sublimite = (m['sublimite'] as num?)?.toInt(),
+      mensal = _numero(m, 'mensal'),
+      projecao = (m['projecao'] as num?)?.toInt(),
+      fonte = '${m['fonte'] ?? ''}',
+      condicional = m['condicional'] == true,
+      encerrado = m['encerrado'] == true,
+      limiteProprio = m['limite_proprio'] == true,
+      sublimiteProprio = m['sublimite_proprio'] == true,
+      amarelo = (m['amarelo'] as num?)?.toInt() ?? 60,
+      laranja = (m['laranja'] as num?)?.toInt() ?? 80,
+      competencia = m['competencia'] != false;
+
+  final String regime, fonte;
+  final int ano, receita, foraDoCofre, limite, mensal, amarelo, laranja;
+  final int? sublimite, projecao;
+  final bool condicional, encerrado, limiteProprio, sublimiteProprio;
+
+  /// A data das notas: a de competência (true) ou a de emissão.
+  final bool competencia;
+
+  bool get mei => regime == '2';
+
+  /// Só o MEI e a ME/EPP (Simples Nacional) têm limite a mostrar.
+  static bool temLimite(Map m) => m['regime'] == '2' || m['regime'] == '3';
+}
+
 class TelaDashboard extends StatefulWidget {
   const TelaDashboard({super.key, required this.app});
   final App app;
@@ -136,6 +175,9 @@ class _TelaDashboardState extends State<TelaDashboard> {
   String _base = 'emissao';
   int _pedido = 0;
   _Resumo? _resumo;
+
+  /// Termômetro do MEI/Simples: nulo para quem não é optante (ou enquanto não chega).
+  _Limite? _limite;
   bool _carregando = false;
   String? _falha;
 
@@ -226,6 +268,7 @@ class _TelaDashboardState extends State<TelaDashboard> {
     _pedido++;
     setState(() {
       _resumo = null;
+      _limite = null;
       _mostrar = false;
       _falha = null;
       _carregando = false;
@@ -333,6 +376,22 @@ class _TelaDashboardState extends State<TelaDashboard> {
           app.toast('Não foi possível atualizar o dashboard. $e', erro: true);
         } finally {
           if (atual()) setState(() => _carregando = false);
+        }
+        if (!atual()) return;
+        // O termômetro é do ano civil da data final do período, não do período em si.
+        try {
+          final m = await chamar<Map>('dashboard.limite_anual', {
+            'dono': dono,
+            'ano': ate.year,
+          });
+          if (!atual()) return;
+          setState(() => _limite = _Limite.temLimite(m) ? _Limite(m) : null);
+        } catch (e) {
+          registrar(
+            'Dashboard: o limite anual do regime não pôde ser calculado: $e',
+            nivel: 'warning',
+          );
+          if (atual()) setState(() => _limite = null);
         }
       }),
     );
@@ -553,6 +612,25 @@ class _TelaDashboardState extends State<TelaDashboard> {
                 if (dados != null) ...[
                   _indicadores(dados, largo),
                   const SizedBox(height: 18),
+                  if (_limite case final limite?) ...[
+                    _Termometro(
+                      dados: limite,
+                      mostrar: _mostrar,
+                      aoConfigurar: () => app.exigirPermissao(
+                        'dashboard.limite',
+                        () => _abrirParametrosLimite(
+                          app,
+                          app.prestador,
+                          limite,
+                          aoSalvar: () {
+                            if (mounted) _carregar();
+                          },
+                        ),
+                        titulo: 'Parâmetros do limite',
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                  ],
                   if (!dados.grafico.temNotas)
                     _estado(
                       Icons.receipt_long_outlined,
@@ -855,6 +933,312 @@ class _Indicador extends StatelessWidget {
   }
 }
 
+/// Termômetro do MEI/Simples: quanto da receita bruta do ano já foi, frente ao limite do
+/// regime, com a projeção do ano no ritmo atual. Os valores seguem o "olho" do dashboard; a
+/// barra e a situação ficam sempre à vista (é o aviso que importa).
+class _Termometro extends StatelessWidget {
+  const _Termometro({
+    required this.dados,
+    required this.mostrar,
+    required this.aoConfigurar,
+  });
+  final _Limite dados;
+  final bool mostrar;
+  final VoidCallback aoConfigurar;
+
+  /// (situação, nível, explicação) pela receita frente ao limite (e ao sublimite, na ME/EPP).
+  /// Nível da cor: 0 verde, 1 amarelo, 2 laranja e 3 vermelho (no limite ou acima dele).
+  (String, int, String?) _situacao() {
+    final d = dados;
+    final fracao = d.receita / d.limite;
+    final passa = !d.encerrado && (d.projecao ?? 0) > d.limite;
+    if (fracao > 1.2) {
+      return (
+        'Mais de 20% acima do limite',
+        3,
+        d.mei
+            ? 'Com excesso acima de 20%, o desenquadramento do MEI vale desde 1º de janeiro de ${d.ano}. Fale com o seu contador.'
+            : 'Com excesso acima de 20%, a empresa sai do Simples Nacional no mês seguinte ao do excesso. Fale com o seu contador.',
+      );
+    }
+    if (fracao > 1) {
+      return (
+        'Acima do limite',
+        3,
+        d.mei
+            ? 'Com excesso de até 20%, o desenquadramento do MEI vale a partir de 1º de janeiro de ${d.ano + 1}. Fale com o seu contador.'
+            : 'Com excesso de até 20%, a empresa sai do Simples Nacional a partir de 1º de janeiro de ${d.ano + 1}. Fale com o seu contador.',
+      );
+    }
+    if (fracao >= 1) {
+      return ('No limite', 3, 'Qualquer receita a mais passa do limite. Fale com o seu contador.');
+    }
+    final pct = fracao * 100;
+    final nivel = pct >= d.laranja
+        ? 2
+        : pct >= d.amarelo
+        ? 1
+        : 0;
+    final sub = d.sublimite;
+    if (!d.mei && sub != null && d.receita > sub) {
+      return (
+        'Acima do sublimite',
+        math.max(2, nivel),
+        d.receita > sub * 1.2
+            ? 'Acima de 20% do sublimite, o ICMS e o ISS saem do DAS no mês seguinte ao do excesso. Fale com o seu contador.'
+            : 'Com excesso de até 20% do sublimite, o ICMS e o ISS saem do DAS a partir de 1º de janeiro de ${d.ano + 1}. Fale com o seu contador.',
+      );
+    }
+    if (nivel == 2) return ('Perto do limite', 2, null);
+    if (passa) return ('No ritmo atual, passa do limite', 1, null);
+    if (nivel == 1) return ('Atenção ao limite', 1, null);
+    return ('Dentro do limite', 0, null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cores = Theme.of(context).colorScheme;
+    final d = dados;
+    final (situacao, nivel, explicacao) = _situacao();
+    final cor = _corDoNivel(nivel, cores);
+    final corIcone = _corDoTextoDoNivel(nivel, cores);
+    final titulo = d.mei
+        ? 'Limite do MEI em ${d.ano}'
+        : 'Limite do Simples Nacional em ${d.ano}';
+    final resta = d.limite - d.receita;
+    final fracao = d.receita / d.limite;
+    final projecao = d.projecao;
+    final ritmo = d.encerrado || projecao == null
+        ? null
+        : 'No ritmo atual, o ano fecha em cerca de ${_brl(projecao, mostrar: mostrar)}'
+              '${mostrar ? ' (${_percentual(projecao / d.limite)} do limite)' : ''}.';
+    // Rodapé: só o que foge do padrão (limite próprio, receita de fora do Cofre).
+    final rodape = [
+      if (d.limiteProprio) 'Limite próprio',
+      if (d.sublimiteProprio) 'sublimite próprio',
+      if (d.foraDoCofre > 0)
+        'inclui ${_brl(d.foraDoCofre, mostrar: mostrar)} de fora do Cofre',
+    ].join(' · ');
+    return _CartaoDashboard(
+      child: col(
+        [
+          lin(
+            [
+              Ct(
+                largura: 33,
+                altura: 33,
+                cor: cor.withValues(alpha: .13),
+                raio: BorderRadius.circular(9),
+                alinhar: Alignment.center,
+                idLayout: 'Dashboard.limite.fundoIcone',
+                child: Ico(
+                  Icons.thermostat_rounded,
+                  cor: corIcone,
+                  tamanho: 18,
+                  idLayout: 'Dashboard.limite.icone',
+                ),
+              ),
+              Expanded(
+                child: Tx(
+                  titulo,
+                  tam: Letra.subtitulo,
+                  peso: FontWeight.w700,
+                  linhas: 1,
+                  corte: TextOverflow.ellipsis,
+                  dica: titulo,
+                  idLayout: 'Dashboard.limite.titulo',
+                ),
+              ),
+              Ct(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                cor: cor.withValues(alpha: .13),
+                raio: BorderRadius.circular(12),
+                idLayout: 'Dashboard.limite.selo',
+                child: Tx(
+                  situacao,
+                  tam: Letra.apoio,
+                  peso: FontWeight.w700,
+                  cor: corIcone,
+                  idLayout: 'Dashboard.limite.situacao',
+                ),
+              ),
+            ],
+            espaco: 8,
+            idLayout: 'Grupo.dashboard.limite.cabecalho',
+          ),
+          _BarraLimite(dados: d, cor: cor, trilha: cores.outlineVariant),
+          lin(
+            [
+              Tx(
+                mostrar
+                    ? '${_brl(d.receita, mostrar: true)} de ${_brl(d.limite, mostrar: true)} (${_percentual(fracao)})'
+                    : '${_brl(d.receita, mostrar: false)} de ${_brl(d.limite, mostrar: true)}',
+                peso: FontWeight.w700,
+                idLayout: 'Dashboard.limite.receita',
+              ),
+              Tx(
+                resta >= 0
+                    ? 'Faltam ${_brl(resta, mostrar: mostrar)}'
+                    : 'Passou ${_brl(-resta, mostrar: mostrar)} do limite',
+                cor: resta >= 0 ? cores.onSurfaceVariant : cores.error,
+                idLayout: 'Dashboard.limite.resta',
+              ),
+            ],
+            quebra: true,
+            principal: MainAxisAlignment.spaceBetween,
+            espaco: 12,
+            idLayout: 'Grupo.dashboard.limite.valores',
+          ),
+          if (ritmo != null)
+            Tx(
+              ritmo,
+              cor: cores.onSurfaceVariant,
+              idLayout: 'Dashboard.limite.ritmo',
+            ),
+          if (explicacao != null)
+            Tx(
+              explicacao,
+              cor: corIcone,
+              peso: FontWeight.w600,
+              idLayout: 'Dashboard.limite.explicacao',
+            ),
+          lin(
+            [
+              Expanded(
+                child: Tx(
+                  rodape.isEmpty
+                      ? ''
+                      : '${rodape[0].toUpperCase()}${rodape.substring(1)}.',
+                  tam: Letra.apoio,
+                  cor: cores.onSurfaceVariant,
+                  idLayout: 'Dashboard.limite.rodape',
+                ),
+              ),
+              BotaoIcone(
+                Icons.settings_outlined,
+                dica: 'Parâmetros do limite',
+                aoClicar: aoConfigurar,
+                tamanho: 20,
+                estilo: estiloBotaoDaLinha,
+                largura: TamanhosDashboard.parametrosLimite.largura,
+                altura: TamanhosDashboard.parametrosLimite.altura,
+                idLayout: TamanhosDashboard.parametrosLimite.id,
+              ),
+            ],
+            cruzado: CrossAxisAlignment.center,
+            espaco: 8,
+            idLayout: 'Grupo.dashboard.limite.rodape',
+          ),
+        ],
+        espaco: 10,
+        idLayout: 'Grupo.dashboard.limite',
+      ),
+    );
+  }
+}
+
+/// Barra do termômetro: a receita até agora, a projeção do ano (mais clara) e as marcas do
+/// limite (e do sublimite, na ME/EPP). A escala vai até 120% do limite, ou mais, se preciso.
+class _BarraLimite extends StatelessWidget {
+  const _BarraLimite({
+    required this.dados,
+    required this.cor,
+    required this.trilha,
+  });
+  final _Limite dados;
+  final Color cor, trilha;
+
+  static const _altura = 14.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = dados;
+    final projecao = d.encerrado ? null : d.projecao;
+    final topo = [
+      d.limite * 1.2,
+      d.receita * 1.05,
+      if (projecao != null) projecao * 1.05,
+    ].reduce(math.max);
+    double x(num valor) => (valor / topo).clamp(0.0, 1.0);
+    final marcas = <(double, String)>[
+      if (d.sublimite case final sub?) (x(sub), 'Sublimite'),
+      (x(d.limite), 'Limite'),
+    ];
+    return LayoutBuilder(
+      builder: (context, limites) {
+        final largura = limites.maxWidth;
+        return SizedBox(
+          height: _altura + 22,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                height: _altura,
+                child: Ct(
+                  cor: trilha.withValues(alpha: .55),
+                  raio: BorderRadius.circular(_altura / 2),
+                  idLayout: 'Dashboard.limite.trilha',
+                ),
+              ),
+              if (projecao != null && projecao > d.receita)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  height: _altura,
+                  width: largura * x(projecao),
+                  child: Ct(
+                    cor: cor.withValues(alpha: .28),
+                    raio: BorderRadius.circular(_altura / 2),
+                    dica: 'Projeção do ano no ritmo atual',
+                    idLayout: 'Dashboard.limite.projecao',
+                  ),
+                ),
+              Positioned(
+                left: 0,
+                top: 0,
+                height: _altura,
+                width: math.max(_altura, largura * x(d.receita)),
+                child: Ct(
+                  cor: d.receita > 0 ? cor : Colors.transparent,
+                  raio: BorderRadius.circular(_altura / 2),
+                  idLayout: 'Dashboard.limite.receitaBarra',
+                ),
+              ),
+              for (final (posicao, rotulo) in marcas) ...[
+                Positioned(
+                  left: largura * posicao - 1,
+                  top: -3,
+                  width: 2,
+                  height: _altura + 6,
+                  child: Ct(
+                    cor: Theme.of(context).colorScheme.onSurface,
+                    idLayout: 'Dashboard.limite.marca',
+                  ),
+                ),
+                Positioned(
+                  left: largura * posicao - 40,
+                  width: 80,
+                  top: _altura + 5,
+                  child: Tx(
+                    rotulo,
+                    tam: Letra.apoio,
+                    alinhar: TextAlign.center,
+                    cor: Theme.of(context).colorScheme.onSurfaceVariant,
+                    idLayout: 'Dashboard.limite.marca.rotulo',
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 class _Composicao extends StatelessWidget {
   const _Composicao({
     required this.dados,
@@ -1149,5 +1533,263 @@ class _Marcador extends StatelessWidget {
     width: 8,
     height: 8,
     decoration: BoxDecoration(color: cor, shape: BoxShape.circle),
+  );
+}
+
+/// Cor do termômetro pelo nível: 0 verde, 1 amarelo, 2 laranja e 3 vermelho.
+Color _corDoNivel(int nivel, ColorScheme cores) => switch (nivel) {
+  0 => _verde,
+  1 => _amarelo,
+  2 => corAviso,
+  _ => cores.error,
+};
+
+/// Cor do ícone, do selo e da explicação: no fundo claro, o amarelo escurece; no escuro, todas
+/// clareiam.
+Color _corDoTextoDoNivel(int nivel, ColorScheme cores) {
+  final cor = _corDoNivel(nivel, cores);
+  if (cores.brightness == Brightness.dark) {
+    return Color.lerp(cor, Colors.white, .35)!;
+  }
+  return nivel == 1 ? _amareloEscuro : cor;
+}
+
+/// Janela da engrenagem do termômetro: a data das notas, o limite e o sublimite próprios do
+/// ano, a receita de fora do Cofre e as faixas de cor.
+void _abrirParametrosLimite(
+  App app,
+  String dono,
+  _Limite atual, {
+  required VoidCallback aoSalvar,
+}) {
+  unawaited(
+    app.emSegundoPlano(() async {
+      final Map p;
+      try {
+        p = await chamar<Map>('dashboard.limite_parametros', {
+          'dono': dono,
+          'ano': atual.ano,
+        });
+      } catch (e) {
+        app.toast('Não foi possível ler os parâmetros do limite: $e', erro: true);
+        return;
+      }
+      if (!app.viva || dono != app.prestador) return;
+      final ano = atual.ano;
+      final mei = '${p['regime']}' == '2';
+      final lei = (p['lei'] as Map?) ?? const {};
+      String reais(Object? v) => v is num && v > 0 ? brlDigitos('${v.toInt()}') : '';
+      int? centavos(String t) {
+        final d = t.replaceAll(RegExp(r'[^0-9]'), '');
+        return d.isEmpty ? null : int.parse(d);
+      }
+
+      String soDigitos(String t) {
+        final d = t.replaceAll(RegExp(r'[^0-9]'), '');
+        return d.length > 2 ? d.substring(0, 2) : d;
+      }
+
+      final data = Suspensa(
+        valor: '${p['data'] ?? 'competencia'}',
+        opcoes: const [
+          Opcao('competencia', 'Competência'),
+          Opcao('emissao', 'Emissão'),
+        ],
+      );
+      data.texto = data.textoDe(data.valor);
+      final limite = TextEditingController(text: reais(p['limite']));
+      final sublimite = TextEditingController(text: reais(p['sublimite']));
+      final fora = TextEditingController(text: reais(p['fora_do_cofre']));
+      final amarelo = TextEditingController(text: '${p['amarelo'] ?? 60}');
+      final laranja = TextEditingController(text: '${p['laranja'] ?? 80}');
+      String? falha;
+      var gravando = false;
+      late final Dialogo dialogo;
+
+      Future<void> salvar() async {
+        final a = int.tryParse(amarelo.text.trim());
+        final l = int.tryParse(laranja.text.trim());
+        if (a == null || l == null) {
+          falha = 'Digite as faixas de cor em porcentagem.';
+          dialogo.atualizar();
+          return;
+        }
+        gravando = true;
+        falha = null;
+        dialogo.atualizar();
+        try {
+          await chamar<Map>('dashboard.salvar_limite_parametros', {
+            'dono': dono,
+            'ano': ano,
+            'parametros': {
+              'data': data.valor ?? 'competencia',
+              'amarelo': a,
+              'laranja': l,
+              'limite': centavos(limite.text),
+              'sublimite': mei ? null : centavos(sublimite.text),
+              'fora_do_cofre': centavos(fora.text),
+            },
+          });
+        } catch (e) {
+          gravando = false;
+          falha = '$e';
+          dialogo.atualizar();
+          return;
+        }
+        if (dialogo.aberto) app.fecharDialogo();
+        app.toast('Parâmetros do limite de $ano salvos.');
+        aoSalvar();
+      }
+
+      Widget secao(String titulo, String id) => Tx(
+        titulo,
+        peso: FontWeight.w700,
+        idLayout: 'Texto.dashboard.limite.parametros.$id',
+      );
+      Widget ajuda(String texto, String id) => Tx(
+        texto,
+        tam: Letra.apoio,
+        cor: Colors.grey.shade700,
+        idLayout: 'Texto.dashboard.limite.parametros.$id',
+      );
+      final mensal = brlDigitos('${((lei['mensal'] as num?) ?? 0).toInt()}');
+      final fonte = '${lei['fonte'] ?? ''}';
+      final condicionado = lei['condicional'] == true
+          ? ', condicionado à previsão na lei orçamentária'
+          : '';
+
+      dialogo = Dialogo(
+        titulo: (_) => textoTitulo('Parâmetros do limite'),
+        largura: 560,
+        conteudo: (context) => col(
+          [
+            secao('Notas do Cofre', 'notas'),
+            ListaSuspensa(
+              estado: data,
+              rotulo: 'Contar as notas pela data de',
+              largura: TamanhosDashboard.campoDataLimite.largura!,
+              altura: TamanhosDashboard.campoDataLimite.altura,
+              desabilitado: gravando,
+              idLayout: TamanhosDashboard.campoDataLimite.id,
+            ),
+            ajuda(
+              'Entram as NFS-e de produção emitidas por este prestador; canceladas e substituídas ficam fora.',
+              'notasAjuda',
+            ),
+            secao('Limite em $ano', 'limite'),
+            lin(
+              [
+                CampoTexto(
+                  controle: limite,
+                  rotulo: 'Limite próprio',
+                  dica: 'Da lei: ${reais(lei['limite'])}',
+                  mascara: brlDigitos,
+                  desabilitado: gravando,
+                  largura: TamanhosDashboard.campoValorLimite.largura,
+                  altura: TamanhosDashboard.campoValorLimite.altura,
+                  idLayout: TamanhosDashboard.campoValorLimite.id,
+                ),
+                if (!mei)
+                  CampoTexto(
+                    controle: sublimite,
+                    rotulo: 'Sublimite próprio',
+                    dica: 'Da lei: ${reais(lei['sublimite'])}',
+                    mascara: brlDigitos,
+                    desabilitado: gravando,
+                    largura: TamanhosDashboard.campoValorLimite.largura,
+                    altura: TamanhosDashboard.campoValorLimite.altura,
+                    idLayout: 'Dashboard.limite.campoSublimite',
+                  ),
+              ],
+              quebra: true,
+              idLayout: 'Grupo.dashboard.limite.parametros.limite',
+            ),
+            ajuda(
+              'Em branco, vale o da lei ($fonte$condicionado). No ano de abertura, o limite é proporcional aos meses de atividade: $mensal por mês.',
+              'limiteAjuda',
+            ),
+            secao('Receita de fora do Cofre em $ano', 'fora'),
+            CampoTexto(
+              controle: fora,
+              rotulo: 'Receita de fora do Cofre',
+              mascara: brlDigitos,
+              desabilitado: gravando,
+              largura: TamanhosDashboard.campoValorLimite.largura,
+              altura: TamanhosDashboard.campoValorLimite.altura,
+              idLayout: 'Dashboard.limite.campoFora',
+            ),
+            ajuda(
+              'Vendas de mercadorias, notas de outro emissor ou de antes do Baiacu. Soma à receita das notas do Cofre.',
+              'foraAjuda',
+            ),
+            secao('Cores', 'cores'),
+            lin(
+              [
+                CampoTexto(
+                  controle: amarelo,
+                  rotulo: 'Amarelo a partir de',
+                  textoSufixo: const Tx('%', idLayout: 'Texto.dashboard.limite.parametros.pct'),
+                  mascara: soDigitos,
+                  desabilitado: gravando,
+                  largura: TamanhosDashboard.campoFaixaLimite.largura,
+                  altura: TamanhosDashboard.campoFaixaLimite.altura,
+                  idLayout: TamanhosDashboard.campoFaixaLimite.id,
+                ),
+                CampoTexto(
+                  controle: laranja,
+                  rotulo: 'Laranja a partir de',
+                  textoSufixo: const Tx('%', idLayout: 'Texto.dashboard.limite.parametros.pctLaranja'),
+                  mascara: soDigitos,
+                  desabilitado: gravando,
+                  largura: TamanhosDashboard.campoFaixaLimite.largura,
+                  altura: TamanhosDashboard.campoFaixaLimite.altura,
+                  idLayout: 'Dashboard.limite.campoLaranja',
+                ),
+              ],
+              quebra: true,
+              idLayout: 'Grupo.dashboard.limite.parametros.cores',
+            ),
+            ajuda(
+              'Verde abaixo do amarelo; vermelho ao chegar no limite.',
+              'coresAjuda',
+            ),
+            if (falha case final f?)
+              Tx(
+                f,
+                cor: Theme.of(context).colorScheme.error,
+                idLayout: 'Texto.dashboard.limite.parametros.falha',
+              ),
+          ],
+          espaco: 10,
+          idLayout: 'Grupo.dashboard.limite.parametros',
+        ),
+        acoes: (_) => [
+          Botao.texto(
+            'Cancelar',
+            aoClicar: app.fecharDialogo,
+            largura: TamanhosDashboard.cancelarParametrosLimite.largura,
+            altura: TamanhosDashboard.cancelarParametrosLimite.altura,
+            idLayout: TamanhosDashboard.cancelarParametrosLimite.id,
+          ),
+          Botao(
+            'Salvar',
+            icone: Icons.check,
+            desabilitado: gravando,
+            aoClicar: () => unawaited(salvar()),
+            largura: TamanhosDashboard.salvarParametrosLimite.largura,
+            altura: TamanhosDashboard.salvarParametrosLimite.altura,
+            idLayout: TamanhosDashboard.salvarParametrosLimite.id,
+          ),
+        ],
+      );
+      dialogo
+        ..aoDescartar(data.dispose)
+        ..aoDescartar(limite.dispose)
+        ..aoDescartar(sublimite.dispose)
+        ..aoDescartar(fora.dispose)
+        ..aoDescartar(amarelo.dispose)
+        ..aoDescartar(laranja.dispose);
+      app.mostrarDialogo(dialogo);
+    }),
   );
 }

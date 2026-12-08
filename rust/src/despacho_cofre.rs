@@ -40,6 +40,15 @@ fn pares(a: &Value, nome: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// O ano do termômetro: o pedido ou, sem ele, o ano corrente.
+fn ano_do_limite(a: &Value, hoje: chrono::NaiveDate) -> Res<i32> {
+    match a.get("ano").and_then(Value::as_i64) {
+        Some(ano) => i32::try_from(ano)
+            .map_err(|_| crate::erro::Erro::valor("Ano fora do calendário suportado.")),
+        None => Ok(chrono::Datelike::year(&hoje)),
+    }
+}
+
 pub fn executar(metodo: &str, a: &Value, avisar: Avisar) -> Option<Res<Value>> {
     Some(match metodo {
         "dashboard.resumo" => (|| {
@@ -50,6 +59,22 @@ pub fn executar(metodo: &str, a: &Value, avisar: Avisar) -> Option<Res<Value>> {
                 .unwrap_or_default();
             crate::dashboard::resumo(
                 dono, texto(a, "ini")?, texto(a, "fim")?, logico(a, "competencia"), logico(a, "movimento"), &anteriores,
+            )
+        })(),
+        "dashboard.limite_anual" => (|| {
+            let hoje = chrono::Local::now().date_naive();
+            crate::dashboard::limite_anual(texto(a, "dono")?, ano_do_limite(a, hoje)?, hoje)
+        })(),
+        "dashboard.limite_parametros" => (|| {
+            let hoje = chrono::Local::now().date_naive();
+            crate::dashboard::limite_parametros(texto(a, "dono")?, ano_do_limite(a, hoje)?)
+        })(),
+        "dashboard.salvar_limite_parametros" => (|| {
+            let hoje = chrono::Local::now().date_naive();
+            crate::dashboard::salvar_limite_parametros(
+                texto(a, "dono")?,
+                ano_do_limite(a, hoje)?,
+                a.get("parametros").unwrap_or(&Value::Null),
             )
         })(),
         // ---- busca --------------------------------------------------------------------- //

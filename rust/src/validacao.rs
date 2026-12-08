@@ -16,7 +16,8 @@ pub const NS_NFSE: &str = "http://www.sped.fazenda.gov.br/nfse";
 pub const NS_DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 
 /// Se `mensagem` é "Element '{ns}<tag>': [facet 'pattern'] The value '<valor>' is not accepted by
-/// the pattern '<padrao>'.", devolve (tag, valor).
+/// the pattern '<padrao>'.", devolve (tag, valor). Num atributo ("Element '{ns}<tag>', attribute
+/// '<nome>': ..."), devolve (nome do atributo, valor).
 fn erro_de_padrao<'a>(mensagem: &'a str, padrao: &str) -> Option<(&'a str, &'a str)> {
     let resto = mensagem.strip_prefix("Element '{")?;
     let (ns, resto) = resto.split_once('}')?;
@@ -24,6 +25,10 @@ fn erro_de_padrao<'a>(mensagem: &'a str, padrao: &str) -> Option<(&'a str, &'a s
         return None;
     }
     let (tag, resto) = resto.split_once("': [facet 'pattern'] The value '")?;
+    let tag = match tag.split_once("', attribute '") {
+        Some((_, atributo)) => atributo,
+        None => tag,
+    };
     if tag.is_empty() || !tag.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
@@ -35,22 +40,43 @@ fn erro_de_padrao<'a>(mensagem: &'a str, padrao: &str) -> Option<(&'a str, &'a s
     Some((tag, valor))
 }
 
-/// CHAVE DE ACESSO com CNPJ ALFANUMÉRICO — falso positivo do XSD oficial v1.01. O tipo
-/// TSChaveNFSe só deixa letras nas posições 7 a 20, mas o CNPJ do emitente fica nas posições 10
-/// a 23 da chave (é a regra do Id da NFS-e, cujo padrão no MESMO arquivo está certo:
-/// 'NFS[0-9]{9}[0-9A-Z]{14}[0-9]{27}'). A conferência local não pode ser mais estreita que a
-/// chave que a própria SEFIN gerou: quem decide é ela, no envio.
-pub fn chave_falso_positivo_oficial(mensagem: &str) -> bool {
-    let Some((_, valor)) = erro_de_padrao(mensagem, "[0-9]{6}([0-9A-Z]{14})[0-9]{30}") else {
-        return false;
-    };
-    let b = valor.as_bytes();
+/// A chave de acesso como a SEFIN gera: 9 dígitos (município, ambiente, tipo de inscrição), o
+/// documento do emitente (14 posições, com letras no CNPJ alfanumérico), 22 dígitos (número da
+/// NFS-e, ano/mês e, desde o release 3 da NT 009, a série da DPS), o código aleatório (4
+/// posições que podem ter letras: NT 009 v1.02, item 2.17) e o DV.
+fn chave_da_sefin(b: &[u8]) -> bool {
+    let alfa = |c: &u8| c.is_ascii_digit() || c.is_ascii_uppercase();
     b.len() == 50
         && b[..9].iter().all(u8::is_ascii_digit)
-        && b[9..23]
-            .iter()
-            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
-        && b[23..].iter().all(u8::is_ascii_digit)
+        && b[9..23].iter().all(alfa)
+        && b[23..45].iter().all(u8::is_ascii_digit)
+        && b[45..49].iter().all(alfa)
+        && b[49].is_ascii_digit()
+}
+
+/// CHAVE DE ACESSO recusada sem razão pelos XSD oficiais (v1.01 e o de homologação de 24/11/2026):
+/// - CNPJ ALFANUMÉRICO: o tipo TSChaveNFSe só deixa letras nas posições 7 a 20, mas o CNPJ do
+///   emitente fica nas posições 10 a 23 (o padrão do Id da NFS-e, no MESMO arquivo, está certo:
+///   'NFS[0-9]{9}[0-9A-Z]{14}[0-9]{27}');
+/// - código aleatório com letras, que a SEFIN de homologação gera desde 08/12/2026: TSChaveNFSe
+///   e o Id do pedido de registro de evento ("PRE" + chave + tipo do evento) ainda pedem números
+///   no fim da chave.
+///
+/// A conferência local não pode ser mais estreita que a chave que a própria SEFIN gerou: quem
+/// decide é ela, no envio.
+pub fn chave_falso_positivo_oficial(mensagem: &str) -> bool {
+    if let Some((_, valor)) = erro_de_padrao(mensagem, "[0-9]{6}([0-9A-Z]{14})[0-9]{30}") {
+        return chave_da_sefin(valor.as_bytes());
+    }
+    let padrao_evento = "PRE[0-9]{8}(1[0-9]{14}|2[0-9A-Z]{14})[0-9]{33}";
+    if let Some((_, valor)) = erro_de_padrao(mensagem, padrao_evento) {
+        let b = valor.as_bytes();
+        return b.len() == 59
+            && b.starts_with(b"PRE")
+            && chave_da_sefin(&b[3..53])
+            && b[53..].iter().all(u8::is_ascii_digit);
+    }
+    false
 }
 
 /// Série de 1 a 5 dígitos recusada pelo padrão '^0{0,4}\d{1,5}$' do XSD oficial (o validador

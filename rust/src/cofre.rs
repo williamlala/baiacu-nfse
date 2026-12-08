@@ -1413,7 +1413,7 @@ pub fn interpretar_resposta(corpo: &[u8]) -> Res<(String, Vec<Value>, Vec<String
 
 /// Endereço do ADN do ambiente: `adn_base_url` em endpoints.ini [ambiente_N] ou, sem ele, o
 /// endereço oficial. É o mesmo arquivo de onde a emissão lê a SEFIN.
-fn base_adn(amb: &str) -> String {
+pub(crate) fn base_adn(amb: &str) -> String {
     let oficial = format!("https://{}", host(amb).unwrap_or(""));
     let arquivo = caminhos::recurso(&["configs"]).join("endpoints.ini");
     crate::ini::Ini::de_arquivo(&arquivo, false)

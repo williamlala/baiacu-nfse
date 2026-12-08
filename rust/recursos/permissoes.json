@@ -14,7 +14,8 @@
     "padrao": 1,
     "fixo": false,
     "metodos": [
-      "emissao.preview"
+      "emissao.preview",
+      "emissao.aliquota_municipal"
     ]
   },
   {
@@ -518,6 +519,16 @@
     ]
   },
   {
+    "id": "config.backup.automatico",
+    "rotulo": "Configurar o backup automático",
+    "pai": "config.backup",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "backup.automatico_salvar"
+    ]
+  },
+  {
     "id": "config.backup.restaurar",
     "rotulo": "Restaurar backup",
     "pai": "config.backup",
@@ -872,7 +883,19 @@
     "padrao": 1,
     "fixo": false,
     "metodos": [
-      "dashboard.resumo"
+      "dashboard.resumo",
+      "dashboard.limite_anual",
+      "dashboard.limite_parametros"
+    ]
+  },
+  {
+    "id": "dashboard.limite",
+    "rotulo": "Alterar os parâmetros do limite do MEI e do Simples",
+    "pai": "dashboard",
+    "padrao": 3,
+    "fixo": false,
+    "metodos": [
+      "dashboard.salvar_limite_parametros"
     ]
   }
 ]

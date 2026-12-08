@@ -14,10 +14,15 @@
 //! `service/`. Quem atualiza pelo botão continua com o atualizador da versão em que rodou o
 //! instalador pela última vez — no pior caso, o da 1.0.0.2 — até rodar um instalador. Então:
 //! 1. `Baiacu NFS-e.exe --baiacu-validar-inicializacao` tem de sair com o código 42 (main.dart);
-//! 2. os argumentos e o formato do pacote não mudam (`Baiacu-NFS-e-<versão>-windows.zip`, o
-//!    primeiro .zip da release em ordem alfabética, com raiz "Baiacu NFS-e/",
-//!    release-version.txt, data/app.so, data/dll/nucleo.dll, .sha256 e .sig.json com o
-//!    manifesto v1): versões antigas pegam o primeiro .zip e o atualizador procura esse nome;
+//! 2. os argumentos e o formato do pacote não mudam (raiz "Baiacu NFS-e/", release-version.txt,
+//!    data/app.so, data/dll/nucleo.dll, .sha256 e .sig.json com o manifesto v1, cujo rótulo é
+//!    sempre `Baiacu-NFS-e-<versão>-windows.zip`). O nome do anexo mudou na 1.1.0, a ponte: até
+//!    ela, o pacote era o `-windows.zip`, que o serviço atualizador instalado até a 1.0.0.9 baixa
+//!    pelo nome exato. A 1.1.0 publica os dois (`atualizacao` e `portatil` no catálogo), pede o
+//!    instalador uma vez (INSTALADOR_MINIMO) e traz o serviço que lê o catálogo. Depois dela, só
+//!    o `-x64-portable.zip`: a 1.0.0.8 e a 1.0.0.9 não enxergam essas versões (só conhecem
+//!    `atualizacao`) e passam pela 1.1.0, que nunca pode sair do GitHub; os programas até a 1.0.0.7
+//!    pegam o primeiro .zip da release;
 //! 3. nada pode depender só do que o instalador cria (serviço de dados, ACLs, marcadores
 //!    novos): sem o serviço, o programa abre no modo antigo e pede para concluir a atualização.
 //! Testar sempre com NFSe/temp/testes/rodar_ensaio_atualizador.py antes de publicar.
@@ -38,12 +43,13 @@ use crate::erro::{Erro, Res};
 use crate::rede::{Sessao, Tempo};
 
 /// Versão deste programa. `compilar_exe.py` confere que é a mesma do `pubspec.yaml`.
-pub const VERSAO: &str = "1.0.0.9";
+pub const VERSAO: &str = "1.1.0";
 /// Versão mínima do instalador para esta versão funcionar por inteiro. Uma instalação cujo último
 /// instalador é anterior (ou que veio pelo botão de uma versão sem o registro, como a 1.0.0.7)
 /// pede, uma vez, para concluir a atualização pelo instalador. `compilar_exe.py` grava este
 /// valor no catálogo da release: quem instalou antes dele recebe a versão pelo instalador.
-pub const INSTALADOR_MINIMO: &str = "1.0.0.8";
+/// 1.1.0: troca o serviço atualizador pelo que acha o pacote no catálogo (o `-x64-portable.zip`).
+pub const INSTALADOR_MINIMO: &str = "1.1.0";
 /// Repositório onde saem as versões novas (dono/nome).
 pub const REPOSITORIO: &str = "williamlala/baiacu-nfse";
 /// Nome do executável do programa empacotado.
@@ -435,6 +441,15 @@ impl Release {
         })
     }
 
+    /// O pacote do botão (desde a 1.1.0, o `-x64-portable.zip`; antes, o `-windows.zip`).
+    pub fn pacote(&self) -> Res<Arquivo> {
+        let funcao = baiacu_atualizador::PACKAGE_ROLES
+            .into_iter()
+            .find(|f| self.catalogo.file(f).is_some())
+            .unwrap_or(baiacu_atualizador::FILE_UPDATE);
+        self.arquivo(funcao)
+    }
+
     /// Endereço e tamanho de um anexo pelo nome.
     pub fn anexo(&self, nome: &str) -> Res<(String, u64)> {
         self.anexos.get(nome).cloned().ok_or_else(|| {
@@ -474,17 +489,17 @@ fn catalogo_da(r: &Value) -> Res<Catalog> {
         .map_err(|e| erro(format!("O catálogo da versão {versao} foi recusado: {e}")))
 }
 
-/// A versão mais nova que `atual` com um arquivo de `funcao` (a atualização do Baiacu ou o
+/// A versão mais nova que `atual` com um arquivo de uma das `funcoes` (o pacote do Baiacu ou o
 /// instalador do servidor). Só baixa os catálogos das versões mais novas que `atual`, da mais
 /// nova para trás: uma versão só do servidor não esconde a última do Baiacu, e vice-versa.
-fn mais_nova_com(lista: &Value, funcao: &str, atual: &str) -> Res<Option<Release>> {
+fn mais_nova_com(lista: &Value, funcoes: &[&str], atual: &str) -> Res<Option<Release>> {
     for r in candidatas(lista)
         .into_iter()
         .filter(|r| mais_nova(&versao_da_tag(r), atual))
         .take(MAX_CATALOGOS)
     {
         let release = release_de(r, catalogo_da(r)?);
-        if release.catalogo.file(funcao).is_some() {
+        if funcoes.iter().any(|f| release.catalogo.file(f).is_some()) {
             return Ok(Some(release));
         }
     }
@@ -501,7 +516,7 @@ fn ultima_release() -> Res<Release> {
         let _ = guardar_consulta(&antes, &e, None);
     }
     let lista = lista?.ok_or_else(|| erro(SEM_PUBLICACAO))?;
-    mais_nova_com(&lista, baiacu_atualizador::FILE_UPDATE, VERSAO)?
+    mais_nova_com(&lista, &baiacu_atualizador::PACKAGE_ROLES, VERSAO)?
         .ok_or_else(|| erro(format!("Você já está na versão mais recente ({VERSAO}).")))
 }
 
@@ -576,7 +591,7 @@ pub fn ultima_com(funcao: &str, atual: &str) -> Res<Option<ReleaseServidor>> {
     let Some(lista) = lista_releases(None)? else {
         return Ok(None);
     };
-    mais_nova_com(&lista, funcao, atual)?
+    mais_nova_com(&lista, &[funcao], atual)?
         .map(|r| {
             Ok(ReleaseServidor {
                 setup: r.arquivo(funcao)?,
@@ -634,15 +649,15 @@ pub fn verificar(automatica: bool, ao_entrar: bool) -> Res<Value> {
     if candidatas(&lista).is_empty() {
         return Ok(sem_publicacao);
     }
-    let Some(r) = mais_nova_com(&lista, baiacu_atualizador::FILE_UPDATE, VERSAO)? else {
+    let Some(r) = mais_nova_com(&lista, &baiacu_atualizador::PACKAGE_ROLES, VERSAO)? else {
         return Ok(json!({ "disponivel": false, "consultou": true, "versao_atual": VERSAO }));
     };
     let suprimida = automatica && (!e.automatica || e.pular == r.versao);
     let exige = exige_instalador(&r.catalogo);
     let baixa = if exige {
-        baiacu_atualizador::FILE_INSTALLER
+        r.catalogo.file(baiacu_atualizador::FILE_INSTALLER)
     } else {
-        baiacu_atualizador::FILE_UPDATE
+        r.catalogo.package()
     };
     Ok(json!({
         "disponivel": !suprimida,
@@ -650,7 +665,7 @@ pub fn verificar(automatica: bool, ao_entrar: bool) -> Res<Value> {
         "versao_atual": VERSAO,
         "versao": r.versao,
         "pagina": r.pagina,
-        "tamanho": r.catalogo.file(baixa).map_or(0, |f| f.size),
+        "tamanho": baixa.map_or(0, |f| f.size),
         "instalavel": instalado().is_some(),
         "exige_instalador": exige,
     }))
@@ -792,7 +807,7 @@ pub fn baixar(versao_exibida: Option<&str>, avisar: Avisar) -> Res<Value> {
         .map_err(|e| erro(e.to_string()))?;
         return Ok(json!({"versao": r.versao, "protegido": true}));
     }
-    let pacote = r.arquivo(baiacu_atualizador::FILE_UPDATE)?;
+    let pacote = r.pacote()?;
     let pasta = pasta_trabalho();
     let _ = fs::remove_dir_all(&pasta);
     fs::create_dir_all(&pasta)?;
@@ -805,7 +820,9 @@ pub fn baixar(versao_exibida: Option<&str>, avisar: Avisar) -> Res<Value> {
     let manifesto =
         baiacu_atualizador::verify(&assinatura.corpo, baiacu_atualizador::PUBLIC_KEY, &r.versao)
             .map_err(|e| erro(format!("Assinatura inválida: {e}")))?;
-    if manifesto.sha256.to_ascii_lowercase() != pacote.sha256 || manifesto.file != pacote.nome {
+    // O manifesto leva sempre o rótulo `-windows.zip` (conferido em `verify`), mesmo quando o
+    // pacote publicado é o `-x64-portable.zip`: o que liga os dois é a impressão digital.
+    if manifesto.sha256.to_ascii_lowercase() != pacote.sha256 {
         return Err(erro("O pacote assinado não confere com o catálogo da versão."));
     }
     fs::write(pasta.join("release.sig.json"), &assinatura.corpo)?;
@@ -836,7 +853,7 @@ pub fn pelo_instalador(versao: Option<&str>, avisar: Avisar) -> Res<Value> {
         release_desta_versao()?
     } else {
         let lista = lista_releases(None)?.ok_or_else(|| erro(SEM_PUBLICACAO))?;
-        let r = mais_nova_com(&lista, baiacu_atualizador::FILE_UPDATE, VERSAO)?
+        let r = mais_nova_com(&lista, &baiacu_atualizador::PACKAGE_ROLES, VERSAO)?
             .ok_or_else(|| erro(format!("Você já está na versão mais recente ({VERSAO}).")))?;
         if r.versao != versao {
             return Err(erro(
@@ -1126,6 +1143,44 @@ mod testes {
         // Fora do catálogo.
         let erro = r.arquivo(baiacu_atualizador::FILE_SERVER).unwrap_err();
         assert!(erro.msg.contains("instalador do servidor"));
+    }
+
+    #[test]
+    fn pacote_do_botao_prefere_o_portatil_e_aceita_o_antigo() {
+        let v = |versao: &str, nomes: &[&str]| {
+            json!({"tag_name": format!("v{versao}"), "assets": nomes.iter().map(|n| anexo(n)).collect::<Vec<_>>()})
+        };
+        // Depois da ponte: só o portátil.
+        let r = release_de(
+            &v("1.1.1", &["Baiacu-NFS-e-1.1.1-x64-portable.zip"]),
+            catalogo("1.1.1", &[("portatil", "Baiacu-NFS-e-1.1.1-x64-portable.zip")]),
+        );
+        assert_eq!(r.pacote().unwrap().nome, "Baiacu-NFS-e-1.1.1-x64-portable.zip");
+        // A ponte (1.1.0): os dois; o portátil vence.
+        let r = release_de(
+            &v("1.1.0", &["Baiacu-NFS-e-1.1.0-windows.zip", "Baiacu-NFS-e-1.1.0-x64-portable.zip"]),
+            catalogo(
+                "1.1.0",
+                &[
+                    ("atualizacao", "Baiacu-NFS-e-1.1.0-windows.zip"),
+                    ("portatil", "Baiacu-NFS-e-1.1.0-x64-portable.zip"),
+                ],
+            ),
+        );
+        assert_eq!(r.pacote().unwrap().nome, "Baiacu-NFS-e-1.1.0-x64-portable.zip");
+        // Só o antigo.
+        let r = release_de(
+            &v("1.0.0.9", &["Baiacu-NFS-e-1.0.0.9-windows.zip"]),
+            catalogo("1.0.0.9", &[("atualizacao", "Baiacu-NFS-e-1.0.0.9-windows.zip")]),
+        );
+        assert_eq!(r.pacote().unwrap().nome, "Baiacu-NFS-e-1.0.0.9-windows.zip");
+        // Release só do servidor: sem pacote.
+        let r = release_de(
+            &v("1.1.2", &["Baiacu-NFS-e-Server-1.1.2-windows-x64-setup.exe"]),
+            catalogo("1.1.2", &[("servidor", "Baiacu-NFS-e-Server-1.1.2-windows-x64-setup.exe")]),
+        );
+        assert!(r.pacote().unwrap_err().msg.contains("pacote de atualização"));
+        assert!(r.catalogo.package().is_none());
     }
 
     #[test]

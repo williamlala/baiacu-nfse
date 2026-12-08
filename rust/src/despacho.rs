@@ -53,17 +53,36 @@ pub(crate) fn com_acesso<T>(metodo: &str, executar: impl FnOnce() -> Res<T>) -> 
     if metodo == "registro.registrar" || metodo == "nucleo.definir_raiz" {
         return com_acesso_interno(metodo, executar);
     }
-    let _base = banco::reservar_acesso(matches!(metodo, "backup.fazer" | "backup.restaurar" | "banco.restaurar_de"))?;
+    use crate::backup;
+    // O backup avisa que está em curso ANTES de pegar a base: quem chega depois espera por ele.
+    let _backup = backup::e_backup(metodo).then(backup::marcar);
+    let exclusivo = backup::e_backup(metodo) || matches!(metodo, "backup.restaurar" | "banco.restaurar_de");
+    let inicio = std::time::Instant::now();
+    let _base = loop {
+        match banco::reservar_acesso(exclusivo) {
+            Err(e) if e.tipo == "BaseEmUso" && !exclusivo && backup::esperar_backup(inicio) => continue,
+            Err(e) if e.tipo == "BaseEmUso" && !exclusivo && backup::ativo() => {
+                return Err(Erro::novo("BaseEmUso", backup::MSG_AINDA_EM_BACKUP));
+            }
+            // O backup espera terminar o que já estava em curso quando ele foi pedido.
+            Err(e) if e.tipo == "BaseEmUso" && _backup.is_some() && backup::esperar_operacoes(inicio) => {
+                continue;
+            }
+            resultado => break resultado?,
+        }
+    };
     com_acesso_interno(metodo, executar)
 }
 
 pub(crate) fn com_acesso_interno<T>(metodo: &str, executar: impl FnOnce() -> Res<T>) -> Res<T> {
-    use crate::backup::{ACESSO, verificar_recuperacao};
+    use crate::backup::{self, ACESSO, verificar_recuperacao};
     if metodo == "registro.registrar" {
         return executar();
     }
-    if metodo == "backup.fazer" {
-        return executar(); // O backup bloqueia gravações enquanto fotografa os dois bancos.
+    if backup::e_backup(metodo) {
+        // O backup bloqueia gravações enquanto fotografa os dois bancos.
+        let _backup = backup::marcar();
+        return executar();
     }
     // Trocar a senha mestra regrava o banco inteiro: nada pode gravar no antigo enquanto isso.
     if matches!(
@@ -81,12 +100,23 @@ pub(crate) fn com_acesso_interno<T>(metodo: &str, executar: impl FnOnce() -> Res
         }
         return executar();
     }
-    let _acesso = ACESSO.try_read().or_else(|e| match e {
-        std::sync::TryLockError::Poisoned(p) => Ok(p.into_inner()),
-        std::sync::TryLockError::WouldBlock => Err(Erro::runtime(
-            "A restauração do backup está em andamento. Tente novamente ao concluir.",
-        )),
-    })?;
+    // Enquanto um backup fotografa os bancos, a operação espera por ele (até um limite).
+    let inicio = std::time::Instant::now();
+    let _acesso = loop {
+        match ACESSO.try_read() {
+            Ok(acesso) => break acesso,
+            Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if backup::esperar_backup(inicio) => continue,
+            Err(std::sync::TryLockError::WouldBlock) if backup::ativo() => {
+                return Err(Erro::runtime(backup::MSG_AINDA_EM_BACKUP));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(Erro::runtime(
+                    "A restauração do backup está em andamento. Tente novamente ao concluir.",
+                ));
+            }
+        }
+    };
     verificar_recuperacao()?;
     executar()
 }

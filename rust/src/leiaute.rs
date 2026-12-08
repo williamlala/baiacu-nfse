@@ -71,6 +71,12 @@ pub fn versao_do_novo() -> Res<String> {
     Ok(v)
 }
 
+/// O atributo `versao` da DPS no leiaute novo (`[schemas] versao_dps_nt009`, ex.: 1.02). Vazio:
+/// fica o da config da nota (`[schemas] versao`).
+pub fn versao_dps_do_novo() -> String {
+    opcao("versao_dps_nt009")
+}
+
 pub fn versao_do_futuro() -> Res<String> {
     let v = opcao("versao_nt009_futuro");
     if v.is_empty() {
@@ -314,6 +320,11 @@ pub fn para_o_novo(cfg: &Ini) -> Res<Ini> {
         if novo.val("dps", opcao, "").trim().is_empty() {
             novo.por("dps", opcao, padrao);
         }
+    }
+    // A versão do leiaute novo (1.02 desde 08/12/2026 na homologação), e não a do em vigor.
+    let versao = versao_dps_do_novo();
+    if !versao.is_empty() {
+        novo.por("dps", "versao", &versao);
     }
     Ok(novo)
 }

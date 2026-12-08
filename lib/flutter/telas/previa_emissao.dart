@@ -48,6 +48,8 @@ void abrirPreviaEmissao(
     idLayout: 'Janela.emitir.Dialogo.previa',
   );
   app.mostrarDialogo(d);
+  // A alíquota do município vem do ADN: a prévia abre na hora e o cartão se completa depois.
+  previa.consultarAliquota();
 }
 
 class _Previa {
@@ -61,6 +63,10 @@ class _Previa {
   Dialogo? dialogo;
   int aba = 0;
   bool comAssinatura = false;
+
+  /// Alíquota do ISSQN pelos parâmetros do município: `situacao` é 'consultando', 'ok' ou 'erro'
+  /// (vazio antes de consultar); com 'ok' vêm os campos de `emissao.aliquota_municipal`.
+  final aliquota = ValueNotifier<Map<String, dynamic>>(const {});
 
   bool get _temAssinada => (pv['xml_assinado'] as String?)?.isNotEmpty ?? false;
 
@@ -94,6 +100,13 @@ class _Previa {
             if (destaques.isNotEmpty) ...[
               const SizedBox(height: 14),
               _destaques(esquema, destaques),
+            ],
+            if (_consulta.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              ValueListenableBuilder<Map<String, dynamic>>(
+                valueListenable: aliquota,
+                builder: (context, a, _) => _issqnDoMunicipio(esquema, a),
+              ),
             ],
             const SizedBox(height: 14),
             LayoutBuilder(
@@ -394,6 +407,188 @@ class _Previa {
             ), idLayout: 'Texto.previa_emissao.texto414'),
         ),
       ],
+    );
+  }
+
+  // ---- ISSQN pelos parâmetros do município ---------------------------------------------- //
+  static String _maiuscula(String s) =>
+      s.isEmpty ? s : s[0].toUpperCase() + s.substring(1);
+
+  Map<String, dynamic> get _consulta => Map<String, dynamic>.from(
+    (pv['aliquota_consulta'] as Map?) ?? const {},
+  );
+
+  /// Pergunta ao ADN a alíquota que o município parametrizou para o serviço na competência.
+  Future<void> consultarAliquota() async {
+    final consulta = _consulta;
+    if (consulta['consultar'] != true) return;
+    if (aliquota.value['situacao'] == 'consultando') return;
+    aliquota.value = const {'situacao': 'consultando'};
+    try {
+      final r = await chamar<Map>('emissao.aliquota_municipal', {
+        'prestador': argumentos['prestador'],
+        'ambiente': argumentos['ambiente'],
+        'consulta': consulta,
+      });
+      aliquota.value = {'situacao': 'ok', ...Map<String, dynamic>.from(r)};
+    } catch (e) {
+      aliquota.value = {'situacao': 'erro', 'mensagem': '$e'};
+    }
+  }
+
+  /// O cartão "ISSQN pelos parâmetros do município": a alíquota do ADN, o valor estimado e o
+  /// que vale saber (Simples, retenção). Só informa: a DPS não leva a alíquota.
+  Widget _issqnDoMunicipio(ColorScheme esquema, Map<String, dynamic> a) {
+    final c = _consulta;
+    final consultar = c['consultar'] == true;
+    final situacao = '${a['situacao'] ?? ''}';
+    final apagado = esquema.onSurfaceVariant;
+    final notas = [for (final n in (c['notas'] as List?) ?? const []) '$n'];
+    final achada = situacao == 'ok' && a['encontrada'] == true;
+    final incidencia = '${a['incidencia'] ?? ''}'.toUpperCase();
+
+    Widget numero(String rotulo, String valor, String id) => col(
+      [
+        Tx(rotulo, tam: Letra.apoio, cor: apagado, idLayout: 'Texto.previa_emissao.issqn.$id.rotulo'),
+        Tx(
+          valor,
+          tam: Letra.subtitulo,
+          peso: FontWeight.w700,
+          cor: esquema.onSurface,
+          idLayout: 'Texto.previa_emissao.issqn.$id.valor',
+        ),
+      ],
+      espaco: 2,
+      idLayout: 'Grupo.previa_emissao.issqn.$id',
+    );
+
+    // O município em destaque, logo acima dos números (ou da resposta do ADN).
+    final cidade = lin(
+      [
+        Ico(Icons.place_outlined, tamanho: 18, cor: esquema.primary, idLayout: 'Icone.previa_emissao.issqn.cidade'),
+        Flexible(
+          child: Tx('${c['municipio_texto'] ?? ''}', tam: Letra.subtitulo, peso: FontWeight.w700, idLayout: 'Texto.previa_emissao.issqn.cidade'),
+        ),
+      ],
+      espaco: 4,
+      idLayout: 'Grupo.previa_emissao.issqn.cidade',
+    );
+
+    final List<Widget> corpo;
+    if (!consultar) {
+      corpo = [
+        Tx('${c['motivo'] ?? ''}', cor: apagado, idLayout: 'Texto.previa_emissao.issqn.motivo'),
+      ];
+    } else if (situacao == 'consultando' || situacao.isEmpty) {
+      corpo = [
+        cidade,
+        lin(
+          [
+            const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+            Expanded(
+              child: Tx('Consultando a alíquota no ADN…', cor: apagado, idLayout: 'Texto.previa_emissao.issqn.consultando'),
+            ),
+          ],
+          espaco: 8,
+          idLayout: 'Grupo.previa_emissao.issqn.consultando',
+        ),
+      ];
+    } else if (situacao == 'erro') {
+      corpo = [
+        cidade,
+        Tx('${a['mensagem'] ?? ''}', cor: esquema.error, idLayout: 'Texto.previa_emissao.issqn.erro'),
+      ];
+    } else if (!achada) {
+      corpo = [
+        cidade,
+        Tx(
+          'O município não tem alíquota parametrizada no ADN para o serviço ${a['servico'] ?? ''} na competência ${c['competencia_texto']}.',
+          idLayout: 'Texto.previa_emissao.issqn.semAliquota',
+        ),
+        if ('${a['mensagem'] ?? ''}'.isNotEmpty)
+          Tx('Resposta do ADN: ${a['mensagem']}', tam: Letra.apoio, cor: apagado, idLayout: 'Texto.previa_emissao.issqn.respostaAdn'),
+      ];
+    } else {
+      corpo = [
+        cidade,
+        Wrap(
+          spacing: 32,
+          runSpacing: 10,
+          children: [
+            numero('Alíquota do ISSQN', '${a['aliquota_texto']}', 'aliquota'),
+            if (a['estimar'] == true) ...[
+              numero('ISSQN estimado', '${a['issqn_texto']}', 'estimado'),
+              numero('Base de cálculo', '${a['base_texto']}', 'base'),
+            ],
+          ],
+        ),
+        if (incidencia.startsWith('N'))
+          Tx('O município informa que não há incidência do ISSQN para este serviço.', tam: Letra.apoio, cor: corAviso, idLayout: 'Texto.previa_emissao.issqn.semIncidencia'),
+      ];
+    }
+
+    return Ct(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      cor: esquema.surface,
+      raio: BorderRadius.circular(12),
+      borda: Border.all(color: esquema.outlineVariant),
+      idLayout: 'Cartao.previa_emissao.issqnMunicipio',
+      child: col(
+        [
+          lin(
+            [
+              Ct(
+                padding: const EdgeInsets.all(6),
+                cor: esquema.primary.withValues(alpha: 0.1),
+                raio: BorderRadius.circular(8),
+                idLayout: 'Cartao.previa_emissao.issqnMunicipio.fundoIcone',
+                child: Ico(Icons.account_balance_outlined, tamanho: 16, cor: esquema.primary, idLayout: 'Icone.previa_emissao.issqnMunicipio'),
+              ),
+              Expanded(
+                child: col(
+                  [
+                    Tx('ISSQN pelos parâmetros do município', tam: Letra.subtitulo, peso: FontWeight.w700, idLayout: 'Texto.previa_emissao.issqn.titulo'),
+                    if (consultar)
+                      Tx(
+                        '${_maiuscula('${c['local'] ?? ''}')} · competência ${c['competencia_texto']}',
+                        tam: Letra.apoio,
+                        cor: apagado,
+                        idLayout: 'Texto.previa_emissao.issqn.onde',
+                      ),
+                  ],
+                  espaco: 2,
+                  idLayout: 'Grupo.previa_emissao.issqn.titulo',
+                ),
+              ),
+              if (situacao == 'erro')
+                Botao.texto(
+                  'Tentar de novo',
+                  icone: Icons.refresh,
+                  aoClicar: consultarAliquota,
+                  largura: TamanhosEmitir.botaoTentarAliquota.largura,
+                  altura: TamanhosEmitir.botaoTentarAliquota.altura,
+                  idLayout: 'TamanhosEmitir.botaoTentarAliquota',
+                ),
+            ],
+            espaco: 10,
+            idLayout: 'Grupo.previa_emissao.issqn.cabecalho',
+          ),
+          ...corpo,
+          if (consultar)
+            Tx(
+              [
+                'Só para conferir: a DPS não leva a alíquota, e a SEFIN Nacional aplica a do município na emissão.',
+                ...notas,
+              ].join(' '),
+              tam: Letra.apoio,
+              cor: apagado,
+              idLayout: 'Texto.previa_emissao.issqn.nota',
+            ),
+        ],
+        espaco: 10,
+        cruzado: CrossAxisAlignment.stretch,
+        idLayout: 'Grupo.previa_emissao.issqn',
+      ),
     );
   }
 

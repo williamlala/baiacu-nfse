@@ -648,19 +648,20 @@ fn service_update(args: Vec<OsString>, running: impl FnOnce() -> Result<()>) -> 
         .timeout_global(Some(Duration::from_secs(300)))
         .build()
         .new_agent();
+    // A versão pedida, pela tag: outra release marcada como a mais recente (só do servidor, ou
+    // uma versão que pede o instalador) não impede de preparar esta.
     let release: serde_json::Value = agent
         .get(&format!(
-            "https://api.github.com/repos/{}/releases/latest",
+            "https://api.github.com/repos/{}/releases/tags/v{desired}",
             update::REPO
         ))
         .header("User-Agent", "Baiacu-Updater")
         .call()?
         .body_mut()
         .read_json()?;
-    if release["tag_name"].as_str() != Some(&format!("v{desired}")) {
-        return Err("A release mudou. Abra o Baiacu e procure novamente.".into());
+    if release["draft"].as_bool() == Some(true) || release["prerelease"].as_bool() == Some(true) {
+        return Err(format!("A versão {desired} não está publicada.").into());
     }
-    let file = format!("Baiacu-NFS-e-{desired}-windows.zip");
     let url = |name: &str| -> Result<String> {
         release["assets"]
             .as_array()
@@ -673,24 +674,27 @@ fn service_update(args: Vec<OsString>, running: impl FnOnce() -> Result<()>) -> 
     let temp = tempfile::Builder::new()
         .prefix("stage-")
         .tempdir_in(root.join("service"))?;
-    // O .sha256 publicado vem primeiro: um pacote já preparado só é reaproveitado se for
-    // exatamente o publicado agora (a mesma versão pode ter sido republicada).
-    let sha_file = temp.path().join("release.sha256");
+    // O catálogo assinado da versão vem primeiro: ele diz qual é o pacote (desde a 1.1.0, o
+    // -x64-portable.zip) e a impressão digital dele. Um pacote já preparado só é reaproveitado se
+    // for exatamente o publicado agora (a mesma versão pode ter sido republicada).
+    let catalogo = temp.path().join("release.json");
     download(
         &agent,
-        &url(&format!("{file}.sha256"))?,
-        &sha_file,
-        1024,
+        &url(&update::catalog_name(desired))?,
+        &catalogo,
+        16384,
         |_, _| Ok(()),
     )?;
-    let publicado = fs::read_to_string(&sha_file)?
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let catalog = update::verify_catalog(&fs::read(&catalogo)?, update::PUBLIC_KEY, desired)?;
+    let pacote = catalog
+        .package()
+        .ok_or("A versão não traz o pacote de atualização")?
+        .clone();
+    let publicado = pacote.sha256.to_ascii_lowercase();
+    update::log(format!("Pacote da versão {desired}: {}.", pacote.name));
     match update::verify_prepared(&prepared, update::PUBLIC_KEY, desired) {
         Ok(m) if m.sha256.to_ascii_lowercase() == publicado => {
-            update::log("Pacote já preparado confere com o .sha256 publicado: reaproveitado.");
+            update::log("Pacote já preparado confere com o catálogo publicado: reaproveitado.");
             progress(
                 &root,
                 desired,
@@ -703,7 +707,7 @@ fn service_update(args: Vec<OsString>, running: impl FnOnce() -> Result<()>) -> 
             return Ok(());
         }
         Ok(_) => update::log(
-            "Pacote preparado difere do .sha256 publicado (versão republicada): baixando de novo.",
+            "Pacote preparado difere do catálogo publicado (versão republicada): baixando de novo.",
         ),
         Err(e) if prepared.exists() => {
             update::log(format!("Pacote preparado inválido ({e}): baixando de novo."))
@@ -714,19 +718,19 @@ fn service_update(args: Vec<OsString>, running: impl FnOnce() -> Result<()>) -> 
     let signature = temp.path().join("release.sig.json");
     download(
         &agent,
-        &url(&format!("{file}.sig.json"))?,
+        &url(&format!("{}.sig.json", pacote.name))?,
         &signature,
         16384,
         |_, _| Ok(()),
     )?;
     let manifest = update::verify(&fs::read(signature)?, update::PUBLIC_KEY, desired)?;
     if publicado != manifest.sha256.to_ascii_lowercase() {
-        return Err("SHA-256 publicado diverge do manifesto assinado".into());
+        return Err("O pacote assinado diverge do catálogo da versão".into());
     }
     let zip = temp.path().join("release.zip");
     download(
         &agent,
-        &url(&file)?,
+        &url(&pacote.name)?,
         &zip,
         update::MAX_ZIP,
         |read, total| {

@@ -223,7 +223,19 @@ impl Catalog {
     pub fn file(&self, role: &str) -> Option<&CatalogFile> {
         self.files.get(role)
     }
+
+    /// O pacote do botão desta versão. Desde a 1.1.0 é o `-x64-portable.zip` (função
+    /// `portatil`, com o `.sig.json` ao lado); antes, só o `-windows.zip` (`atualizacao`). Na
+    /// 1.1.0 os dois são o mesmo arquivo: a 1.0.0.8 e a 1.0.0.9 só conhecem `atualizacao` e chegam
+    /// por ela; as versões depois dela trazem só o portátil. O manifesto assinado de qualquer um
+    /// continua com o rótulo `Baiacu-NFS-e-<versão>-windows.zip`, que todo atualizador confere.
+    pub fn package(&self) -> Option<&CatalogFile> {
+        PACKAGE_ROLES.iter().find_map(|role| self.file(role))
+    }
 }
+
+/// Funções do catálogo que trazem o pacote do botão, na ordem de preferência.
+pub const PACKAGE_ROLES: [&str; 2] = [FILE_PORTABLE, FILE_UPDATE];
 
 /// Confere a assinatura do catálogo e que ele é da versão esperada, com nomes e impressões
 /// digitais válidos.

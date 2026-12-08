@@ -16,7 +16,8 @@ import '../app/app.dart';
 import '../app/atualizacao.dart';
 import '../app/doacao.dart' show BotaoContribuir;
 import '../app/logs.dart' show exportarLogsSuporte, diasLogsSuporte;
-import '../app/prestador_novo.dart' show tiposDocumento;
+import '../app/prestador_novo.dart'
+    show BotaoBusca, completarPeloCnpj, nomeDoSujeito, tiposDocumento;
 import '../acesso/acesso.dart' show chaveAnimacaoLogin, metaAnimacaoLogin;
 import '../app/sistema.dart' show abrirEndereco, abrirCaminho;
 import '../editor/editor_rico.dart';
@@ -177,6 +178,7 @@ class ConfigState extends State<TelaConfig> {
   late _CartaoInicializacao _inicializacao;
   late _CartaoPdf _pdf;
   late _CartaoBanco _banco;
+  late _CartaoBackupAutomatico _backupAuto;
   late _CartaoProtecao _protecao;
   late _CartaoSenhaMestra _senhaMestra;
   late _CartaoSincronizacao _sincronizacao;
@@ -191,6 +193,7 @@ class ConfigState extends State<TelaConfig> {
     super.initState();
     app.aoEntrar[3] = _entrar;
     app.retravarConfig = retravar;
+    app.abrirCertificados = _abrirCertificados;
     // Quando é a primeira tela do programa (sem prestador ativo) ninguém "entra" nela: monta-se
     // sozinha, depois do primeiro quadro.
     if (app.navAtual == 3) {
@@ -202,6 +205,7 @@ class ConfigState extends State<TelaConfig> {
 
   @override
   void dispose() {
+    if (app.abrirCertificados == _abrirCertificados) app.abrirCertificados = null;
     for (final c in _cartoes) {
       c.descartar();
     }
@@ -242,6 +246,19 @@ class ConfigState extends State<TelaConfig> {
 
   static const _limiteAberturaMs = 300;
 
+  /// Controlador das abas principais (o aviso de certificado vencendo troca de aba por ele).
+  TabController? _abasPrincipais;
+  static const _abaCertificado = 1;
+
+  /// Vai para as Configurações, aba Certificado (do prestador ativo).
+  void _abrirCertificados() {
+    app.irPara(3);
+    if (app.navAtual != 3) return; // falta permissão: a janela de autorização cuida
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _temPrestador) _abasPrincipais?.animateTo(_abaCertificado);
+    });
+  }
+
   /// A próxima entrada na tela a monta de novo (ex.: o certificado mudou).
   void invalidar() => _montadaPara = null;
 
@@ -254,6 +271,7 @@ class ConfigState extends State<TelaConfig> {
     _email = tem ? _CartaoEmail(this) : null;
     _pdf = _CartaoPdf(this);
     _banco = _CartaoBanco(this);
+    _backupAuto = _CartaoBackupAutomatico(this);
     _protecao = _CartaoProtecao(this);
     _senhaMestra = _CartaoSenhaMestra(this);
     _sincronizacao = _CartaoSincronizacao(this);
@@ -273,6 +291,7 @@ class ConfigState extends State<TelaConfig> {
       ?_email,
       _pdf,
       _banco,
+      _backupAuto,
       _protecao,
       _senhaMestra,
       _sincronizacao,
@@ -637,7 +656,7 @@ class ConfigState extends State<TelaConfig> {
           ('Logs', Icons.article_outlined),
         ],
         paineis: [
-          painel([_banco, _protecao, _senhaMestra]),
+          painel([_banco, _backupAuto, _protecao, _senhaMestra]),
           painel([_sincronizacao]),
           painel([_atualizacao]),
           painel([_emissao, _tabelas]),
@@ -662,6 +681,7 @@ class ConfigState extends State<TelaConfig> {
             inicial: tem ? 0 : 5,
             desabilitadas: tem ? const {} : const {0, 1, 2},
             aoMudar: aoMudar,
+            aoCriar: (c) => _abasPrincipais = c,
             rotulos: const [
               ('Prestador', Icons.badge),
               ('Certificado', Icons.verified_user),
@@ -985,6 +1005,7 @@ class _CartaoPrestador extends _Cartao {
   final _locEmi = TextEditingController();
   final _regAp = TextEditingController();
   final _regEsp = TextEditingController();
+  var _buscando = false;
 
   @override
   void descartar() {
@@ -1022,15 +1043,7 @@ class _CartaoPrestador extends _Cartao {
       );
       return;
     }
-    var cn = '';
-    for (final parte in sujeito.split(',')) {
-      final p = parte.trim();
-      if (p.toUpperCase().startsWith('CN=')) {
-        cn = p.substring(3);
-        break;
-      }
-    }
-    final nome = cn.isEmpty ? '' : cn.split(':').first.trim();
+    final nome = nomeDoSujeito(sujeito);
     if (nome.isNotEmpty) {
       _nome.text = nome;
       redesenhar();
@@ -1038,20 +1051,74 @@ class _CartaoPrestador extends _Cartao {
     }
   }
 
+  Map<String, Object?> _formAtual() => {
+    'tipo_doc': _tipo.valor ?? 'CNPJ',
+    'documento': _doc.text,
+    'nome_exib': _nomeExib.text,
+    'IM': _im.text,
+    'xNome': _nome.text,
+    'fone': _fone.text,
+    'email': _email.text,
+    'cLocEmi': _locEmi.text,
+    'opSimpNac': _simp.valor ?? '1',
+    'regApTribSN': _regAp.text,
+    'regEspTrib': _regEsp.text.isEmpty ? '0' : _regEsp.text,
+  };
+
+  /// Completa o cadastro pela consulta pública do CNPJ: o núcleo preenche só os campos vazios e
+  /// põe o regime do Simples que a Receita informa. Nada é gravado até "Salvar".
+  void _buscarCnpj() {
+    final numero = soDoc(_doc.text);
+    if (numero.length != 14) {
+      app.toast('A busca é só para CNPJ.', erro: true);
+      return;
+    }
+    if (_buscando) return;
+    _buscando = true;
+    final prestador = app.prestador;
+    final antes = _formAtual();
+    app.toast('Consultando CNPJ…');
+    app.emSegundoPlano(() async {
+      Map r;
+      try {
+        r = await completarPeloCnpj(numero, antes, origem: 'config');
+      } catch (e) {
+        app.toast('Falha ao consultar CNPJ: $e', erro: true);
+        return;
+      } finally {
+        _buscando = false;
+      }
+      // a edição fechou ou o prestador mudou enquanto a consulta andava
+      if (_edicao.travado || app.prestador != prestador) return;
+      final novo = Map<String, Object?>.from(r['form'] as Map);
+      String v(Map<String, Object?> m, String k) => '${m[k] ?? ''}';
+      // só o campo que continua como estava quando a consulta saiu (o que foi digitado
+      // durante a consulta fica)
+      for (final (controle, chave) in [
+        (_nomeExib, 'nome_exib'),
+        (_nome, 'xNome'),
+        (_fone, 'fone'),
+        (_email, 'email'),
+        (_locEmi, 'cLocEmi'),
+        (_regAp, 'regApTribSN'),
+      ]) {
+        if (controle.text == v(antes, chave) && controle.text != v(novo, chave)) {
+          controle.text = v(novo, chave);
+        }
+      }
+      if ((_simp.valor ?? '1') == v(antes, 'opSimpNac') &&
+          v(novo, 'opSimpNac').isNotEmpty) {
+        _simp.por(v(novo, 'opSimpNac'));
+      }
+      redesenhar();
+      app.toast(
+        (r['mensagem'] as String?) ?? 'Dados preenchidos pelo CNPJ.',
+      );
+    });
+  }
+
   bool _salvar() {
-    final novo = <String, Object?>{
-      'tipo_doc': _tipo.valor ?? 'CNPJ',
-      'documento': _doc.text,
-      'nome_exib': _nomeExib.text,
-      'IM': _im.text,
-      'xNome': _nome.text,
-      'fone': _fone.text,
-      'email': _email.text,
-      'cLocEmi': _locEmi.text,
-      'opSimpNac': _simp.valor ?? '1',
-      'regApTribSN': _regAp.text,
-      'regEspTrib': _regEsp.text.isEmpty ? '0' : _regEsp.text,
-    };
+    final novo = _formAtual();
     try {
       final erros = ja<List>('cadastro.prestador_validate', {
         'form': novo,
@@ -1125,6 +1192,20 @@ class _CartaoPrestador extends _Cartao {
             altura: TamanhosConfiguracoes.campoDocumento.altura,
             idLayout: 'TamanhosConfiguracoes.campoDocumento',
           ),
+          if (soDoc(_doc.text).length == 14)
+            BotaoBusca(
+              'Buscar CNPJ e completar os campos vazios',
+              'cnpj_find.svg',
+              () => app.exigirPermissao(
+                'config.prestador',
+                _buscarCnpj,
+                titulo: 'Editar prestador',
+              ),
+              inerte: t,
+              largura: TamanhosConfiguracoes.botaoBuscarCNPJ.largura,
+              altura: TamanhosConfiguracoes.botaoBuscarCNPJ.altura,
+              idLayout: 'TamanhosConfiguracoes.botaoBuscarCNPJ',
+            ),
           CampoTexto(
             controle: _im,
             rotulo: 'Inscrição municipal',
@@ -4477,6 +4558,423 @@ class _CartaoBanco extends _Cartao {
       idLayout: 'Grupo.config.lin.37',
     ),
   ]);
+}
+
+// ------------------------------------------------------------------------------------------- //
+// Geral › Backup: backup automático agendado
+// ------------------------------------------------------------------------------------------- //
+class _CartaoBackupAutomatico extends _Cartao {
+  _CartaoBackupAutomatico(super.pai) {
+    _ddIntervalo = Suspensa(
+      opcoes: const [
+        Opcao('6', 'A cada 6 horas'),
+        Opcao('12', 'A cada 12 horas'),
+        Opcao('24', 'Uma vez por dia'),
+        Opcao('168', 'Uma vez por semana'),
+      ],
+    );
+    _ddPartes = Suspensa(
+      opcoes: const [
+        Opcao('tudo', 'Dados e notas'),
+        Opcao('dados', 'Só os dados'),
+        Opcao('notas', 'Só as notas'),
+      ],
+    );
+    _ddManter = Suspensa(
+      opcoes: [
+        for (final n in const [3, 5, 7, 10, 15, 30, 60])
+          Opcao('$n', 'Os $n mais recentes'),
+      ],
+    );
+    _ddHorario = Suspensa(
+      opcoes: const [
+        Opcao('livre', 'Qualquer horário'),
+        Opcao('fixo', 'Horário personalizado'),
+      ],
+    );
+    _ddDia = Suspensa(
+      opcoes: const [
+        Opcao('1', 'Segunda-feira'),
+        Opcao('2', 'Terça-feira'),
+        Opcao('3', 'Quarta-feira'),
+        Opcao('4', 'Quinta-feira'),
+        Opcao('5', 'Sexta-feira'),
+        Opcao('6', 'Sábado'),
+        Opcao('7', 'Domingo'),
+      ],
+    );
+    _edicao = _Edicao(
+      this,
+      permissao: 'config.backup.automatico',
+      titulo: 'Backup automático',
+      salvar: _salvar,
+      valores: [
+        _Valor(() => _ativo, (v) => _ativo = v as bool),
+        _lista(_ddIntervalo),
+        _lista(_ddPartes),
+        _lista(_ddManter),
+        _lista(_ddHorario),
+        _texto(_hora),
+        _lista(_ddDia),
+        _Valor(() => _pasta, (v) => _pasta = v as String),
+      ],
+    );
+    // No Modo Cliente os bancos são do servidor: nada a ler aqui.
+    if (!Nucleo.modoCliente) {
+      try {
+        _aplicar(jaMapa('backup.automatico_situacao'));
+      } catch (e) {
+        _falhaLeitura = '$e';
+      }
+      app.tiqueBackupAutomatico.addListener(_backupMudou);
+    }
+  }
+
+  late final Suspensa _ddIntervalo, _ddPartes, _ddManter, _ddHorario, _ddDia;
+  final _hora = TextEditingController();
+  late final _Edicao _edicao;
+  bool _ativo = false;
+  String _pasta = '';
+  Map _ultimo = const {};
+  bool _vencido = false;
+  int _proximo = 0;
+  String? _falhaLeitura;
+
+  @override
+  void descartar() {
+    app.tiqueBackupAutomatico.removeListener(_backupMudou);
+    _ddIntervalo.dispose();
+    _ddPartes.dispose();
+    _ddManter.dispose();
+    _ddHorario.dispose();
+    _ddDia.dispose();
+    _hora.dispose();
+    super.descartar();
+  }
+
+  /// Um backup automático começou ou terminou: relê a situação (sem mexer numa edição aberta).
+  void _backupMudou() {
+    pai._banco.redesenhar();
+    redesenhar();
+    unawaited(() async {
+      try {
+        final s = await chamar<Map>('backup.automatico_situacao');
+        if (!_vivo) return;
+        _aplicar(s, config: _edicao.travado);
+        redesenhar();
+      } catch (_) {
+        // A situação volta na próxima leitura.
+      }
+    }());
+  }
+
+  void _aplicar(Map s, {bool config = true}) {
+    _falhaLeitura = null;
+    _ultimo = (s['ultimo'] as Map?) ?? const {};
+    _vencido = s['vencido'] == true;
+    _proximo = (s['proximo'] as num?)?.toInt() ?? 0;
+    if (!config) return;
+    final c = (s['config'] as Map?) ?? const {};
+    _ativo = c['ativo'] == true;
+    _pasta = '${c['pasta'] ?? ''}';
+    _ddIntervalo
+      ..por('${c['intervalo_horas'] ?? 24}')
+      ..avisar();
+    final partes = [for (final p in (c['partes'] as List? ?? const [])) '$p'];
+    _ddPartes
+      ..por(
+        partes.contains('dados') && partes.contains('notas')
+            ? 'tudo'
+            : partes.contains('notas')
+            ? 'notas'
+            : 'dados',
+      )
+      ..avisar();
+    final manter = '${c['manter'] ?? 10}';
+    _ddManter
+      ..por(_ddManter.opcoes.any((o) => o.chave == manter) ? manter : '10')
+      ..avisar();
+    final horario = '${c['horario'] ?? ''}';
+    _ddHorario
+      ..por(horario.isEmpty ? 'livre' : 'fixo')
+      ..avisar();
+    _hora.text = horario;
+    final dia = '${c['dia_semana'] ?? 1}';
+    _ddDia
+      ..por(_ddDia.opcoes.any((o) => o.chave == dia) ? dia : '1')
+      ..avisar();
+  }
+
+  bool get _horarioFixo => _ddHorario.valor == 'fixo';
+  bool get _semanal => _ddIntervalo.valor == '168';
+
+  /// Hora digitada: só dígitos, com os dois pontos depois da hora (1230 → 12:30).
+  static String _mascaraHora(String texto) {
+    var d = texto.replaceAll(RegExp(r'\D'), '');
+    if (d.length > 4) d = d.substring(0, 4);
+    return d.length <= 2 ? d : '${d.substring(0, 2)}:${d.substring(2)}';
+  }
+
+  bool _salvar() {
+    final partes = switch (_ddPartes.valor) {
+      'dados' => ['dados'],
+      'notas' => ['notas'],
+      _ => ['dados', 'notas'],
+    };
+    if (_horarioFixo && _hora.text.trim().isEmpty) {
+      app.toast('Digite o horário do backup (ex.: 12:30).', erro: true);
+      return false;
+    }
+    try {
+      _aplicar(
+        jaMapa('backup.automatico_salvar', {
+          'config': {
+            'ativo': _ativo,
+            'intervalo_horas': int.tryParse(_ddIntervalo.valor ?? '') ?? 24,
+            'pasta': _pasta,
+            'partes': partes,
+            'manter': int.tryParse(_ddManter.valor ?? '') ?? 10,
+            'horario': _horarioFixo ? _hora.text.trim() : '',
+            'dia_semana': int.tryParse(_ddDia.valor ?? '') ?? 1,
+          },
+        }),
+      );
+    } catch (e) {
+      app.toast('Não foi possível gravar o backup automático: $e', erro: true);
+      return false;
+    }
+    app.toast(
+      !_ativo
+          ? 'Backup automático desligado.'
+          : _horarioFixo && _proximo > 0
+          ? 'Backup automático ligado. O próximo sai em ${_quando(_proximo)}, com o programa aberto.'
+          : 'Backup automático ligado. O primeiro sai quando o programa ficar parado por 1 minuto.',
+    );
+    redesenhar();
+    return true;
+  }
+
+  Future<void> _escolherPasta() async {
+    String? escolhida;
+    try {
+      escolhida = await escolherPasta(
+        pastaInicial: _pasta.isEmpty ? null : _pasta,
+      );
+    } catch (e) {
+      app.toast('Não foi possível abrir o diálogo: $e', erro: true);
+      return;
+    }
+    if (!_vivo || escolhida == null || escolhida.isEmpty) return;
+    _pasta = escolhida;
+    redesenhar();
+  }
+
+  static String _quando(int epoca) {
+    final d = DateTime.fromMillisecondsSinceEpoch(epoca * 1000);
+    String z(int x) => x.toString().padLeft(2, '0');
+    return '${z(d.day)}/${z(d.month)}/${d.year} às ${z(d.hour)}:${z(d.minute)}';
+  }
+
+  /// (texto, é erro?) da última tentativa e do próximo backup.
+  List<(String, bool)> _situacao() {
+    if (_falhaLeitura case final falha?) {
+      return [('Não foi possível ler o backup automático: $falha', true)];
+    }
+    if (app.backupEmAndamento) return [('Backup em andamento…', false)];
+    final linhas = <(String, bool)>[];
+    final quando = (_ultimo['quando'] as num?)?.toInt() ?? 0;
+    final certoEm = (_ultimo['certo_em'] as num?)?.toInt() ?? 0;
+    if (quando == 0) {
+      linhas.add(('Nenhum backup automático feito ainda.', false));
+    } else if (_ultimo['ok'] == true) {
+      final bytes = (_ultimo['bytes'] as num?) ?? 0;
+      linhas.add((
+        'Último backup automático: ${_quando(quando)} (${_mb(bytes)}).',
+        false,
+      ));
+    } else {
+      linhas.add((
+        'A tentativa de ${_quando(quando)} falhou: ${_ultimo['erro']}',
+        true,
+      ));
+      if (certoEm > 0) {
+        linhas.add(('Último que deu certo: ${_quando(certoEm)}.', false));
+      }
+    }
+    if (_ativo && _pasta.isNotEmpty) {
+      linhas.add((
+        _vencido || _proximo <= 0
+            ? 'Próximo: assim que o programa ficar parado por 1 minuto.'
+            : _horarioFixo
+            ? 'Próximo: ${_quando(_proximo)}, com o programa aberto.'
+            : 'Próximo: a partir de ${_quando(_proximo)}, com o programa aberto.',
+        false,
+      ));
+    }
+    return linhas;
+  }
+
+  @override
+  Widget construir(BuildContext context) {
+    if (Nucleo.modoCliente) {
+      return _moldura([
+        _tituloCartao('Backup automático'),
+        _nota(
+          'No Modo Cliente, os bancos ficam no servidor: o backup automático não roda neste computador.',
+        ),
+      ]);
+    }
+    final t = _edicao.travado;
+    final erro = Theme.of(context).colorScheme.error;
+    final arquivo = '${_ultimo['arquivo'] ?? ''}';
+    return _moldura([
+      _tituloCartao('Backup automático'),
+      _nota(
+        'Grava um backup .zip na pasta escolhida, de tempos em tempos ou num horário escolhido, e apaga os automáticos mais antigos (os seus backups feitos à mão ficam). Roda com o programa aberto e um usuário logado, depois de 1 minuto sem uso; com o programa fechado, espera a próxima abertura.',
+      ),
+      Marcar(
+        idLayout: 'Checkbox.config.backupAutomatico',
+        valor: _ativo,
+        rotulo: 'Fazer backup automático',
+        desabilitado: t,
+        aoMudar: (v) {
+          _ativo = v ?? false;
+          redesenhar();
+        },
+      ),
+      lin(
+        [
+          ListaSuspensa(
+            estado: _ddIntervalo,
+            rotulo: 'Frequência',
+            largura: TamanhosConfiguracoes.campoFrequenciaBackup.largura!,
+            desabilitado: t,
+            altura: TamanhosConfiguracoes.campoFrequenciaBackup.altura,
+            aoSelecionar: (_) => redesenhar(),
+            idLayout: 'TamanhosConfiguracoes.campoFrequenciaBackup',
+          ),
+          ListaSuspensa(
+            estado: _ddPartes,
+            rotulo: 'O que guardar',
+            largura: TamanhosConfiguracoes.campoPartesBackupAuto.largura!,
+            desabilitado: t,
+            altura: TamanhosConfiguracoes.campoPartesBackupAuto.altura,
+            idLayout: 'TamanhosConfiguracoes.campoPartesBackupAuto',
+          ),
+          ListaSuspensa(
+            estado: _ddManter,
+            rotulo: 'Manter',
+            largura: TamanhosConfiguracoes.campoManterBackup.largura!,
+            desabilitado: t,
+            altura: TamanhosConfiguracoes.campoManterBackup.altura,
+            idLayout: 'TamanhosConfiguracoes.campoManterBackup',
+          ),
+        ],
+        quebra: true,
+        idLayout: 'Grupo.config.lin.backupAutoCampos',
+      ),
+      lin(
+        [
+          ListaSuspensa(
+            estado: _ddHorario,
+            rotulo: 'Horário',
+            largura: TamanhosConfiguracoes.campoHorarioBackup.largura!,
+            desabilitado: t,
+            altura: TamanhosConfiguracoes.campoHorarioBackup.altura,
+            aoSelecionar: (_) => redesenhar(),
+            idLayout: 'TamanhosConfiguracoes.campoHorarioBackup',
+          ),
+          if (_horarioFixo)
+            CampoTexto(
+              controle: _hora,
+              rotulo: 'Hora',
+              dica: '12:30',
+              mascara: _mascaraHora,
+              maximo: 5,
+              ocultarContador: true,
+              desabilitado: t,
+              largura: TamanhosConfiguracoes.campoHoraBackup.largura,
+              altura: TamanhosConfiguracoes.campoHoraBackup.altura,
+              idLayout: 'TamanhosConfiguracoes.campoHoraBackup',
+            ),
+          if (_horarioFixo && _semanal)
+            ListaSuspensa(
+              estado: _ddDia,
+              rotulo: 'Dia',
+              largura: TamanhosConfiguracoes.campoDiaBackup.largura!,
+              desabilitado: t,
+              altura: TamanhosConfiguracoes.campoDiaBackup.altura,
+              idLayout: 'TamanhosConfiguracoes.campoDiaBackup',
+            ),
+        ],
+        quebra: true,
+        idLayout: 'Grupo.config.lin.backupAutoHorario',
+      ),
+      lin(
+        [
+          Botao.contorno(
+            'Escolher pasta…',
+            icone: Icons.folder_open,
+            desabilitado: t,
+            aoClicar: () => unawaited(_escolherPasta()),
+            largura: TamanhosConfiguracoes.botaoPastaBackupAuto.largura,
+            altura: TamanhosConfiguracoes.botaoPastaBackupAuto.altura,
+            idLayout: 'TamanhosConfiguracoes.botaoPastaBackupAuto',
+          ),
+          Expanded(
+            child: Tx(
+              _pasta.isEmpty ? 'Nenhuma pasta escolhida.' : _pasta,
+              tam: Letra.codigo,
+              fonte: 'Consolas',
+              selecionavel: _pasta.isNotEmpty,
+              cor: Colors.grey.shade800,
+              linhas: 2,
+              corte: TextOverflow.ellipsis,
+              dica: _pasta.isEmpty ? null : _pasta,
+              largura: TamanhosConfiguracoes.rotuloPastaBackupAuto.largura,
+              altura: TamanhosConfiguracoes.rotuloPastaBackupAuto.altura,
+              idLayout: 'TamanhosConfiguracoes.rotuloPastaBackupAuto',
+            ),
+          ),
+        ],
+        idLayout: 'Grupo.config.lin.backupAutoPasta',
+      ),
+      for (final (texto, eErro) in _situacao())
+        Tx(
+          texto,
+          tam: Letra.apoio,
+          cor: eErro ? erro : Colors.grey.shade800,
+          dica: arquivo.isEmpty ? null : arquivo,
+          largura: TamanhosConfiguracoes.rotuloSituacaoBackupAuto.largura,
+          altura: TamanhosConfiguracoes.rotuloSituacaoBackupAuto.altura,
+          idLayout: 'TamanhosConfiguracoes.rotuloSituacaoBackupAuto',
+        ),
+      lin(
+        [
+          ..._edicao.botoes(),
+          Botao.contorno(
+            'Fazer agora',
+            icone: Icons.backup_outlined,
+            desabilitado: app.backupEmAndamento || _pasta.isEmpty || !t,
+            dica: _pasta.isEmpty
+                ? 'Escolha a pasta e salve antes'
+                : !t
+                ? 'Salve as mudanças antes'
+                : 'Grava um backup automático agora, na pasta escolhida',
+            aoClicar: () => app.exigirPermissao(
+              'config.backup.exportar',
+              () => unawaited(app.backupAutomatico(agoraMesmo: true)),
+            ),
+            largura: TamanhosConfiguracoes.botaoBackupAgora.largura,
+            altura: TamanhosConfiguracoes.botaoBackupAgora.altura,
+            idLayout: 'TamanhosConfiguracoes.botaoBackupAgora',
+          ),
+        ],
+        quebra: true,
+        idLayout: 'Grupo.config.lin.backupAutoBotoes',
+      ),
+    ]);
+  }
 }
 
 class _CartaoSenhaMestra extends _Cartao {
