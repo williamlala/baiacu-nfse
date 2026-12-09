@@ -310,6 +310,8 @@ fn operacao_local_cliente(metodo: &str) -> bool {
                 | "ajuda.info"
                 | "doacao.info"
                 | "doacao.apos_emissao"
+                | "noticias.buscar"
+                | "noticias.ler"
                 | "consulta.municipios"
                 | "consulta.url_nfse"
                 | "consulta.url_nfse_completa"

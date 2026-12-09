@@ -16,6 +16,7 @@ import '../app/app.dart';
 import '../app/atualizacao.dart';
 import '../app/doacao.dart' show BotaoContribuir;
 import '../app/logs.dart' show exportarLogsSuporte, diasLogsSuporte;
+import '../app/noticias.dart' show Noticias, metaNoticias;
 import '../app/prestador_novo.dart'
     show BotaoBusca, completarPeloCnpj, nomeDoSujeito, tiposDocumento;
 import '../acesso/acesso.dart' show chaveAnimacaoLogin, metaAnimacaoLogin;
@@ -176,6 +177,7 @@ class ConfigState extends State<TelaConfig> {
   late _CartaoPersonalizacao _personalizacao;
   late _CartaoGeral _geral;
   late _CartaoInicializacao _inicializacao;
+  late _CartaoNoticias _noticias;
   late _CartaoPdf _pdf;
   late _CartaoBanco _banco;
   late _CartaoBackupAutomatico _backupAuto;
@@ -283,6 +285,7 @@ class ConfigState extends State<TelaConfig> {
     _personalizacao = _CartaoPersonalizacao(this);
     _geral = _CartaoGeral(this);
     _inicializacao = _CartaoInicializacao(this);
+    _noticias = _CartaoNoticias(this);
     _atualizacao = _CartaoAtualizacao(this);
     _logs = _CartaoLogs(this);
     _tabelas = _CartaoTabelas(this);
@@ -303,6 +306,7 @@ class ConfigState extends State<TelaConfig> {
       _personalizacao,
       _geral,
       _inicializacao,
+      _noticias,
       _atualizacao,
       _logs,
       _tabelas,
@@ -638,7 +642,7 @@ class ConfigState extends State<TelaConfig> {
         paineis: [
           tem ? painel([_email!]) : const Ct(),
           tem ? painel([_pdf]) : const Ct(),
-          painel([if (tem) _geral, _inicializacao]),
+          painel([if (tem) _geral, _inicializacao, _noticias]),
         ], idLayout: 'Abas.config.outros',
       ),
     );
@@ -834,6 +838,38 @@ class _CartaoInicializacao extends _Cartao {
       aoMudar: _ativo == null || _ocupado ? null : _mudar,
     ),
     _nota('Abre o Baiacu ao entrar nesta conta do Windows.'),
+  ]);
+}
+
+class _CartaoNoticias extends _Cartao {
+  _CartaoNoticias(super.pai);
+
+  void _mudou(bool? valor) {
+    app.exigirPermissao('config.geral', () {
+      final ativado = valor == true;
+      try {
+        Preferencias.gravarJa(metaNoticias, ativado ? '1' : '0');
+        Noticias.de(app).definirAtivas(ativado);
+        redesenhar();
+      } catch (e) {
+        app.toast('Não foi possível gravar a preferência: $e', erro: true);
+      }
+    });
+  }
+
+  @override
+  Widget construir(BuildContext context) => _moldura([
+    _tituloCartao('Notícias da NFS-e'),
+    Marcar(
+      idLayout: 'Checkbox.config.noticias',
+      valor: Noticias.de(app).ativas,
+      rotulo: 'Mostrar o botão Notícias no topo',
+      aoMudar: _mudou,
+    ),
+    _nota(
+      'Avisa sobre as publicações oficiais do portal gov.br/nfse, como Notas Técnicas, '
+      'mudanças de leiaute e novos documentos. Desligado, o portal não é consultado.',
+    ),
   ]);
 }
 
@@ -1583,7 +1619,7 @@ class _CartaoCertificado extends _Cartao {
       app.toast('Selecione o arquivo .pfx primeiro.', erro: true);
       return false;
     }
-    if (_senha.text.trim().isEmpty) {
+    if (_senha.text.isEmpty) {
       app.toast('Informe a senha do certificado.', erro: true);
       return false;
     }
@@ -1597,7 +1633,7 @@ class _CartaoCertificado extends _Cartao {
         {
           'prestador': app.prestador,
           'caminho': _caminho,
-          'senha': _senha.text.trim(),
+          'senha': _senha.text,
         },
       );
     } catch (e) {

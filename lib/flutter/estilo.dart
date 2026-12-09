@@ -3757,6 +3757,14 @@ abstract final class TamanhosPrestadores {
 }
 
 /// Registros.
+abstract final class TamanhosNoticias {
+  /// Botão "Notícias" do topo.
+  static const botao = Tamanho(largura: null, altura: null, id: 'TamanhosNoticias.botao');
+
+  /// Notícias (${novas})
+  static const rotulo = Tamanho(largura: null, altura: null, id: 'TamanhosNoticias.rotulo');
+}
+
 abstract final class TamanhosRegistros {
   /// null
   static const botaoNull = Tamanho(

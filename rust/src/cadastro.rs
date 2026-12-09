@@ -397,7 +397,7 @@ pub fn docs_compativeis(cert_doc: &str, alvo_doc: &str) -> bool {
 }
 
 fn ler_pfx_do_arquivo(caminho: &str, senha: &str) -> Res<(Vec<u8>, certificado::Material)> {
-    if aparar(senha).is_empty() {
+    if senha.is_empty() {
         return Err(Erro::valor("Informe a senha do certificado."));
     }
     let origem = Path::new(caminho);

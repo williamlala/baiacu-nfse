@@ -1,7 +1,7 @@
 //! Certificado A1 (.pfx): abrir com a senha e separar a chave privada, o certificado dela e os
 //! demais da cadeia. O .pfx e a senha vêm sempre do banco cifrado (`segredos`) — não existe
 //! arquivo de certificado em disco.
-use p12_keystore::Pkcs12Archive;
+use p12_keystore::{Pkcs12Archive, error::Error as ErroPfx};
 use rsa::RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
@@ -39,18 +39,80 @@ fn chave_publica_do(cert_der: &[u8]) -> Option<Vec<u8>> {
     Some(cert.public_key().subject_public_key.data.to_vec())
 }
 
-/// Abre o .pfx. Erro "Senha incorreta ou arquivo .pfx inválido." se não abrir.
+fn erro_ao_abrir_pfx(erro: ErroPfx) -> Erro {
+    // O diagnóstico é do leitor PKCS#12. A senha e o arquivo nunca entram no log.
+    crate::registro::aviso(
+        "certificado",
+        &format!("Falha ao abrir PFX (PKCS#12): {erro:?}"),
+    );
+    Erro::valor(match erro {
+        ErroPfx::UnsupportedContentType
+        | ErroPfx::UnsupportedCertificateType
+        | ErroPfx::UnsupportedEncryptionScheme
+        | ErroPfx::UnsupportedMacAlgorithm => {
+            "Este formato ou criptografia do .pfx não é compatível com o Baiacu."
+        }
+        ErroPfx::DerError(_)
+        | ErroPfx::InvalidVersion
+        | ErroPfx::X509Error(_)
+        | ErroPfx::InvalidLength
+        | ErroPfx::InvalidParameters
+        | ErroPfx::InvalidData => "O arquivo .pfx é inválido ou está danificado.",
+        ErroPfx::InvalidPrivateKey => "O .pfx contém uma chave privada inválida.",
+        ErroPfx::MacError(_) | ErroPfx::UnpadError | ErroPfx::Pkcs5Error(_) => {
+            "Não foi possível abrir o .pfx. Confira a senha e se o arquivo está íntegro."
+        }
+        ErroPfx::IoError(_) => "Não foi possível ler o conteúdo do .pfx.",
+    })
+}
+
+/// Abre o .pfx e extrai a chave e seu certificado.
+///
+/// Primeiro pelo leitor PKCS#12 em Rust; se ele recusar o arquivo, pelo OpenSSL embutido, que
+/// também lê formatos que o primeiro não conhece (PBMAC1, 3DES dentro de PBES2, contagem de
+/// iterações muito alta). Assim, todo .pfx que o Windows abre com a senha também abre aqui.
 pub fn carregar_pfx(pfx: &[u8], senha: &str) -> Res<Material> {
-    let arquivo = Pkcs12Archive::from_pkcs12(pfx, senha)
-        .map_err(|_| Erro::valor("Senha incorreta ou arquivo .pfx inválido."))?;
-    let Some(bolsa) = arquivo.keys.first() else {
-        return Err(Erro::valor(
-            "O .pfx não contém chave privada + certificado válidos.",
-        ));
+    let erro = match Pkcs12Archive::from_pkcs12(pfx, senha) {
+        Ok(arquivo) => {
+            let Some(bolsa) = arquivo.keys.first() else {
+                return Err(Erro::valor(
+                    "O .pfx não contém chave privada + certificado válidos.",
+                ));
+            };
+            let chave = RsaPrivateKey::from_pkcs8_der(bolsa.key.as_der())
+                .map_err(|_| Erro::valor("O .pfx não contém uma chave privada RSA válida."))?;
+            let certs = arquivo.certs.iter().map(|c| c.cert.as_der().to_vec()).collect();
+            return montar_material(chave, certs);
+        }
+        Err(erro) => erro,
     };
-    let chave = RsaPrivateKey::from_pkcs8_der(bolsa.key.as_der())
-        .map_err(|_| Erro::valor("O .pfx não contém uma chave privada RSA válida."))?;
-    // O certificado DA chave: o que tem a mesma chave pública.
+    match pelo_openssl(pfx, senha) {
+        Ok(material) => {
+            crate::registro::aviso(
+                "certificado",
+                &format!("PFX aberto pelo OpenSSL (o leitor PKCS#12 recusou: {erro:?})"),
+            );
+            Ok(material)
+        }
+        Err(segundo) => {
+            crate::registro::aviso(
+                "certificado",
+                &format!("O OpenSSL também não abriu o PFX: {segundo}"),
+            );
+            // O OpenSSL leu o formato, mas a conferência da senha falhou.
+            if segundo.contains("mac verify failure") {
+                crate::registro::aviso("certificado", &format!("Leitor PKCS#12: {erro:?}"));
+                return Err(Erro::valor(
+                    "Não foi possível abrir o .pfx. Confira a senha e se o arquivo está íntegro.",
+                ));
+            }
+            Err(erro_ao_abrir_pfx(erro))
+        }
+    }
+}
+
+/// Separa o certificado da chave (o que tem a mesma chave pública) dos demais da cadeia.
+fn montar_material(chave: RsaPrivateKey, certs: Vec<Vec<u8>>) -> Res<Material> {
     let publica = {
         use rsa::pkcs1::EncodeRsaPublicKey;
         rsa::RsaPublicKey::from(&chave)
@@ -59,24 +121,40 @@ pub fn carregar_pfx(pfx: &[u8], senha: &str) -> Res<Material> {
             .as_bytes()
             .to_vec()
     };
-    let certs: Vec<Vec<u8>> = arquivo
-        .certs
-        .iter()
-        .map(|c| c.cert.as_der().to_vec())
-        .collect();
     let pos = certs
         .iter()
         .position(|c| chave_publica_do(c).is_some_and(|p| p == publica))
         .ok_or_else(|| {
             Erro::valor("PFX carregado, mas não encontrei chave privada + certificado.")
         })?;
-    let mut adicionais = certs.clone();
+    let mut adicionais = certs;
     let cert_der = adicionais.remove(pos);
     Ok(Material {
         chave,
         cert_der,
         adicionais_der: adicionais,
     })
+}
+
+/// Segundo leitor: o OpenSSL embutido. O texto do erro vai só para o log (nunca a senha).
+fn pelo_openssl(pfx: &[u8], senha: &str) -> Result<Material, String> {
+    use openssl::pkcs12::Pkcs12;
+    let aberto = Pkcs12::from_der(pfx)
+        .and_then(|p| p.parse2(senha))
+        .map_err(|e| e.to_string())?;
+    let pkey = aberto.pkey.ok_or("sem chave privada")?;
+    let pkcs8 = rsa::pkcs8::der::zeroize::Zeroizing::new(
+        pkey.private_key_to_pkcs8().map_err(|e| e.to_string())?,
+    );
+    let chave = RsaPrivateKey::from_pkcs8_der(&pkcs8).map_err(|e| format!("chave RSA: {e}"))?;
+    let mut certs = Vec::new();
+    if let Some(c) = aberto.cert {
+        certs.push(c.to_der().map_err(|e| e.to_string())?);
+    }
+    for c in aberto.ca.iter().flatten() {
+        certs.push(c.to_der().map_err(|e| e.to_string())?);
+    }
+    montar_material(chave, certs).map_err(|e| e.to_string())
 }
 
 // ------------------------------------------------------------------------------- //
@@ -162,4 +240,49 @@ pub fn titular(cert_der: &[u8]) -> Res<Titular> {
         de: cert.validity().not_before.timestamp(),
         ate: cert.validity().not_after.timestamp(),
     })
+}
+
+#[cfg(test)]
+mod testes_formatos_pfx {
+    use openssl::{asn1::Asn1Time, hash::MessageDigest, nid::Nid, pkcs12::Pkcs12, pkey::PKey, rsa::Rsa, x509::{X509, X509NameBuilder}};
+
+    fn pfx(ajustar: impl FnOnce(&mut openssl::pkcs12::Pkcs12Builder)) -> Vec<u8> {
+        let chave = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut nome = X509NameBuilder::new().unwrap();
+        nome.append_entry_by_text("CN", "TESTE:12345678000195").unwrap();
+        let nome = nome.build();
+        let mut c = X509::builder().unwrap();
+        c.set_version(2).unwrap();
+        c.set_subject_name(&nome).unwrap();
+        c.set_issuer_name(&nome).unwrap();
+        c.set_pubkey(&chave).unwrap();
+        c.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        c.set_not_after(&Asn1Time::days_from_now(30).unwrap()).unwrap();
+        c.sign(&chave, MessageDigest::sha256()).unwrap();
+        let mut b = Pkcs12::builder();
+        b.name("teste").pkey(&chave).cert(&c.build());
+        ajustar(&mut b);
+        b.build2("Teste@123").unwrap().to_der().unwrap()
+    }
+
+    #[test]
+    fn abre_formatos_que_o_leitor_em_rust_recusa() {
+        // 3DES dentro de PBES2 e iterações acima do limite do leitor em Rust: só o OpenSSL lê.
+        let des3 = pfx(|b| {
+            b.key_algorithm(Nid::DES_EDE3_CBC).cert_algorithm(Nid::DES_EDE3_CBC);
+        });
+        let iter = pfx(|b| {
+            b.key_iter(1_100_000).mac_iter(1_100_000);
+        });
+        for arquivo in [des3, iter] {
+            assert!(p12_keystore::Pkcs12Archive::from_pkcs12(&arquivo, "Teste@123").is_err());
+            assert!(super::carregar_pfx(&arquivo, "Teste@123").is_ok());
+            let e = super::carregar_pfx(&arquivo, "errada").err().unwrap().to_string();
+            assert!(e.contains("Confira a senha"), "{e}");
+        }
+        // Formato comum continua pelo leitor em Rust; senha com espaço nas pontas é respeitada.
+        let comum = pfx(|_| {});
+        assert!(super::carregar_pfx(&comum, "Teste@123").is_ok());
+        assert!(super::carregar_pfx(&comum, " Teste@123").is_err());
+    }
 }

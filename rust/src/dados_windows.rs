@@ -142,6 +142,8 @@ pub(crate) fn metodo_local(metodo: &str) -> bool {
             metodo,
             "nucleo.versao"
                 | "nucleo.raiz"
+                | "noticias.buscar"
+                | "noticias.ler"
                 | "pdf.abrir_no_leitor"
                 | "pdf.aquecer_danfse"
                 | "cofre.limpar_temporarios"

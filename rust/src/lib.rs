@@ -44,6 +44,7 @@ pub mod ini;
 pub mod jsonpy;
 pub mod leiaute;
 pub mod lotes;
+pub mod noticias;
 pub mod leitor_pdf;
 pub mod parametros_municipais;
 pub mod pdf;

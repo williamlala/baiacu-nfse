@@ -354,16 +354,21 @@ const metaAnimacaoLogin = 'ui.animacao_login';
 /// Chave da animação do login do usuário [usuarioId]. No modo cliente, leva um resumo da base
 /// do servidor ([base] ou a do servidor conectado): o mesmo número de usuário em outro servidor
 /// é outra pessoa.
-String chaveAnimacaoLogin(int usuarioId, {String? base}) {
+String chaveAnimacaoLogin(int usuarioId, {String? base}) =>
+    chaveDoUsuario(metaAnimacaoLogin, usuarioId, base: base);
+
+/// Chave de uma preferência do usuário [usuarioId] guardada neste computador ([prefixo], como
+/// `ui.animacao_login`). No modo cliente, leva um resumo da base do servidor.
+String chaveDoUsuario(String prefixo, int usuarioId, {String? base}) {
   final servidor = base ?? (Nucleo.modoCliente ? Nucleo.baseServidor : null);
   if (servidor == null || servidor.isEmpty) {
-    return '$metaAnimacaoLogin.u$usuarioId';
+    return '$prefixo.u$usuarioId';
   }
   final resumo = sha256
       .convert(utf8.encode(servidor))
       .toString()
       .substring(0, 12);
-  return '$metaAnimacaoLogin.$resumo.u$usuarioId';
+  return '$prefixo.$resumo.u$usuarioId';
 }
 
 /// A animação do login está ligada para o usuário [usuarioId] (padrão: ligada).

@@ -283,14 +283,23 @@ void abrirCliente(
     }
   }
 
+  /// Telefone ou e-mail trazido pela consulta do CNPJ. Nunca apaga o que o usuário já tem:
+  /// preenche um campo vazio (o principal primeiro) ou, se todos já têm valor, entra como
+  /// contato adicional, não principal. Se o mesmo contato já existe, nada muda.
   void contatoEncontrado(String tipo, String valor) {
     final lista = informacoes.where((r) => r.categoria == tipo).toList();
-    if (lista.isEmpty) {
-      informacoes.add(_ContatoCliente(d, tipo, valor, '', true));
-    } else {
-      (lista.where((r) => r.principal).firstOrNull ?? lista.first).valor.text =
-          valor;
+    String comparavel(String v) =>
+        tipo == 'telefone' ? soDigitos(v) : v.trim().toLowerCase();
+    if (lista.any((r) => comparavel(r.valor.text) == comparavel(valor))) {
+      return;
     }
+    final vazios = lista.where((r) => r.valor.text.trim().isEmpty);
+    final vazio = vazios.where((r) => r.principal).firstOrNull ?? vazios.firstOrNull;
+    if (vazio != null) {
+      vazio.valor.text = valor;
+      return;
+    }
+    informacoes.add(_ContatoCliente(d, tipo, valor, '', lista.isEmpty));
   }
 
   acertarPrincipais();

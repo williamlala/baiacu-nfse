@@ -27,6 +27,9 @@ pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Opt
         "doacao.apos_emissao" => {
             crate::doacao::apos_emissao(logico(a, "producao")).map(Value::Bool)
         }
+        // ---- notícias do portal da NFS-e (só leitura, no processo da tela) ----------------- //
+        "noticias.buscar" => crate::noticias::buscar(),
+        "noticias.ler" => (|| crate::noticias::ler(texto(a, "link")?))(),
         // ---- tabelas tributárias oficiais ------------------------------------------------ //
         "catalogo.atualizar_tabelas" => crate::catalogo::atualizar_tabelas(avisar),
         // ---- atualização --------------------------------------------------------------- //

@@ -27,6 +27,7 @@ import 'atualizacao.dart';
 import 'codigo_autorizacao.dart';
 import 'indicador_conexao_cliente.dart';
 import 'menu_usuario.dart';
+import 'noticias.dart';
 import 'prestador_novo.dart';
 import 'registros.dart';
 import 'usuarios.dart';
@@ -81,6 +82,8 @@ class _CascaState extends State<Casca> {
       }
 
       app.agendar(const Duration(seconds: 5), () => procurar(aoEntrar: true));
+      // Notícias da NFS-e: a primeira consulta sai alguns segundos depois e repete de 6 em 6 h.
+      unawaited(Noticias.de(app).iniciar());
       void conferirNivel() {
         unawaited(lerNivelDoLog());
         app.agendar(const Duration(minutes: 5), conferirNivel);
@@ -266,13 +269,16 @@ class _CascaState extends State<Casca> {
                 builder: (_, _) =>
                     IndicadorConexaoCliente(canal: Nucleo.servidor),
               ),
+              BotaoNoticias(app: app),
               BotaoRegistros(app: app),
             ],
             justa: true,
             idLayout: 'Grupo.casca.registrosCliente',
           )
-        else
+        else ...[
+          BotaoNoticias(app: app),
           BotaoRegistros(app: app),
+        ],
         MenuUsuario(app: app),
       ]),
       ValueListenableBuilder<int>(

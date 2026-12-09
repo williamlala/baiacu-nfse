@@ -196,7 +196,7 @@ void abrirNovoPrestador(App app) {
       app.toast('Selecione o certificado (.pfx) do prestador.', erro: true);
       return;
     }
-    if (senhaCert.text.trim().isEmpty) {
+    if (senhaCert.text.isEmpty) {
       app.toast('Informe a senha do certificado.', erro: true);
       return;
     }
@@ -204,7 +204,7 @@ void abrirNovoPrestador(App app) {
     try {
       lido = await chamar<List>('cadastro.inspect_certificate', {
         'caminho': caminhoCert,
-        'senha': senhaCert.text.trim(),
+        'senha': senhaCert.text,
       });
     } catch (e) {
       app.toast('$e', erro: true);
@@ -274,7 +274,7 @@ void abrirNovoPrestador(App app) {
       app.toast('Selecione o certificado (.pfx) do prestador.', erro: true);
       return;
     }
-    if (senhaCert.text.trim().isEmpty) {
+    if (senhaCert.text.isEmpty) {
       app.toast('Informe a senha do certificado.', erro: true);
       return;
     }
@@ -288,7 +288,7 @@ void abrirNovoPrestador(App app) {
           'xNome': nome.text.toUpperCase(),
           'tipo_doc': tipoDoc,
           'caminho': caminhoCert,
-          'senha': senhaCert.text.trim(),
+          'senha': senhaCert.text,
           'procurador': procurador,
           // nome, contatos, município e regime trazidos pela consulta do CNPJ
           if (completadoVale())

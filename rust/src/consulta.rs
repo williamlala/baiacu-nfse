@@ -1,7 +1,8 @@
 //! Consultas online de CNPJ e CEP, e a lista de municípios do IBGE.
 //!
-//! - CNPJ: BrasilAPI; se ela falhar, Minha Receita (mesmo formato) e depois ReceitaWS. São dados
-//!   públicos da Receita Federal.
+//! - CNPJ: OpenCNPJ; se ele falhar, BrasilAPI e depois Minha Receita (mesmo formato da
+//!   BrasilAPI). São dados públicos da Receita Federal. Toda resposta tem de trazer o MESMO CNPJ
+//!   que foi pedido; se não trouxer, é descartada e a consulta passa para a fonte seguinte.
 //! - CEP: ViaCEP, que também devolve o código IBGE (cMun, 7 dígitos) do município.
 //!
 //! Devolvem os campos já no vocabulário do cadastro de clientes da NFS-e.
@@ -289,75 +290,91 @@ fn dados_brasilapi(d: &Value) -> Value {
     ])
 }
 
-fn de_receitaws(d: &Value) -> Res<Value> {
-    if campo(d, "status").to_uppercase() == "ERROR" {
-        // A ReceitaWS responde 200 também para "CNPJ inválido"/"não encontrado".
-        return Err(Erro::novo(NAO_ENCONTRADO, campo(d, "message")));
-    }
-    // "simples" e "simei": {optante, data_opcao, data_exclusao, ultima_atualizacao}.
-    let opcao = |chave: &str| {
-        let o = d.get(chave).filter(|o| o.is_object());
-        Opcao {
-            conhecida: o.is_some(),
-            marcada: o.and_then(|o| sim_ou_nao(o.get("optante"))),
-            desde: o.map(|o| data_iso(&campo(o, "data_opcao"))).unwrap_or_default(),
-            ate: o.map(|o| data_iso(&campo(o, "data_exclusao"))).unwrap_or_default(),
-        }
+/// Formato do OpenCNPJ (api.opencnpj.org). O código de município dele é o da Receita (SIAFI),
+/// não o do IBGE: o cMun sai do CEP, como nas outras fontes quando falta.
+fn de_opencnpj(d: &Value) -> Res<Value> {
+    let opcao = |chave: &str, desde: &str, ate: &str| Opcao {
+        conhecida: d.get(chave).is_some(),
+        marcada: sim_ou_nao(d.get(chave)),
+        desde: data_iso(&campo(d, desde)),
+        ate: data_iso(&campo(d, ate)),
     };
-    let atualizado = d
-        .get("simples")
-        .map(|o| data_iso(&campo(o, "ultima_atualizacao")))
-        .unwrap_or_default();
+    let simples = opcao("opcao_simples", "data_opcao_simples", "data_exclusao_simples");
+    let mei = opcao("opcao_mei", "data_opcao_mei", "data_exclusao_mei");
     let extras = [
-        ("nome_fantasia", campo(d, "fantasia")),
-        ("situacao", campo(d, "situacao")),
-        ("porte", campo(d, "porte")),
-        ("inicio_atividade", data_iso(&campo(d, "abertura"))),
+        ("nome_fantasia", campo(d, "nome_fantasia")),
+        ("situacao", campo(d, "situacao_cadastral")),
+        ("porte", campo(d, "porte_empresa")),
+        ("inicio_atividade", data_iso(&campo(d, "data_inicio_atividade"))),
         ("natureza_juridica", campo(d, "natureza_juridica")),
         ("tributacao", String::new()),
-        ("atualizado_em", atualizado),
+        ("atualizado_em", String::new()),
     ];
-    Ok(com_regime(dados_receitaws(d), opcao("simples"), opcao("simei"), &extras))
+    Ok(com_regime(dados_opencnpj(d), simples, mei, &extras))
 }
 
-fn dados_receitaws(d: &Value) -> Value {
-    let fone = campo(d, "telefone");
+fn dados_opencnpj(d: &Value) -> Value {
+    // "telefones": [{ddd, numero, is_fax}]: o primeiro que não é fax.
+    let fone = d
+        .get("telefones")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|t| !verdadeiro(t.get("is_fax")))
+        .map(|t| only_digits(&format!("{}{}", campo(t, "ddd"), campo(t, "numero"))))
+        .find(|f| !f.is_empty())
+        .unwrap_or_default();
+    let limpo = |k: &str| campo(d, k).split_whitespace().collect::<Vec<_>>().join(" ");
     objeto(&[
-        ("xNome", ou(campo(d, "nome"), campo(d, "fantasia"))),
+        ("xNome", ou(limpo("razao_social"), limpo("nome_fantasia"))),
         ("CEP", only_digits(&campo(d, "cep"))),
-        ("xLgr", campo(d, "logradouro")),
-        ("nro", campo(d, "numero")),
-        ("xCpl", campo(d, "complemento")),
-        ("xBairro", campo(d, "bairro")),
-        ("cidade", campo(d, "municipio")),
-        ("uf", campo(d, "uf")),
-        ("fone", only_digits(fone.split('/').next().unwrap_or(""))),
+        ("xLgr", limpo("logradouro")),
+        ("nro", limpo("numero")),
+        ("xCpl", limpo("complemento")),
+        ("xBairro", limpo("bairro")),
+        ("cidade", limpo("municipio")),
+        ("uf", limpo("uf")),
+        ("fone", fone),
         ("email", campo(d, "email")),
         ("cMun", String::new()),
     ])
 }
 
+/// O CNPJ que a resposta diz ser (só letras e dígitos, em maiúsculas). Número sem os zeros à
+/// esquerda volta aos 14 caracteres.
+fn cnpj_da_resposta(d: &Value) -> String {
+    let bruto: String = campo(d, "cnpj")
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !bruto.is_empty() && bruto.len() < 14 && bruto.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{bruto:0>14}")
+    } else {
+        bruto
+    }
+}
+
+/// A resposta é de outro CNPJ (ou não diz de qual é): descartada.
+const OUTRO_CNPJ: &str = "_OutroCnpj";
+
 /// Formato da resposta de uma fonte de CNPJ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatoCnpj {
+    OpenCnpj,
     /// BrasilAPI e Minha Receita.
     BrasilApi,
-    ReceitaWs,
 }
 
 /// Fontes da consulta de CNPJ, na ordem em que são tentadas: (nome, endereço, formato).
 pub const FONTES_CNPJ: [(&str, &str, FormatoCnpj); 3] = [
+    ("OpenCNPJ", "https://api.opencnpj.org/", FormatoCnpj::OpenCnpj),
     (
         "BrasilAPI",
         "https://brasilapi.com.br/api/cnpj/v1/",
         FormatoCnpj::BrasilApi,
     ),
     ("Minha Receita", "https://minhareceita.org/", FormatoCnpj::BrasilApi),
-    (
-        "ReceitaWS",
-        "https://receitaws.com.br/v1/cnpj/",
-        FormatoCnpj::ReceitaWs,
-    ),
 ];
 
 /// Dados cadastrais do CNPJ. Se um serviço estiver fora do ar, tenta o seguinte; só falha quando
@@ -388,15 +405,30 @@ pub fn consultar_cnpj_em(cnpj: &str, fontes: &[(&str, &str, FormatoCnpj)]) -> Re
             }
             conferir(&r)?;
             let d = json_de(&r)?;
+            let devolvido = cnpj_da_resposta(&d);
+            if devolvido != cnpj {
+                crate::registro::aviso(
+                    "consulta",
+                    &format!(
+                        "{nome} respondeu com dados de outro CNPJ ({}); resposta descartada",
+                        if devolvido.is_empty() { "sem CNPJ".to_string() } else { crate::registro::mascarar(&devolvido) }
+                    ),
+                );
+                return Err(Erro::novo(OUTRO_CNPJ, ""));
+            }
             match formato {
+                FormatoCnpj::OpenCnpj => de_opencnpj(&d),
                 FormatoCnpj::BrasilApi => de_brasilapi(&d),
-                FormatoCnpj::ReceitaWs => de_receitaws(&d),
             }
         })();
         let mut out = match tentativa {
             Ok(v) => v,
             Err(e) if e.tipo == NAO_ENCONTRADO => {
                 nao_encontrado = true;
+                continue;
+            }
+            Err(e) if e.tipo == OUTRO_CNPJ => {
+                falhas.push(format!("{nome}: dados de outro CNPJ"));
                 continue;
             }
             Err(e)

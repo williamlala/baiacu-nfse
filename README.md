@@ -92,7 +92,7 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 
 ### 📇 Clientes e serviços organizados
 - Cadastre cada cliente **uma única vez**, junto com os serviços que você presta para ele.
-- **Busque o CNPJ e o CEP** pela internet para não digitar endereço na mão.
+- **Busque o CNPJ e o CEP** pela internet para não digitar endereço na mão. A busca confere se os dados são mesmo do CNPJ consultado e não troca o telefone e o e-mail que você já cadastrou.
 - Separe os clientes em **grupos** para achar todo mundo rápido.
 - **Importe e exporte clientes por planilha** (Excel, OpenDocument ou CSV). Baixe o modelo, preencha e veja uma prévia com os erros de cada linha antes de gravar. O CPF/CNPJ evita duplicados, e o município pode vir pelo código IBGE ou pela cidade e UF.
 - Já aceita o **novo CNPJ com letras e números**.
@@ -135,6 +135,7 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 - Já acompanha o leiaute da NFS-e com **IBS e CBS** e os prazos por operação e regime tributário. [Ato Conjunto RFB/CGIBS nº 7/2026](https://www.gov.br/nfse/pt-br/noticias/cgnfs-e-informa-ato-conjunto-rfb-cgibs-no-7-2026-atualiza-o-cronograma-de-obrigatoriedade-de-emissao-da-nfs-e-para-ibs-e-cbs/)
 - Já traz as novas regras para **locação de imóveis**, com vencimento mensal calculado automaticamente.
 - Já emite em homologação no **leiaute 1.02** da NFS-e (Nota Técnica 009), o único que a SEFIN de testes aceita desde 08/12/2026.
+- **Notícias da NFS-e** no topo da tela: as publicações oficiais do portal gov.br/nfse, como Notas Técnicas e leiautes novos, para ler sem sair do programa.
 
 ### 🎨 Do seu jeito
 - **Personalize as cores** do programa.

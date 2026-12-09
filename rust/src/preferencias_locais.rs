@@ -36,7 +36,11 @@ pub(crate) fn ativas() -> bool {
 /// Preferências que a tela grava diretamente. As outras (aparência, atualizações) passam pelos
 /// próprios módulos, que conferem o valor. No modo cliente, também o ambiente de cada prestador
 /// (`ambiente.<CPF ou CNPJ>`).
-const DA_TELA: [&str; 3] = ["ui.pdf_nativo", "ui.minimizar_ao_fechar", "ui.animacao_login"];
+const DA_TELA: [&str; 4] = ["ui.pdf_nativo", "ui.minimizar_ao_fechar", "ui.animacao_login", "ui.noticias"];
+
+/// Preferências de cada usuário, guardadas neste computador: a animação do login e até onde
+/// ele já viu as Notícias da NFS-e.
+const POR_USUARIO: [&str; 2] = ["ui.animacao_login.", "ui.noticias_vistas."];
 
 fn ambiente_de_prestador(chave: &str) -> bool {
     chave.strip_prefix("ambiente.").is_some_and(|doc| {
@@ -44,12 +48,12 @@ fn ambiente_de_prestador(chave: &str) -> bool {
     })
 }
 
-/// A animação do login escolhida por um usuário: `ui.animacao_login.u<id>` no modo normal e
-/// `ui.animacao_login.<base>.u<id>` no cliente (`<base>`: 12 dígitos hexadecimais que a tela
-/// tira da identidade do servidor, para os usuários de servidores diferentes não se
+/// Uma preferência de um usuário ([POR_USUARIO]), como `ui.animacao_login.u<id>` no modo
+/// normal e `ui.animacao_login.<base>.u<id>` no cliente (`<base>`: 12 dígitos hexadecimais que
+/// a tela tira da identidade do servidor, para os usuários de servidores diferentes não se
 /// misturarem). Devolve o id do usuário.
-pub(crate) fn usuario_da_animacao(chave: &str) -> Option<i64> {
-    let resto = chave.strip_prefix("ui.animacao_login.")?;
+pub(crate) fn usuario_da_preferencia(chave: &str) -> Option<i64> {
+    let resto = POR_USUARIO.iter().find_map(|prefixo| chave.strip_prefix(prefixo))?;
     let id = match resto.split_once('.') {
         Some((base, id))
             if base.len() == 12 && base.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
@@ -68,7 +72,7 @@ pub(crate) fn usuario_da_animacao(chave: &str) -> Option<i64> {
 
 fn da_tela(chave: &str) -> bool {
     DA_TELA.contains(&chave)
-        || usuario_da_animacao(chave).is_some()
+        || usuario_da_preferencia(chave).is_some()
         || (ativas() && ambiente_de_prestador(chave))
 }
 
@@ -78,7 +82,7 @@ pub(crate) fn permissao_para_gravar(chave: &str) -> Option<&'static str> {
     match chave {
         "ui.pdf_nativo" => Some("config.pdf"),
         "ui.animacao_login" => Some("config.personalizacao"),
-        "ui.minimizar_ao_fechar" => Some("config.geral"),
+        "ui.minimizar_ao_fechar" | "ui.noticias" => Some("config.geral"),
         _ => None,
     }
 }
@@ -317,7 +321,15 @@ mod testes {
         gravar_da_tela("ui.animacao_login.u7", "0").unwrap();
         gravar_da_tela("ui.animacao_login.0123456789ab.u7", "1").unwrap();
         assert_eq!(ler_da_tela("ui.animacao_login.u7", "").unwrap(), "0");
-        assert_eq!(usuario_da_animacao("ui.animacao_login.0123456789ab.u7"), Some(7));
+        assert_eq!(usuario_da_preferencia("ui.animacao_login.0123456789ab.u7"), Some(7));
+        // Até onde cada usuário viu as Notícias, e a chave do computador que liga ou desliga.
+        gravar_da_tela("ui.noticias_vistas.u7", "2026-12-08T15:42").unwrap();
+        gravar_da_tela("ui.noticias_vistas.0123456789ab.u7", "2026-12-08T15:42").unwrap();
+        assert_eq!(usuario_da_preferencia("ui.noticias_vistas.u7"), Some(7));
+        assert!(gravar_da_tela("ui.noticias_vistas.", "x").is_err());
+        assert!(gravar_da_tela("ui.noticias_vistas", "x").is_err());
+        gravar_da_tela("ui.noticias", "0").unwrap();
+        assert_eq!(permissao_para_gravar("ui.noticias"), Some("config.geral"));
         for ruim in [
             "ui.animacao_login.",
             "ui.animacao_login.u",
@@ -326,7 +338,7 @@ mod testes {
             "ui.animacao_login.0123456789ab.u7.x",
             "ui.animacao_login.../u7",
         ] {
-            assert_eq!(usuario_da_animacao(ruim), None, "{ruim}");
+            assert_eq!(usuario_da_preferencia(ruim), None, "{ruim}");
             assert!(gravar_da_tela(ruim, "1").is_err(), "{ruim}");
         }
         // Valor antigo por prestador vale até a instalação ter o seu.

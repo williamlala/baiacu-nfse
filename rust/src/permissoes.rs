@@ -548,8 +548,8 @@ pub fn checar_metodo(method: &str, args: &Value) -> Res<()> {
         // por aqui: o servidor libera o controle antes).
         ("preferencias.gravar", _) => {
             let chave = args["chave"].as_str().unwrap_or_default();
-            // A animação do login de cada usuário: só ele mesmo escolhe a dele.
-            if let Some(id) = crate::preferencias_locais::usuario_da_animacao(chave) {
+            // Preferências de cada usuário (animação do login, Notícias vistas): só ele mesmo.
+            if let Some(id) = crate::preferencias_locais::usuario_da_preferencia(chave) {
                 return exigir_conta_propria(id);
             }
             match crate::preferencias_locais::permissao_para_gravar(chave) {
