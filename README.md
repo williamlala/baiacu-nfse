@@ -130,11 +130,12 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 - Crie **usuários com níveis de acesso** diferentes para quem trabalha com você.
 - Faça **backup** de tudo em um arquivo e restaure quando precisar. O **backup automático** grava sozinho, de tempos em tempos ou num horário certo, e guarda as cópias mais recentes.
 - **Aviso de certificado vencendo.** Uma faixa no topo avisa quando um certificado vence em até 30 dias ou já venceu.
+- **Certificado A1 conferido na hora.** O Baiacu abre o `.pfx` exportado pelo Windows, pelas certificadoras e pelo OpenSSL, dos de proteção antiga aos de proteção mais nova. Se o arquivo tiver mais de um certificado, você escolhe qual usar vendo os dados de cada um. Certificado vencido, com chave fraca ou que não serve para a NFS-e é recusado com o motivo na tela.
 
 ### 📊 Pronto para a Reforma Tributária
 - Já acompanha o leiaute da NFS-e com **IBS e CBS** e os prazos por operação e regime tributário. [Ato Conjunto RFB/CGIBS nº 7/2026](https://www.gov.br/nfse/pt-br/noticias/cgnfs-e-informa-ato-conjunto-rfb-cgibs-no-7-2026-atualiza-o-cronograma-de-obrigatoriedade-de-emissao-da-nfs-e-para-ibs-e-cbs/)
 - Já traz as novas regras para **locação de imóveis**, com vencimento mensal calculado automaticamente.
-- Já emite em homologação no **leiaute 1.02** da NFS-e (Nota Técnica 009), o único que a SEFIN de testes aceita desde 08/12/2026.
+- Já emite no **leiaute 1.02** da NFS-e (Nota Técnica 009), em homologação e em produção, pelo endereço novo que a SEFIN abriu em 08/12/2026. As notas emitidas antes, na versão 1.01, continuam sendo consultadas e canceladas.
 - **Notícias da NFS-e** no topo da tela: as publicações oficiais do portal gov.br/nfse, como Notas Técnicas e leiautes novos, para ler sem sair do programa.
 
 ### 🎨 Do seu jeito

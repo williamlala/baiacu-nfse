@@ -6,7 +6,6 @@
 use std::fmt;
 use std::io::Write;
 
-use openssl::pkey::PKey;
 use openssl::ssl::{ErrorCode, HandshakeError, SslConnector, SslMethod, SslStream, SslVersion};
 use openssl::x509::X509;
 use ureq::Error;
@@ -62,11 +61,11 @@ impl Conector {
             }
         }
         if let Some(m) = material {
-            let pem = m.chave_pkcs1_pem()?;
-            let chave = PKey::private_key_from_pem(pem.as_bytes()).map_err(ssl)?;
+            let chave = m.chave_openssl()?;
             let certificado = X509::from_der(&m.cert_der).map_err(ssl)?;
             b.set_certificate(&certificado).map_err(ssl)?;
             b.set_private_key(&chave).map_err(ssl)?;
+            b.check_private_key().map_err(ssl)?;
             for c in &m.adicionais_der {
                 b.add_extra_chain_cert(X509::from_der(c).map_err(ssl)?)
                     .map_err(ssl)?;

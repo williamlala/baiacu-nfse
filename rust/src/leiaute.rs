@@ -254,6 +254,14 @@ pub fn do_xml(xml_bytes: &[u8]) -> Leiaute {
         .unwrap_or(Leiaute::EmVigor)
 }
 
+/// A DPS deste XML (a própria DPS ou a que vem dentro da NFS-e) está no leiaute novo? None: o XML
+/// não abre ou não tem DPS. O novo é o que traz finNFSe ou indDest em <infDPS>.
+pub fn dps_no_novo(xml_bytes: &[u8]) -> Option<bool> {
+    let raiz = xml::ler(xml_bytes).ok()?;
+    let inf = raiz.todos().into_iter().find(|e| e.nome == "infDPS")?;
+    Some(inf.achar("finNFSe").is_some() || inf.achar("indDest").is_some())
+}
+
 /// Adaptação à especificação completa ainda não implantada, somente para prévia.
 pub fn para_o_futuro(cfg: &Ini) -> Ini {
     let mut novo = Ini::novo();

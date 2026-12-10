@@ -18,7 +18,7 @@ import '../app/doacao.dart' show BotaoContribuir;
 import '../app/logs.dart' show exportarLogsSuporte, diasLogsSuporte;
 import '../app/noticias.dart' show Noticias, metaNoticias;
 import '../app/prestador_novo.dart'
-    show BotaoBusca, completarPeloCnpj, nomeDoSujeito, tiposDocumento;
+    show BotaoBusca, completarPeloCnpj, escolherIdentidadeA1, extensoesCertificadoA1, nomeDoSujeito, tiposDocumento;
 import '../acesso/acesso.dart' show chaveAnimacaoLogin, metaAnimacaoLogin;
 import '../app/sistema.dart' show abrirEndereco, abrirCaminho;
 import '../editor/editor_rico.dart';
@@ -910,7 +910,7 @@ class _Edicao {
   final _Cartao dono;
   final String permissao;
   final String titulo;
-  final bool Function() salvar;
+  final FutureOr<bool> Function() salvar;
   final String rotuloSalvar;
   final String rotuloEditar;
   final List<_Valor> valores;
@@ -921,9 +921,10 @@ class _Edicao {
   final FocusNode? focar;
 
   bool aberto = false;
+  bool _salvando = false;
   List<Object?> _guardados = const [];
 
-  bool get travado => !aberto;
+  bool get travado => !aberto || _salvando;
 
   void _destravar() {
     _guardados = [for (final v in valores) v.ler()];
@@ -932,8 +933,25 @@ class _Edicao {
   }
 
   void _aoSalvar() {
-    if (salvar()) {
-      aberto = false;
+    if (_salvando) return;
+    final resultado = salvar();
+    if (resultado is bool) {
+      if (resultado) {
+        aberto = false;
+        dono.redesenhar();
+      }
+      return;
+    }
+    _salvando = true;
+    dono.redesenhar();
+    unawaited(_acompanharSalvamento(resultado));
+  }
+
+  Future<void> _acompanharSalvamento(Future<bool> resultado) async {
+    try {
+      if (await resultado) aberto = false;
+    } finally {
+      _salvando = false;
       dono.redesenhar();
     }
   }
@@ -952,7 +970,7 @@ class _Edicao {
 
   /// `bloqueio`: motivo de a edição estar indisponível (vira a dica do botão desabilitado).
   List<Widget> botoes({String? bloqueio}) => [
-    if (travado)
+    if (!aberto)
       Botao.contorno(
         rotuloEditar,
         icone: Icons.edit,
@@ -968,6 +986,7 @@ class _Edicao {
       Botao(
         rotuloSalvar,
         icone: Icons.save,
+        desabilitado: _salvando,
         aoClicar: _aoSalvar,
         largura: TamanhosConfiguracoes.botaoRotuloSalvar.largura,
         altura: TamanhosConfiguracoes.botaoRotuloSalvar.altura,
@@ -1600,9 +1619,9 @@ class _CartaoCertificado extends _Cartao {
     try {
       arquivo = await escolherArquivo(
         titulo: tipo == _TipoCert.proprio
-            ? 'Selecionar certificado (.pfx)'
-            : 'Selecionar certificado do procurador (.pfx)',
-        extensoes: const ['pfx'],
+            ? 'Selecionar certificado A1'
+            : 'Selecionar certificado A1 do procurador',
+        extensoes: extensoesCertificadoA1,
       );
     } catch (e) {
       app.toast('Não foi possível abrir o diálogo: $e', erro: true);
@@ -1614,35 +1633,66 @@ class _CartaoCertificado extends _Cartao {
     }
   }
 
-  bool _salvar() {
-    if (_caminho.isEmpty) {
-      app.toast('Selecione o arquivo .pfx primeiro.', erro: true);
-      return false;
-    }
-    if (_senha.text.isEmpty) {
-      app.toast('Informe a senha do certificado.', erro: true);
-      return false;
-    }
-    final proprio = tipo == _TipoCert.proprio;
-    String nome;
+  var _salvandoCertificado = false;
+
+  Future<bool> _salvar() async {
+    if (_salvandoCertificado) return false;
+    _salvandoCertificado = true;
     try {
-      nome = ja<String>(
-        proprio
-            ? 'cadastro.import_certificate'
-            : 'cadastro.import_certificate_procurador',
-        {
-          'prestador': app.prestador,
-          'caminho': _caminho,
-          'senha': _senha.text,
-        },
-      );
-    } catch (e) {
-      app.toast('$e', erro: true);
+      return await _importarCertificado();
+    } finally {
+      _salvandoCertificado = false;
+    }
+  }
+
+  Future<bool> _importarCertificado() async {
+    final caminho = _caminho;
+    if (caminho.isEmpty) {
+      app.toast('Selecione o arquivo do certificado primeiro.', erro: true);
       return false;
     }
+    final prestador = app.prestador;
+    final senha = _senha.text;
+    final proprio = tipo == _TipoCert.proprio;
+    bool aindaVale() => app.viva && _vivo && app.prestador == prestador &&
+        _caminho == caminho && _senha.text == senha;
+    String? salvo;
+    await app.emSegundoPlano(() async {
+      try {
+        final identidade = await escolherIdentidadeA1(
+          app, caminho, senha, aindaVale: aindaVale,
+        );
+        if (identidade == null || !aindaVale()) return;
+        if (identidade['apto'] != true) {
+          app.toast(
+            (identidade['impedimento'] as String?) ??
+                'Para emitir pelo Baiacu, use uma chave RSA compatível.',
+            erro: true,
+          );
+          return;
+        }
+        salvo = await chamar<String>(
+          proprio
+              ? 'cadastro.import_certificate'
+              : 'cadastro.import_certificate_procurador',
+          {
+            'prestador': prestador,
+            'caminho': caminho,
+            'senha': senha,
+            'sha256': identidade['sha256'],
+          },
+        );
+      } catch (e) {
+        app.toast('$e', erro: true);
+      }
+    });
+    final nome = salvo;
+    if (nome == null) return false;
+    if (!app.viva || app.prestador != prestador) return true;
+    app.certificadosMudaram();
+    if (!_vivo) return true;
     pai.certCaminhos.remove(_chave);
     _senha.text = '';
-    app.certificadosMudaram();
     registrar(
       proprio
           ? 'Certificado importado/atualizado para prestador=${app.prestador}'
@@ -1754,10 +1804,9 @@ class _CartaoCertificado extends _Cartao {
   /// Bloco com os dados do certificado atual (titular, documento, validade, dias restantes).
   Widget _dados() {
     if (_info['ok'] == true) {
-      final ate = (_info['not_after'] as String?) ?? '';
-      final venc = ate.length >= 10
-          ? '${ate.substring(8, 10)}/${ate.substring(5, 7)}/${ate.substring(0, 4)}'
-          : '—';
+      // O núcleo manda a data em UTC; a validade aparece na data local, como na seleção.
+      final ate = DateTime.tryParse((_info['not_after'] as String?) ?? '')?.toLocal();
+      final venc = ate == null ? '—' : diaBr(ate);
       final dias = (_info['dias_restantes'] as num?)?.toInt();
       Color cor;
       String texto;
@@ -1930,7 +1979,7 @@ class _CartaoCertificado extends _Cartao {
         lin(
           [
             Botao.contorno(
-              'Selecionar .pfx',
+              'Selecionar certificado',
               icone: Icons.folder_open,
               foco: _focoEscolher,
               desabilitado: t,
@@ -1950,7 +1999,8 @@ class _CartaoCertificado extends _Cartao {
           if (!novo || !t)
             CampoTexto(
               controle: _senha,
-              rotulo: 'Senha do certificado (.pfx)',
+              rotulo: 'Senha do certificado',
+              dicaMouse: 'Se o arquivo não tiver senha, deixe em branco.',
               largura: TamanhosConfiguracoes.campoSenhaDoCertificadoPfx.largura,
               senha: true,
               revelarSenha: true,
@@ -3639,8 +3689,11 @@ class _CartaoPersonalizacao extends _Cartao {
   late final Map<String, String> cor;
 
   /// Os espinhos do baiacu saem e voltam ao entrar. É escolha de cada usuário (guardada neste
-  /// computador) e vale na hora, sem Editar: não mexe em nada dos outros usuários.
+  /// computador) e, como as cores, só muda em Editar e só fica valendo depois de Salvar.
   late bool _animacaoLogin = _lerAnimacaoLogin();
+
+  /// O que está marcado durante a edição; Cancelar volta ao gravado.
+  bool _animacaoEditada = true;
 
   bool _lerAnimacaoLogin() {
     try {
@@ -3719,6 +3772,7 @@ class _CartaoPersonalizacao extends _Cartao {
 
   void _destravar() {
     registrar('Edição da personalização (cores) liberada');
+    _animacaoEditada = _animacaoLogin;
     aberto = true;
     redesenhar();
   }
@@ -3749,6 +3803,9 @@ class _CartaoPersonalizacao extends _Cartao {
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    }
+    if (_animacaoEditada != _animacaoLogin) {
+      _gravarAnimacaoLogin(_animacaoEditada);
     }
     registrar(
       'Personalização salva (fundo=${salvo['fundo']} cartões=${salvo['cartoes']})',
@@ -3804,6 +3861,18 @@ class _CartaoPersonalizacao extends _Cartao {
         se: t,
         child: col(
           [
+            Marcar(
+              valor: t ? _animacaoLogin : _animacaoEditada,
+              rotulo: 'Animação do baiacu ao entrar',
+              dica: 'Vale só para o seu usuário, neste computador.',
+              rente: true,
+              desabilitado: t,
+              aoMudar: (v) {
+                _animacaoEditada = v ?? false;
+                redesenhar();
+              },
+              idLayout: 'Checkbox.config.animacaoLogin',
+            ),
             Tx(
               'Temas prontos',
               tam: Letra.apoio,
@@ -3891,20 +3960,12 @@ class _CartaoPersonalizacao extends _Cartao {
                       idLayout: 'TamanhosConfiguracoes.botaoSalvarCores',
                     ),
                 ], idLayout: 'Grupo.config.lin.33'),
-                Marcar(
-                  valor: _animacaoLogin,
-                  rotulo: 'Animação do baiacu ao entrar',
-                  dica: 'Vale só para o seu usuário, neste computador, e na hora.',
-                  rente: true,
-                  aoMudar: (v) => _gravarAnimacaoLogin(v ?? false),
-                  idLayout: 'Checkbox.config.animacaoLogin',
-                ),
                 _nota(
                   'A animação do baiacu ao entrar é escolha de cada usuário. Cores do fundo e '
                   'dos cartões, '
-                  '${Nucleo.modoCliente ? 'só neste computador' : 'para o sistema inteiro'}: '
-                  'clique em Editar para mexer; a tela acompanha na hora, e as cores só ficam '
-                  'valendo depois de Salvar.',
+                  '${Nucleo.modoCliente ? 'só neste computador' : 'para o sistema inteiro'}. '
+                  'Clique em Editar para mexer: a tela acompanha na hora, e as mudanças só '
+                  'ficam valendo depois de Salvar.',
                 ),
                 corpo,
                 if (erro.isNotEmpty)

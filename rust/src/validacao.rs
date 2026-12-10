@@ -122,6 +122,14 @@ pub(crate) fn paths_ini() -> Res<(PathBuf, Ini)> {
 /// em vigor (`None`) ou na de outra versão do schema (a do leiaute novo).
 pub fn caminho_do_esquema_na(opcao: &str, outra_versao: Option<&str>) -> Res<PathBuf> {
     let (arquivo, ini) = paths_ini()?;
+    let opcao_nova = format!("{opcao}_nt009");
+    let opcao = if outra_versao == Some(ini.val("schemas", "versao_nt009", "").trim())
+        && ini.tem_opcao("schemas", &opcao_nova)
+    {
+        opcao_nova.as_str()
+    } else {
+        opcao
+    };
     if !ini.tem_secao("schemas") {
         return Err(Erro::valor(format!(
             "Seção obrigatória ausente em {}: [schemas]",

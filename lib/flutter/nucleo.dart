@@ -75,6 +75,32 @@ class Nucleo {
     'exportacao.zip_anexar',
   };
 
+  static const _importacoesDeCertificado = {
+    'cadastro.create_prestador_com_certificado',
+    'cadastro.import_certificate',
+    'cadastro.import_certificate_procurador',
+  };
+
+  /// Modo Cliente: um certificado em formato que o servidor Linux não lê (PBMAC1) ou que só o
+  /// Windows abre segue reempacotado daqui, só com a identidade escolhida.
+  static Future<Map<String, Object?>> _certificadoParaEnvio(
+    String metodo,
+    Map<String, Object?> args,
+  ) async {
+    final caminho = args['caminho'];
+    if (!_importacoesDeCertificado.contains(metodo) || caminho is! String) {
+      return args;
+    }
+    final r = await _chamarLocal<Map>('cadastro.pkcs12_para_envio', {
+      'caminho': caminho,
+      'senha': args['senha'] ?? '',
+      if (args['sha256'] != null) 'sha256': args['sha256'],
+      '_cliente_local': true,
+    }, null);
+    final arquivo = r['arquivo'];
+    return arquivo is String ? {...args, '_arquivo_pronto': arquivo} : args;
+  }
+
   static final _operacoesLocais = <String, bool>{};
   static late final int Function(Pointer<Utf8>) _ehLocal;
 
@@ -173,6 +199,12 @@ class Nucleo {
     void Function(Object?)? aoAvisar,
   }) {
     if (modoCliente && !_localNoCliente(metodo)) {
+      if (_importacoesDeCertificado.contains(metodo)) {
+        return Future.sync(() async {
+          final envio = await _certificadoParaEnvio(metodo, args);
+          return _servidorAtivo().rpc<T>(metodo, envio, aoAvisar: aoAvisar);
+        });
+      }
       return Future.sync(
         () => _servidorAtivo().rpc<T>(metodo, args, aoAvisar: aoAvisar),
       );

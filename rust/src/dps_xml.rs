@@ -148,11 +148,16 @@ fn caminho_do_xsd_de_ordem(outra_versao: Option<&str>) -> Res<PathBuf> {
     };
     let molde_pasta = ini.val("schemas", "ful_dir", "dir/versao");
     let pasta = validacao::expandir_molde(&molde_pasta, &[("dir", &base), ("versao", &versao)]);
-    let molde = ini.val(
+    let molde_padrao = ini.val(
         "schemas",
         "schema_organizacao_xml",
         &format!("ful_dir/tiposComplexos_v{versao}.xsd"),
     );
+    let molde = if outra_versao == Some(ini.val("schemas", "versao_nt009", "").trim()) {
+        ini.val("schemas", "schema_organizacao_xml_nt009", &molde_padrao)
+    } else {
+        molde_padrao
+    };
     let valor = validacao::expandir_molde(
         &molde,
         &[("dir", &base), ("versao", &versao), ("ful_dir", &pasta)],

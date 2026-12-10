@@ -197,13 +197,14 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             if !nome.is_empty() {
                 inicial.xNome = nome.to_string();
             }
-            js(cadastro::create_prestador_com_certificado_e_dados(
+            js(cadastro::criar_com_identidade(
                 texto(a, "documento")?,
                 texto_ou(a, "tipo_doc", "CNPJ"),
                 texto(a, "caminho")?,
                 texto(a, "senha")?,
                 logico(a, "procurador"),
                 &inicial,
+                opcional(a, "sha256"),
             )?)
         })(),
         "cadastro.preencher_prestador" => (|| {
@@ -224,10 +225,12 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             (|| js(cadastro::procuradores_info(texto(a, "prestador")?)?))()
         }
         "cadastro.import_certificate_procurador" => (|| {
-            js(cadastro::import_certificate_procurador(
+            js(cadastro::importar_certificado(
                 texto(a, "prestador")?,
                 texto(a, "caminho")?,
                 texto(a, "senha")?,
+                opcional(a, "sha256"),
+                true,
             )?)
         })(),
         "cadastro.delete_certificate" => (|| {
@@ -249,16 +252,37 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             )
         })(),
         "cadastro.import_certificate" => (|| {
-            js(cadastro::import_certificate(
+            js(cadastro::importar_certificado(
                 texto(a, "prestador")?,
                 texto(a, "caminho")?,
                 texto(a, "senha")?,
+                opcional(a, "sha256"),
+                false,
             )?)
         })(),
         "cadastro.inspect_certificate" => (|| {
-            let (documento, sujeito) =
-                cadastro::inspect_certificate(texto(a, "caminho")?, texto(a, "senha")?)?;
+            let caminho = texto(a, "caminho")?;
+            let senha = texto(a, "senha")?;
+            if logico(a, "identidades") {
+                return cadastro::identidades_do_certificado(caminho, senha);
+            }
+            if a.get("diagnostico").and_then(Value::as_bool) == Some(true) {
+                return cadastro::diagnostico_certificado(caminho, senha);
+            }
+            let (documento, sujeito) = cadastro::inspect_certificate(caminho, senha)?;
             Ok(json!([documento, sujeito]))
+        })(),
+        // Modo Cliente: o arquivo a enviar ao servidor (reempacotado só quando precisa).
+        "cadastro.pkcs12_para_envio" => (|| {
+            use base64::Engine as _;
+            let dados = cadastro::pkcs12_para_envio(
+                texto(a, "caminho")?,
+                texto(a, "senha")?,
+                opcional(a, "sha256"),
+            )?;
+            Ok(json!({
+                "arquivo": dados.map(|d| base64::engine::general_purpose::STANDARD.encode(d)),
+            }))
         })(),
         "cadastro.cert_subject" => (|| {
             js(cadastro::cert_subject(

@@ -1,20 +1,53 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM rust:1.99.1-slim-bookworm AS compilador
+# OpenSSL e libxml2 nas MESMAS versões do Baiacu no Windows, compiladas das fontes oficiais e
+# ligadas estaticamente: o servidor Linux abre os mesmos certificados e valida o XML da nota
+# como o Windows. Para trocar de versão, mude os ARG abaixo junto com o kit do Windows.
+FROM --platform=$BUILDPLATFORM rust:1.99.1-slim-bookworm AS bibliotecas
 ARG BUILDARCH
 ARG TARGETARCH
 ARG CARGO_BUILD_JOBS=2
+ARG OPENSSL_VERSAO=3.5.10
+ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+ARG LIBXML2_VERSAO=2.11.9
+ARG LIBXML2_SHA256=780157a1efdb57188ec474dca87acaee67a3a839c2525b2214d318228451809f
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) triplet=x86_64-linux-gnu; gcc=gcc-x86-64-linux-gnu;; \
-      arm64) triplet=aarch64-linux-gnu; gcc=gcc-aarch64-linux-gnu;; \
+      amd64) triplet=x86_64-linux-gnu; gcc=gcc-x86-64-linux-gnu; ssl=linux-x86_64;; \
+      arm64) triplet=aarch64-linux-gnu; gcc=gcc-aarch64-linux-gnu; ssl=linux-aarch64;; \
       *) exit 1;; \
     esac; \
-    if [ "$BUILDARCH" != "$TARGETARCH" ]; then dpkg --add-architecture "$TARGETARCH"; fi; \
+    libc=""; \
+    if [ "$BUILDARCH" != "$TARGETARCH" ]; then libc="libc6-dev-$TARGETARCH-cross"; fi; \
     apt-get update; \
-    apt-get install -y --no-install-recommends build-essential ca-certificates pkg-config \
-      "$gcc" "libssl-dev:$TARGETARCH" "libxml2-dev:$TARGETARCH"; \
+    apt-get install -y --no-install-recommends build-essential ca-certificates curl perl xz-utils "$gcc" $libc; \
     rustup target add "${triplet%-linux-gnu}-unknown-linux-gnu"; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /tmp/fontes; \
+    cd /tmp/fontes; \
+    curl -fsSLo openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSAO}/openssl-${OPENSSL_VERSAO}.tar.gz"; \
+    echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -; \
+    tar -xzf openssl.tar.gz; \
+    cd "openssl-${OPENSSL_VERSAO}"; \
+    ./Configure "$ssl" --cross-compile-prefix="$triplet-" --prefix=/opt/terceiros --libdir=lib \
+      --openssldir=/etc/ssl no-shared no-tests no-module no-docs; \
+    make -j"$CARGO_BUILD_JOBS" build_libs; \
+    make install_dev; \
+    cd /tmp/fontes; \
+    curl -fsSLo libxml2.tar.xz "https://download.gnome.org/sources/libxml2/${LIBXML2_VERSAO%.*}/libxml2-${LIBXML2_VERSAO}.tar.xz"; \
+    echo "${LIBXML2_SHA256}  libxml2.tar.xz" | sha256sum -c -; \
+    tar -xJf libxml2.tar.xz; \
+    cd "libxml2-${LIBXML2_VERSAO}"; \
+    ./configure --host="$triplet" --prefix=/opt/terceiros --disable-shared --enable-static --with-pic \
+      --without-python --without-zlib --without-lzma --without-iconv --without-icu --without-http \
+      --without-ftp --without-catalog --without-modules; \
+    make -j"$CARGO_BUILD_JOBS"; \
+    make install; \
+    cd /; \
+    rm -rf /tmp/fontes
+# openssl-sys e build.rs ligam as estáticas de /opt/terceiros, nunca as do sistema.
+ENV OPENSSL_DIR=/opt/terceiros OPENSSL_STATIC=1 BAIACU_LIBXML2_ESTATICA=/opt/terceiros
+
+FROM bibliotecas AS compilador
 WORKDIR /fonte/rust
 COPY rust/Cargo.toml rust/Cargo.lock rust/build.rs ./
 COPY rust/atualizador ./atualizador
@@ -22,6 +55,8 @@ COPY rust/recursos ./recursos
 COPY rust/src ./src
 
 FROM compilador AS binario
+ARG BUILDARCH
+ARG TARGETARCH
 RUN --mount=type=cache,id=baiacu-cargo-registro,target=/usr/local/cargo/registry \
     --mount=type=cache,id=baiacu-cargo-${TARGETARCH},target=/fonte/rust/target,sharing=locked \
     set -eu; \
@@ -30,14 +65,13 @@ RUN --mount=type=cache,id=baiacu-cargo-registro,target=/usr/local/cargo/registry
     if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
       export "CARGO_TARGET_$(echo "$alvo" | tr '[:lower:]-' '[:upper:]_')_LINKER=$triplet-gcc"; \
     fi; \
-    export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="/usr/lib/$triplet/pkgconfig"; \
     cargo build --release --locked --target "$alvo" --features servidor --bin baiacu-servidor; \
     install -Dm755 "target/$alvo/release/baiacu-servidor" "/saida/$TARGETARCH/baiacu-servidor"
 
 FROM debian:bookworm-slim AS servidor
 ARG TARGETARCH
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 libxml2 tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -m 0700 -o 10001 -g 10001 /dados \
     && ln -s /opt/baiacu/baiacu-servidor /usr/local/bin/baiacu-painel

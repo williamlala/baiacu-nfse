@@ -43,7 +43,7 @@ use crate::erro::{Erro, Res};
 use crate::rede::{Sessao, Tempo};
 
 /// Versão deste programa. `compilar_exe.py` confere que é a mesma do `pubspec.yaml`.
-pub const VERSAO: &str = "1.1.1";
+pub const VERSAO: &str = "1.1.1.1";
 /// Versão mínima do instalador para esta versão funcionar por inteiro. Uma instalação cujo último
 /// instalador é anterior (ou que veio pelo botão de uma versão sem o registro, como a 1.0.0.7)
 /// pede, uma vez, para concluir a atualização pelo instalador. `compilar_exe.py` grava este

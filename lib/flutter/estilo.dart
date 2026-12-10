@@ -3659,6 +3659,16 @@ abstract final class TamanhosMenuUsuario {
 }
 
 /// Cadastro de prestadores.
+abstract final class TamanhosIdentidadeA1 {
+  static const seletor = Tamanho(largura: 480, altura: 44);
+  /// Cartão com os dados do certificado e faixas de recusa ou aviso.
+  static const detalhe = Tamanho(largura: 480);
+  /// Coluna dos rótulos do cartão (Documento, Validade…).
+  static const rotulo = Tamanho(largura: 88);
+  /// Altura automática, como os botões das outras janelas.
+  static const botao = Tamanho(altura: null);
+}
+
 abstract final class TamanhosPrestadores {
   /// Tipo
   static const campoTipo = Tamanho(

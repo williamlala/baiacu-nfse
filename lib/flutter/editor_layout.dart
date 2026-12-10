@@ -8,11 +8,19 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-import 'estilo.dart' show revisaoDoEstilo, Medida;
+import 'estilo.dart' show revisaoDoEstilo, Medida, TamanhosPrestadores;
 import 'kit/contorno_campo.dart';
 import 'arquivo_elemento.dart';
 
 bool editorLayoutAtivo = false;
+
+// Esses controles mostram dados do documento e do arquivo em uso.
+bool _textoDinamicoDoPrestador(String? id) =>
+    id == TamanhosPrestadores.rotuloResumoReceita.id ||
+    id ==
+        TamanhosPrestadores
+            .rotuloCaminhoCertIsEmptyNenhumCertificadoSelecionadoCaminhoCert
+            .id;
 
 /// Apenas textos independentes somem do grupo; ocultar um rotulo preserva o campo.
 abstract interface class TextoLayout {
@@ -73,6 +81,15 @@ class AjusteLayout {
   Color? get corIcone =>
       valores['corIcone'] is int ? Color(valores['corIcone']) : null;
   String? get texto => valores['texto'] as String?;
+
+  /// O texto que o controle mostrava quando o editor trocou o texto. Se o controle passar a
+  /// mostrar outro conteúdo (um CNPJ, um nome ou uma cidade vindos do cadastro), a troca não
+  /// vale: o texto gravado no layout nunca substitui dados da tela.
+  String? get de => valores['de'] as String?;
+
+  /// A troca de texto vale para este conteúdo. Trocas antigas, sem `de`, valem sempre.
+  bool substitui(String original) =>
+      texto != null && (de == null || de == original);
   bool get oculto => valores['oculto'] == true;
   double? get espaco => (valores['espaco'] as num?)?.toDouble();
   double? get espacoLinhas => (valores['espacoLinhas'] as num?)?.toDouble();
@@ -92,7 +109,8 @@ class AjusteLayout {
     TextAlign.center => Alignment.center,
     null => null,
   };
-  String exibir(String original) => oculto ? '' : texto ?? original;
+  String exibir(String original) =>
+      oculto ? '' : (substitui(original) ? texto! : original);
   bool get temFonte =>
       tamanhoFonte != null ||
       fonte != null ||
@@ -237,6 +255,10 @@ class ControleLayout extends ChangeNotifier {
       final itens = dados['elementos'] as Map<String, dynamic>;
       for (final entrada in itens.entries) {
         final item = Map<String, dynamic>.from(entrada.value as Map);
+        if (_textoDinamicoDoPrestador(entrada.key)) {
+          item.remove('texto');
+          item.remove('oculto');
+        }
         for (final chave in [
           'largura',
           'altura',
@@ -275,6 +297,8 @@ class ControleLayout extends ChangeNotifier {
           throw const FormatException('Ordem de elementos inválida');
         if (item['texto'] != null && item['texto'] is! String)
           throw const FormatException('Texto inválido');
+        if (item['de'] != null && item['de'] is! String)
+          throw const FormatException('Texto original inválido');
         if (item['oculto'] != null && item['oculto'] is! bool)
           throw const FormatException('Visibilidade inválida');
         if (item['alinhamento'] != null &&
@@ -333,7 +357,20 @@ class ControleLayout extends ChangeNotifier {
   void mudar(String chave, dynamic valor, {String? alvo}) {
     final id = alvo ?? selecionado;
     if (id == null) return;
+    if ((chave == 'texto' || chave == 'oculto') &&
+        _textoDinamicoDoPrestador(id)) {
+      return;
+    }
     final item = ajustes.putIfAbsent(id, () => {});
+    if (chave == 'texto') {
+      if (valor == null) {
+        item.remove('de');
+      } else if (!item.containsKey('texto') && id == selecionado) {
+        // Guarda o texto que estava na tela: a troca só vale enquanto ele for o mesmo.
+        final original = propriedades['texto'];
+        if (original is String) item['de'] = original;
+      }
+    }
     if (valor == null) {
       item.remove(chave);
     } else {
@@ -1305,7 +1342,8 @@ class _EditorLayoutState extends State<EditorLayout> {
                       if (id != null) controle.selecionarPai(id);
                     },
                   ),
-                if (controle.propriedades.containsKey('texto')) ...[
+                if (controle.propriedades.containsKey('texto') &&
+                    !_textoDinamicoDoPrestador(controle.selecionado)) ...[
                   EntradaLayout(
                     key: ValueKey(
                       '${controle.selecionado}:${controle.restauracoes}:texto',

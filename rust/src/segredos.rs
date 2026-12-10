@@ -6,21 +6,25 @@
 //! (em base64) — não existe arquivo de certificado em disco.
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rsa::pkcs8::der::zeroize::Zeroizing;
 use rusqlite::{OptionalExtension, params};
 
 use crate::banco;
 use crate::erro::{Erro, Res};
 
-fn ler(tipo: &str, chave: &str) -> Res<String> {
+fn ler_opcional(tipo: &str, chave: &str) -> Res<Option<String>> {
     let con = banco::conn()?;
-    let v: Option<String> = con
+    Ok(con
         .query_row(
             "SELECT valor FROM segredo WHERE tipo = ?1 AND chave = ?2",
             params![tipo, chave],
             |r| r.get(0),
         )
-        .optional()?;
-    Ok(v.unwrap_or_default())
+        .optional()?)
+}
+
+fn ler(tipo: &str, chave: &str) -> Res<String> {
+    Ok(ler_opcional(tipo, chave)?.unwrap_or_default())
 }
 
 fn gravar(tipo: &str, chave: &str, valor: Option<&str>) -> Res<()> {
@@ -56,12 +60,37 @@ pub fn certs_com_prefixo(prefixo: &str) -> Res<Vec<String>> {
     chaves("pfx", prefixo)
 }
 
-pub fn get_cert_password(cert: &str) -> Res<String> {
-    ler("cert", cert)
+pub fn get_cert_password(cert: &str) -> Res<Option<String>> {
+    ler_opcional("cert", cert)
 }
 
-pub fn set_cert_password(cert: &str, senha: &str) -> Res<()> {
-    gravar("cert", cert, Some(senha))
+pub fn set_certificado(cert: &str, pfx: &[u8], senha: &str) -> Res<()> {
+    let con = banco::conn()?;
+    con.execute(
+        "INSERT OR REPLACE INTO segredo (tipo, chave, valor) VALUES ('pfx', ?1, ?2), ('cert', ?1, ?3)",
+        params![cert, STANDARD.encode(pfx), senha],
+    )?;
+    Ok(())
+}
+
+/// Lê os dois valores no mesmo snapshot, inclusive durante uma renovação.
+pub(crate) fn certificado_com_senha(cert: &str) -> Res<Option<(Zeroizing<Vec<u8>>, Zeroizing<String>)>> {
+    let con = banco::conn()?;
+    let (pfx, senha): (Option<String>, Option<String>) = con.query_row(
+        "SELECT (SELECT valor FROM segredo WHERE tipo = 'pfx' AND chave = ?1),
+                (SELECT valor FROM segredo WHERE tipo = 'cert' AND chave = ?1)",
+        [cert],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(pfx), Some(senha)) = (pfx, senha) else { return Ok(None) };
+    let pfx = Zeroizing::new(pfx);
+    let senha = Zeroizing::new(senha);
+    if pfx.is_empty() {
+        return Ok(None);
+    }
+    let pfx = STANDARD.decode(pfx.trim())
+        .map_err(|_| Erro::valor("Certificado guardado está corrompido."))?;
+    Ok(Some((Zeroizing::new(pfx), senha)))
 }
 
 pub fn remove_cert_password(cert: &str) -> Res<()> {
@@ -81,10 +110,6 @@ pub fn get_cert_pfx(cert: &str) -> Res<Vec<u8>> {
 
 pub fn tem_cert_pfx(cert: &str) -> Res<bool> {
     Ok(!ler("pfx", cert)?.is_empty())
-}
-
-pub fn set_cert_pfx(cert: &str, pfx: &[u8]) -> Res<()> {
-    gravar("pfx", cert, Some(&STANDARD.encode(pfx)))
 }
 
 pub fn remove_cert_pfx(cert: &str) -> Res<()> {

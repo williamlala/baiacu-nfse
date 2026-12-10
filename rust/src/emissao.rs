@@ -509,13 +509,8 @@ pub fn preview_emissao_com(
         if aparar(&cert).is_empty() {
             return Err(Erro::valor(SEM_CERTIFICADO));
         }
-        let pfx = cadastro::cert_pfx(prestador, Some(&cert))?;
-        let senha = cadastro::read_cert_password(prestador, Some(&cert))?.ok_or_else(|| {
-            Erro::valor(
-                "A senha do certificado não está salva. Informe-a em Configurações > Certificado (ou emita uma vez, que o programa pede a senha).",
-            )
-        })?;
-        let material = crate::certificado::carregar_pfx(&pfx, &senha)?;
+        let material = cadastro::material_do_prestador(prestador, Some(&cert))?
+            .ok_or_else(|| Erro::valor(SEM_CERTIFICADO))?;
         let validade = crate::certificado::titular(&material.cert_der)?;
         let agora = chrono::Utc::now().timestamp();
         if !(validade.de..=validade.ate).contains(&agora) {
@@ -533,8 +528,9 @@ pub fn preview_emissao_com(
 // --------------------------------------------------------------------------------------------- //
 // SEFIN Nacional
 // --------------------------------------------------------------------------------------------- //
-/// URL base da SEFIN do ambiente (endpoints.ini [ambiente_N] sefin_base_url).
-fn url_base(tp_amb: &str) -> Res<String> {
+/// Os endereços da SEFIN do ambiente em endpoints.ini [ambiente_N]: `sefin_base_url` (o de sempre)
+/// e, quando existe, `sefin_base_url_nt009` (o do leiaute novo).
+fn enderecos_sefin(tp_amb: &str) -> Res<(String, Option<String>)> {
     let caminho = caminhos::recurso(&["configs"]).join("endpoints.ini");
     if !caminho.is_file() {
         return Err(Erro::nao_encontrado(format!(
@@ -549,14 +545,46 @@ fn url_base(tp_amb: &str) -> Res<String> {
             "Endpoint ausente em endpoints.ini: [{secao}]"
         )));
     }
-    let base = ini.val(&secao, "sefin_base_url", "");
-    let base = base.trim_end_matches('/');
+    let ler = |campo: &str| ini.val(&secao, campo, "").trim().trim_end_matches('/').to_string();
+    let base = ler("sefin_base_url");
     if base.is_empty() {
         return Err(Erro::valor(format!(
             "Campo obrigatório vazio em endpoints.ini: [{secao}] sefin_base_url"
         )));
     }
-    Ok(base.to_string())
+    let novo = Some(ler("sefin_base_url_nt009")).filter(|b| !b.is_empty());
+    Ok((base, novo))
+}
+
+/// Por onde falar com a SEFIN sobre uma nota: (endereço, leiaute novo). `nota_nova` é o leiaute
+/// da DPS da nota (None: desconhecido, vale o que a SEFIN aceita no ambiente).
+///
+/// Com `sefin_base_url_nt009` (produção, desde 08/12/2026) os dois leiautes têm endereços
+/// paralelos: a nota no leiaute novo vai ao endereço dele (v2, só 1.02) e a nota no leiaute em
+/// vigor continua no de sempre (só 1.01), cada uma com eventos na própria versão. Sem ele
+/// (homologação) há um endereço só, que recebe o leiaute que a SEFIN aceita no ambiente.
+pub fn rota_sefin(tp_amb: &str, nota_nova: Option<bool>) -> Res<(String, bool)> {
+    let (base, base_nova) = enderecos_sefin(tp_amb)?;
+    let aceito = crate::leiaute::aceito_pela_sefin(tp_amb);
+    Ok(match base_nova {
+        Some(nova) if nota_nova.unwrap_or(aceito) => (nova, true),
+        Some(_) => (base, false),
+        None => (base, aceito),
+    })
+}
+
+/// Os endereços onde procurar uma nota de leiaute desconhecido: primeiro o mais provável. Com
+/// endereços paralelos, o outro entra em seguida (só para consultas, que não mudam nada).
+pub fn rotas_de_consulta(tp_amb: &str, nota_nova: Option<bool>) -> Res<Vec<String>> {
+    let (primeira, novo) = rota_sefin(tp_amb, nota_nova)?;
+    let mut rotas = vec![primeira];
+    if nota_nova.is_none() {
+        let (outra, _) = rota_sefin(tp_amb, Some(!novo))?;
+        if !rotas.contains(&outra) {
+            rotas.push(outra);
+        }
+    }
+    Ok(rotas)
 }
 
 pub fn gzip_b64(dados: &[u8]) -> String {
@@ -813,7 +841,11 @@ impl Andamento {
     fn enviar(&mut self, payload_b64: &str, xml_assinado: &[u8]) -> Res<Value> {
         self.registro
             .evento("send", "enviando payload para sefin_sender", json!({}));
-        let url = format!("{}/nfse", url_base(&tp_amb_do_xml(xml_assinado)?)?);
+        let (base, _) = rota_sefin(
+            &tp_amb_do_xml(xml_assinado)?,
+            crate::leiaute::dps_no_novo(xml_assinado),
+        )?;
+        let url = format!("{base}/nfse");
         let resposta = self.sessao()?.post_json(
             &url,
             &json!({ "dpsXmlGZipB64": payload_b64 }),
@@ -906,7 +938,7 @@ impl Andamento {
             return Err(e);
         }
         let tp_amb = self.tp_amb()?;
-        let consulta = self.consultar_dps(&montada.id_dps, &tp_amb)?;
+        let consulta = self.consultar_dps(&montada.id_dps, &tp_amb, crate::leiaute::dps_no_novo(assinado))?;
         let chave_anterior = chave_da_resposta(consulta.get("body").unwrap_or(&Value::Null));
         if chave_anterior.is_empty() {
             return Err(erro_de_emissao(
@@ -956,20 +988,29 @@ impl Andamento {
 
     /// GET /dps/{idDps} — devolve a chave de acesso da NFS-e gerada a partir desta DPS (se
     /// existir). Usado para recuperar envios que a SEFIN processou mas cuja resposta se perdeu.
-    fn consultar_dps(&mut self, id_dps: &str, tp_amb: &str) -> Res<Value> {
+    /// `dps_nova`: o leiaute da DPS enviada (None: procura nos dois endereços, se houver dois).
+    fn consultar_dps(&mut self, id_dps: &str, tp_amb: &str, dps_nova: Option<bool>) -> Res<Value> {
         let id_dps = aparar(id_dps);
+        // O XML usa "DPS" antes do identificador. O GET da SEFIN recebe só as 42 posições.
+        let id_dps = id_dps.strip_prefix("DPS").unwrap_or(id_dps);
         if id_dps.is_empty() {
             return Err(Erro::valor("idDps vazio na consulta de DPS."));
         }
-        let url = format!("{}/dps/{id_dps}", url_base(tp_amb)?);
-        let resposta = self.sessao()?.get(&url, &[])?.registro();
-        self.registro.evento("consult_dps", "resposta da consulta à SEFIN",
-            json!({"status_code": resposta["status_code"]}));
+        let mut resposta = Value::Null;
+        for base in rotas_de_consulta(tp_amb, dps_nova)? {
+            let url = format!("{base}/dps/{id_dps}");
+            resposta = self.sessao()?.get(&url, &[])?.registro();
+            self.registro.evento("consult_dps", "resposta da consulta à SEFIN",
+                json!({"status_code": resposta["status_code"], "url": url}));
+            if resposta.get("status_code").and_then(Value::as_i64) != Some(404) {
+                break;
+            }
+        }
         Ok(resposta)
     }
 
     /// GET /nfse/{chave}: o XML autorizado. (registro da resposta, url, XML)
-    fn baixar(&mut self, ambiente: &str, numero: &str) -> Res<(Value, String, Vec<u8>)> {
+    fn baixar(&mut self, ambiente: &str, numero: &str, dps_nova: Option<bool>) -> Res<(Value, String, Vec<u8>)> {
         let (ambiente, numero) = (aparar(ambiente), aparar(numero));
         if ambiente.is_empty() {
             return Err(Erro::valor("Ambiente vazio não é permitido."));
@@ -977,14 +1018,20 @@ impl Andamento {
         if numero.is_empty() {
             return Err(Erro::valor("Número/chave da NFS-e vazio não é permitido."));
         }
-        let url = format!("{}/nfse/{numero}", url_base(ambiente)?);
-        let r = self
-            .sessao()?
-            .get(
-                &url,
-                &[("Accept", "application/json, application/xml, text/xml, */*")],
-            )?
-            .registro();
+        let (mut r, mut url) = (Value::Null, String::new());
+        for base in rotas_de_consulta(ambiente, dps_nova)? {
+            url = format!("{base}/nfse/{numero}");
+            r = self
+                .sessao()?
+                .get(
+                    &url,
+                    &[("Accept", "application/json, application/xml, text/xml, */*")],
+                )?
+                .registro();
+            if r.get("status_code").and_then(Value::as_i64) != Some(404) {
+                break;
+            }
+        }
         if !sucesso(&r) {
             let status = r.get("status_code").and_then(Value::as_i64).unwrap_or(0);
             let motivo = r.get("reason").map(texto_py).unwrap_or_default();
@@ -1044,7 +1091,7 @@ impl Andamento {
                     "baixando XML da NFS-e",
                     json!({ "tipoAmbiente": ambiente, "number": chave }),
                 );
-                let (r, url, x) = self.baixar(&ambiente, &chave)?;
+                let (r, url, x) = self.baixar(&ambiente, &chave, assinada.and_then(crate::leiaute::dps_no_novo))?;
                 (x, Some((r, url)))
             }
         };
@@ -1447,11 +1494,6 @@ pub(crate) fn emitir_com_preparo(
         return Err(Erro::valor(SEM_CERTIFICADO));
     }
     let cert = escolhido.as_str();
-    let senha = cadastro::read_cert_password(prestador, Some(cert))?;
-    let pfx = cadastro::cert_pfx(prestador, Some(cert))?;
-    if senha.is_none() || pfx.is_empty() {
-        return Err(Erro::valor(SEM_CERTIFICADO));
-    }
     for (nome, valor) in [
         ("prestador", prestador),
         ("tomador", tomador),
@@ -1475,8 +1517,9 @@ pub(crate) fn emitir_com_preparo(
             }
             Err(e) => return Err(e),
         };
-    let material = crate::certificado::carregar_pfx(&pfx, senha.as_deref().unwrap_or(""))
-        .map_err(|e| erro_de_emissao(e.msg, None, None))?;
+    let material = cadastro::material_do_prestador(prestador, Some(cert))
+        .map_err(|e| erro_de_emissao(e.msg, None, None))?
+        .ok_or_else(|| Erro::valor(SEM_CERTIFICADO))?;
     let (ns_nfse, ns_ds) = namespaces()?;
     let mut a = Andamento {
         prestador: aparar(prestador).to_string(),
@@ -2531,9 +2574,6 @@ fn recuperar_ou_transmitir_pendente(
         )));
     };
     let cert = cert.as_str();
-    let Some(senha) = cadastro::read_cert_password(prestador, Some(cert))? else {
-        return Err(Erro::valor("Senha do certificado não encontrada no banco."));
-    };
     let config_final = config_final.unwrap_or_default();
     if config_final.is_empty() {
         return Err(Erro::valor(
@@ -2551,13 +2591,8 @@ fn recuperar_ou_transmitir_pendente(
             )));
         }
     }
-    let pfx = cadastro::cert_pfx(prestador, Some(cert))?;
-    if pfx.is_empty() {
-        return Err(Erro::nao_encontrado(
-            "Certificado do prestador não encontrado. Importe o .pfx em Configurações > Certificado.",
-        ));
-    }
-    let material = crate::certificado::carregar_pfx(&pfx, &senha)?;
+    let material = cadastro::material_do_prestador(prestador, Some(cert))?
+        .ok_or_else(|| Erro::valor(SEM_CERTIFICADO))?;
     let (ns_nfse, ns_ds) = namespaces()?;
     let mut a = Andamento {
         prestador: aparar(prestador).to_string(),
@@ -2592,7 +2627,7 @@ fn recuperar_ou_transmitir_pendente(
                     return Err(Erro::novo("DpsNaoLocalizada", "A DPS não chegou a ser enviada à SEFIN."));
                 }
             } else if chave.is_empty() && (so_conferir || p.reservada || !antiga.is_empty()) {
-                let consulta = a.consultar_dps(&p.id_dps, &p.tp_amb)?;
+                let consulta = a.consultar_dps(&p.id_dps, &p.tp_amb, crate::leiaute::dps_no_novo(&assinado))?;
                 if sucesso(&consulta) {
                     let encontrada = chave_da_resposta(&consulta["body"]);
                     if chave_nfse_completa(&encontrada) {
@@ -2656,7 +2691,7 @@ fn recuperar_ou_transmitir_pendente(
                     {
                         // E0014: esta DPS JÁ virou NFS-e numa tentativa anterior (ex.: timeout
                         // depois do aceite). Recupera a chave pelo idDps e vai para o download.
-                        let consulta = a.consultar_dps(&p.id_dps, &p.tp_amb)?;
+                        let consulta = a.consultar_dps(&p.id_dps, &p.tp_amb, crate::leiaute::dps_no_novo(&assinado))?;
                         chave = chave_da_resposta(consulta.get("body").unwrap_or(&Value::Null));
                         if chave.is_empty() {
                             return Err(Erro::valor(format!(
@@ -2900,10 +2935,21 @@ pub fn rebuscar_nfse(dono: &str, nota_id: i64, buscar: Option<BuscarNfse>) -> Re
             let Some(material) = material_do_certificado(dono, "")? else {
                 return Err(Erro::valor(SEM_CERTIFICADO));
             };
-            let url = format!("{}/nfse/{chave}", url_base(&nota.amb)?);
-            Sessao::nova(Some(&material), Tempo::igual(TEMPO_SEFIN), IDENTIFICACAO, false)?
-                .get(&url, &[("Accept", "application/json, application/xml, text/xml, */*")])?
-                .registro()
+            // O XML guardado não abre: o leiaute da nota é desconhecido.
+            let sessao = Sessao::nova(Some(&material), Tempo::igual(TEMPO_SEFIN), IDENTIFICACAO, false)?;
+            let mut resposta = Value::Null;
+            for base in rotas_de_consulta(&nota.amb, None)? {
+                resposta = sessao
+                    .get(
+                        &format!("{base}/nfse/{chave}"),
+                        &[("Accept", "application/json, application/xml, text/xml, */*")],
+                    )?
+                    .registro();
+                if resposta.get("status_code").and_then(Value::as_i64) != Some(404) {
+                    break;
+                }
+            }
+            resposta
         }
     };
     if !sucesso(&resposta) {
@@ -3057,29 +3103,41 @@ pub fn montar_cancelamento(
     Ok((xml::para_bytes(&raiz, true), id))
 }
 
-/// XSD e versão do evento conforme o leiaute que a SEFIN aceita no ambiente da nota: na
-/// homologação, desde 08/12/2026, o leiaute novo (versão 1.02); em produção, o em vigor (1.01).
+/// O evento de uma nota vai no leiaute novo? Segue a rota da nota (`rota_sefin`): com endereços
+/// paralelos, o leiaute da própria nota; com um endereço só, o que a SEFIN aceita no ambiente.
+pub fn evento_no_leiaute_novo(tp_amb: &str, nota_nova: Option<bool>) -> Res<bool> {
+    Ok(rota_sefin(tp_amb, nota_nova)?.1)
+}
+
+/// O leiaute da DPS de uma nota do banco de notas, pelo XML guardado. None: nota ou XML ausente.
+fn leiaute_da_nota(prestador: &str, chave: &str) -> Option<bool> {
+    let nota = cofre::nota_por_chave(prestador, chave).ok()??;
+    crate::leiaute::dps_no_novo(&cofre::xml_da_nota(nota.id).ok()?)
+}
+
+/// XSD e versão do evento no leiaute novo (versão 1.02) ou no em vigor (1.01).
 /// Devolve (pasta, versão no nome dos arquivos, atributo `versao` do evento).
-fn esquemas_do_evento(tp_amb: &str) -> Res<(PathBuf, String, String)> {
+fn esquemas_do_evento(novo: bool) -> Res<(PathBuf, String, String)> {
     let cfg = Ini::de_arquivo(&caminhos::recurso(&["configs"]).join("paths.ini"), false)?;
     let base = caminhos::normalizar(&caminhos::absoluto(&cfg.val("schemas", "dir", "schemas")));
     let arquivos = cfg.val("schemas", "versao", "1.01");
-    if crate::leiaute::aceito_pela_sefin(tp_amb) {
+    if novo {
         let versao = crate::leiaute::versao_dps_do_novo();
         let versao = if versao.is_empty() { arquivos.clone() } else { versao };
+        let arquivos = cfg.val("schemas", "versao_arquivos_nt009", &arquivos);
         return Ok((base.join(crate::leiaute::versao_do_novo()?), arquivos, versao));
     }
     Ok((base.join(&arquivos), arquivos.clone(), arquivos))
 }
 
-/// O atributo `versao` do pedido de registro de evento no ambiente da nota.
-pub fn versao_do_evento(tp_amb: &str) -> Res<String> {
-    Ok(esquemas_do_evento(tp_amb)?.2)
+/// O atributo `versao` do pedido de registro de evento no leiaute escolhido.
+pub fn versao_do_evento(novo: bool) -> Res<String> {
+    Ok(esquemas_do_evento(novo)?.2)
 }
 
-/// Confere o pedido de registro de evento contra o XSD do leiaute do ambiente da nota.
-pub fn validar_evento(xml_bytes: &[u8], tp_amb: &str) -> Res<()> {
-    let (pasta, arquivos, _) = esquemas_do_evento(tp_amb)?;
+/// Confere o pedido de registro de evento contra o XSD do leiaute escolhido.
+pub fn validar_evento(xml_bytes: &[u8], novo: bool) -> Res<()> {
+    let (pasta, arquivos, _) = esquemas_do_evento(novo)?;
     let apontamentos = crate::xsd::validar(
         &pasta.join(format!("pedRegEvento_v{arquivos}.xsd")),
         xml_bytes,
@@ -3124,7 +3182,10 @@ pub fn cancelar_nfse(
         ));
     }
     let (ns_nfse, _) = namespaces()?;
-    let versao = versao_do_evento(&tp_amb)?;
+    // A nota emitida no leiaute em vigor é cancelada no endereço e na versão dela; a do leiaute
+    // novo, no endereço novo (produção desde 08/12/2026).
+    let (base, evento_novo) = rota_sefin(&tp_amb, leiaute_da_nota(prestador, &chave))?;
+    let versao = versao_do_evento(evento_novo)?;
     let ver_aplic = banco::load_ini(&cadastro::config_prestador_file(prestador), false)?.val(
         "dps",
         "verAplic",
@@ -3143,7 +3204,7 @@ pub fn cancelar_nfse(
         &versao,
         &config_dps::agora_iso(),
     )?;
-    validar_evento(&xml_bytes, &tp_amb)?;
+    validar_evento(&xml_bytes, evento_novo)?;
     let Some(material) = material_do_certificado(prestador, "")? else {
         return Err(Erro::valor(SEM_CERTIFICADO));
     };
@@ -3161,7 +3222,7 @@ pub fn cancelar_nfse(
             pyfmt::repr(&chave_envio)
         )));
     }
-    let url = format!("{}/nfse/{chave_envio}/eventos", url_base(&tp_amb)?);
+    let url = format!("{base}/nfse/{chave_envio}/eventos");
     let registro_r = {
         let sessao = Sessao::nova(
             Some(&material),

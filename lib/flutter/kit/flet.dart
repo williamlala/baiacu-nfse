@@ -179,7 +179,7 @@ class Tx extends StatelessWidget implements TextoLayout {
     );
     final exibido = ajuste.exibir(valor);
     final usarTrechos =
-        trechos.isNotEmpty && ajuste.texto == null && !ajuste.oculto;
+        trechos.isNotEmpty && !ajuste.substitui(valor) && !ajuste.oculto;
     Widget w;
     if (selecionavel) {
       w = usarTrechos
@@ -978,7 +978,7 @@ class Botao extends StatelessWidget {
             : filho is Tx
             ? (filho as Tx).valor
             : '');
-    final conteudo = ajuste.texto != null || ajuste.oculto
+    final conteudo = ajuste.substitui(textoOriginal) || ajuste.oculto
         ? Text(
             ajuste.exibir(textoOriginal),
             textAlign: ajuste.alinhamento ?? TextAlign.center,

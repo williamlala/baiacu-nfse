@@ -323,6 +323,7 @@ fn operacao_local_cliente(metodo: &str) -> bool {
                 | "cadastro.calcular_vencimento"
                 | "cadastro.detalhes_de_cobranca"
                 | "cadastro.inspect_certificate"
+                | "cadastro.pkcs12_para_envio"
                 | "cadastro.docs_compativeis"
                 | "usuarios.validar_senha"
                 | "usuarios.validar_credenciais_novas"

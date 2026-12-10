@@ -281,8 +281,19 @@ Future<Map<String, Object?>> _argumentosComArquivos(
     _ => null,
   };
   final parametros = {...argumentos}..remove('destino');
+  // Certificado já preparado no cliente (Nucleo._certificadoParaEnvio).
+  final pronto = parametros.remove('_arquivo_pronto') as String?;
   String? conteudo;
-  if (entrada != null) {
+  if (entrada != null && pronto != null) {
+    parametros.remove(entrada);
+    if (pronto.length ~/ 4 * 3 > 3 * 1024 * 1024) {
+      throw ErroNucleo(
+        'ValueError',
+        'O arquivo excede 3 MB, limite de envio ao servidor.',
+      );
+    }
+    conteudo = pronto;
+  } else if (entrada != null) {
     final caminho = parametros.remove(entrada) as String?;
     if (caminho == null) throw ErroNucleo('ValueError', 'Selecione o arquivo.');
     final arquivo = File(caminho);

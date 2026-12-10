@@ -1,6 +1,15 @@
 fn main() -> std::io::Result<()> {
+    println!("cargo:rerun-if-env-changed=BAIACU_LIBXML2_ESTATICA");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        println!("cargo:rustc-link-lib=xml2");
+        // Server no Linux (Dockerfile.servidor): a libxml2 estática na versão do Windows.
+        if let Some(pasta) = std::env::var_os("BAIACU_LIBXML2_ESTATICA") {
+            let lib = std::path::Path::new(&pasta).join("lib");
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-lib=static=xml2");
+            println!("cargo:rustc-link-lib=m");
+        } else {
+            println!("cargo:rustc-link-lib=xml2");
+        }
         return Ok(());
     }
     // Bibliotecas do Windows de que o libcrypto estático depende.

@@ -109,7 +109,10 @@ pub fn assinar(
     info.texto("\n");
 
     let chave = SigningKey::<Sha256Rsa>::new(m.chave.clone());
-    let assinatura = chave.sign(&xml::canonico(&info)).to_bytes();
+    let assinatura = chave
+        .try_sign(&xml::canonico(&info))
+        .map_err(|_| Erro::valor("Não foi possível assinar o XML com a chave RSA do certificado."))?
+        .to_bytes();
 
     let mut sig = Elemento::novo("Signature", NS_DS);
     sig.texto("\n");

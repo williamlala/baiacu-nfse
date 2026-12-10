@@ -1585,17 +1585,9 @@ fn transporte(prestador: &str) -> Res<crate::rede::Sessao> {
     if cert.is_empty() {
         return Err(sem_certificado());
     }
-    let Some(senha) = crate::cadastro::read_cert_password(prestador, Some(&cert))? else {
-        return Err(erro(
-            "A senha do certificado não está gravada. Atualize o certificado em Configurações > Certificado.",
-        ));
-    };
-    let pfx = crate::cadastro::cert_pfx(prestador, Some(&cert))?;
-    let material = crate::certificado::carregar_pfx(&pfx, &senha).map_err(|e| {
-        erro(format!(
-            "Não foi possível abrir o certificado do prestador: {e}"
-        ))
-    })?;
+    let material = crate::cadastro::material_do_prestador(prestador, Some(&cert))
+        .map_err(|e| erro(format!("Não foi possível abrir o certificado do prestador: {e}")))?
+        .ok_or_else(sem_certificado)?;
     crate::rede::Sessao::nova(
         Some(&material),
         crate::rede::Tempo {

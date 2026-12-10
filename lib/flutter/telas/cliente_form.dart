@@ -1161,14 +1161,16 @@ void abrirCliente(
   void preencherCidadeUf(Map dados) {
     final cmun = (dados['cMun'] as String?) ?? '';
     if (cmun.isNotEmpty && munPorCod.containsKey(cmun)) {
+      // o cMun vai na nota: cidade e UF seguem o município do IBGE
       final (nome, uf) = munPorCod[cmun]!;
       fCidade.text = _cima(nome);
       fUf.text = uf;
-    } else if (((dados['cidade'] as String?) ?? '').isNotEmpty) {
-      fCidade.text = _cima(dados['cidade'] as String);
+    } else {
+      if (((dados['cidade'] as String?) ?? '').isNotEmpty)
+        fCidade.text = _cima(dados['cidade'] as String);
+      if (((dados['uf'] as String?) ?? '').isNotEmpty)
+        fUf.text = _cima(dados['uf'] as String);
     }
-    if (((dados['uf'] as String?) ?? '').isNotEmpty)
-      fUf.text = _cima(dados['uf'] as String);
     sugestoes = []; // preenchimento automático dispensa as sugestões
   }
 

@@ -332,8 +332,7 @@ pub fn read_cert_password(prestador: &str, cert: Option<&str>) -> Res<Option<Str
     if cert.is_empty() {
         return Ok(None);
     }
-    let senha = segredos::get_cert_password(&cert)?;
-    Ok(if senha.is_empty() { None } else { Some(senha) })
+    segredos::get_cert_password(&cert)
 }
 
 /// Exclui um certificado do prestador (o próprio ou o de um procurador). As notas já emitidas
@@ -350,8 +349,11 @@ pub fn delete_certificate(prestador: &str, cert: &str) -> Res<()> {
     Ok(())
 }
 
-/// Extrai o CNPJ (14) ou CPF (11) do nome comum do certificado (e-CNPJ/e-CPF: 'NOME:DOC').
+/// Prefere o documento da ICP-Brasil no SAN. Certificados sem esse campo usam o nome comum.
 pub fn doc_do_certificado(t: &certificado::Titular) -> String {
+    if let Some(documento) = &t.documento_san {
+        return documento.clone();
+    }
     let cn = t.nome_comum.clone().unwrap_or_else(|| t.sujeito.clone());
     // O documento é o que vem depois do último ':' — e um CNPJ ALFANUMÉRICO tem letras, que a
     // varredura por sequências de dígitos (abaixo) não enxerga.
@@ -396,79 +398,321 @@ pub fn docs_compativeis(cert_doc: &str, alvo_doc: &str) -> bool {
     c == a
 }
 
-fn ler_pfx_do_arquivo(caminho: &str, senha: &str) -> Res<(Vec<u8>, certificado::Material)> {
-    if senha.is_empty() {
-        return Err(Erro::valor("Informe a senha do certificado."));
-    }
+fn ler_arquivo_pkcs12(caminho: &str) -> Res<Vec<u8>> {
+    use std::io::Read;
     let origem = Path::new(caminho);
-    let dados = caminhos::arquivo_usuario(|| std::fs::read(origem))?;
-    let material = certificado::carregar_pfx(&dados, senha)?;
-    Ok((dados, material))
+    let dados = caminhos::arquivo_usuario(|| -> std::io::Result<Vec<u8>> {
+        let mut dados = Vec::new();
+        std::fs::File::open(origem)?
+            .take((certificado::MAX_PFX + 1) as u64)
+            .read_to_end(&mut dados)?;
+        Ok(dados)
+    })?;
+    if dados.len() > certificado::MAX_PFX {
+        return Err(Erro::valor("O certificado excede o limite de 16 MiB."));
+    }
+    Ok(dados)
 }
 
-/// Importa um .pfx para o prestador: o arquivo INTEIRO e a senha dele vão para o banco cifrado.
-/// Valida a senha abrindo o certificado antes de gravar. Devolve o nome do certificado.
-pub fn import_certificate(prestador: &str, caminho_pfx: &str, senha: &str) -> Res<String> {
-    if prestador.is_empty() {
-        return Err(Erro::valor(
-            "Selecione um prestador antes de importar o certificado.",
-        ));
+/// Uma linha no log por leitura ou importação: a proteção do arquivo (lida sem a senha), as
+/// identidades (tipo, documento mascarado, chave, emissor, validade, usos) e o resultado. Nunca
+/// a senha, o arquivo ou o nome do titular.
+fn registrar_certificado(
+    etapa: &str,
+    dados: &[u8],
+    arquivo: Option<&certificado::ArquivoA1>,
+    resultado: Result<&str, &Erro>,
+) {
+    let agora = chrono::Utc::now().timestamp();
+    let mut linha = format!("{etapa}: {}", certificado::protecao(dados).texto);
+    if let Some(arquivo) = arquivo {
+        linha.push_str("; ");
+        linha.push_str(&arquivo.descricao(agora));
     }
-    let (dados, material) = ler_pfx_do_arquivo(caminho_pfx, senha)?;
-    // O documento do certificado deve ser compatível com o do prestador (CNPJ: mesma raiz).
-    let cert_doc = doc_do_certificado(&certificado::titular(&material.cert_der)?);
-    let alvo = only_doc(prestador);
-    if !docs_compativeis(&cert_doc, &alvo) {
+    match resultado {
+        Ok(fim) => {
+            linha.push_str("; ");
+            linha.push_str(fim);
+            crate::registro::info("certificado", &crate::registro::mascarar(&linha));
+        }
+        Err(erro) => {
+            linha.push_str("; recusado: ");
+            linha.push_str(&erro.msg);
+            crate::registro::aviso("certificado", &crate::registro::mascarar(&linha));
+        }
+    }
+}
+
+/// Lê e abre o arquivo escolhido. A recusa vai para o log com o que se sabe do arquivo.
+fn abrir_para_importar(etapa: &str, caminho: &str, senha: &str) -> Res<(Vec<u8>, certificado::ArquivoA1)> {
+    let dados = ler_arquivo_pkcs12(caminho).inspect_err(|erro| {
+        crate::registro::aviso(
+            "certificado",
+            &crate::registro::mascarar(&format!("{etapa}: o arquivo não foi lido: {}", erro.msg)),
+        );
+    })?;
+    match certificado::abrir_pfx(&dados, senha) {
+        Ok(arquivo) => Ok((dados, arquivo)),
+        Err(erro) => {
+            registrar_certificado(etapa, &dados, None, Err(&erro));
+            Err(erro)
+        }
+    }
+}
+
+/// Qual identidade do arquivo vai para o prestador e o documento dela.
+fn escolher_identidade(
+    arquivo: &certificado::ArquivoA1,
+    impressao: Option<&str>,
+    prestador: &str,
+    procurador: bool,
+    agora: i64,
+) -> Res<(usize, String)> {
+    let fiscais = arquivo.identidades.iter().enumerate().filter(|(_, i)| i.fiscal());
+    let mut candidatos = Vec::new();
+    for (indice, identidade) in fiscais {
+        if impressao.is_some_and(|valor| valor != identidade.sha256()) {
+            continue;
+        }
+        let titular = match certificado::titular(&identidade.der) {
+            Ok(titular) => titular,
+            Err(_) if impressao.is_none() && arquivo.identidades.len() > 1 => continue,
+            Err(erro) => return Err(erro),
+        };
+        let doc = doc_do_certificado(&titular);
+        candidatos.push((indice, doc));
+    }
+    if candidatos.len() > 1 && impressao.is_none() && !procurador {
+        if candidatos.iter().any(|(_, doc)| doc == prestador) {
+            candidatos.retain(|(_, doc)| doc == prestador);
+        } else {
+            candidatos.retain(|(_, doc)| !doc.is_empty() && docs_compativeis(doc, prestador));
+        }
+    }
+    // Certificado renovado no mesmo arquivo: sem escolha explícita, fica o que ainda vale.
+    if candidatos.len() > 1 && impressao.is_none() {
+        let aptos: Vec<_> = candidatos
+            .iter()
+            .filter(|(i, _)| arquivo.identidades[*i].impedimento(agora).is_none())
+            .cloned()
+            .collect();
+        if !aptos.is_empty() {
+            candidatos = aptos;
+        }
+    }
+    let (indice, doc) = match candidatos.as_slice() {
+        [unico] => unico.clone(),
+        [] if impressao.is_some() => return Err(Erro::valor(
+            "A identidade escolhida não está disponível neste arquivo. Leia o certificado novamente.",
+        )),
+        [] if arquivo.identidades.iter().any(|i| i.fiscal()) => return Err(Erro::valor(
+            "Nenhuma identidade RSA do arquivo corresponde ao documento informado.",
+        )),
+        [] => {
+            return Err(Erro::valor(
+                arquivo
+                    .identidades
+                    .first()
+                    .and_then(|i| i.impedimento(agora))
+                    .unwrap_or_else(|| "A assinatura da NFS-e exige um certificado com chave RSA compatível.".to_owned()),
+            ));
+        }
+        _ => return Err(Erro::valor("O arquivo contém mais de uma identidade RSA. Selecione o certificado que deseja importar.")),
+    };
+    if let Some(motivo) = arquivo.identidades[indice].impedimento(agora) {
+        return Err(Erro::valor(motivo));
+    }
+    if doc.is_empty() {
+        return Err(Erro::valor("Não foi possível identificar o CPF/CNPJ do titular deste certificado."));
+    }
+    if !procurador && !docs_compativeis(&doc, prestador) {
         return Err(Erro::valor(format!(
-            "O certificado pertence ao documento {}, mas o prestador selecionado é {}. Para CNPJ, o certificado \
-             precisa ser da MESMA raiz (8 primeiros caracteres); para CPF, do mesmo CPF.",
-            format_documento(&cert_doc),
-            format_documento(&alvo)
+            "O certificado pertence ao documento {}, mas o prestador selecionado é {}. Para CNPJ, use um certificado da mesma raiz. Para CPF, use o do mesmo CPF. Se houver representação, importe o certificado como procurador.",
+            format_documento(&doc), format_documento(prestador)
         )));
     }
-    segredos::set_cert_pfx(prestador, &dados)?;
-    segredos::set_cert_password(prestador, senha)?;
-    Ok(prestador.to_string())
+    Ok((indice, doc))
 }
 
-/// Importa o certificado de um PROCURADOR do prestador (quem tem procuração eletrônica dele na
-/// Receita, ou o responsável legal com e-CPF). O documento do certificado tem de ser OUTRO: o do
-/// próprio prestador vai em `import_certificate`. Quem confere a procuração é a SEFIN, no envio.
-/// Devolve o nome do certificado.
-pub fn import_certificate_procurador(
-    prestador: &str,
-    caminho_pfx: &str,
+/// Resolve a impressão digital sobre o arquivo reaberto. O arquivo pode ter mudado
+/// desde a inspeção. O vínculo com o prestador e a aptidão (chave, validade e usos) são
+/// conferidos também nesta etapa.
+fn certificado_para_importar(
+    caminho: &str,
     senha: &str,
+    impressao: Option<&str>,
+    prestador: &str,
+    procurador: bool,
+) -> Res<(Vec<u8>, String)> {
+    const ETAPA: &str = "Importação do certificado";
+    let (dados, arquivo) = abrir_para_importar(ETAPA, caminho, senha)?;
+    let agora = chrono::Utc::now().timestamp();
+    let (indice, doc) = match escolher_identidade(&arquivo, impressao, prestador, procurador, agora) {
+        Ok(escolha) => escolha,
+        Err(erro) => {
+            registrar_certificado(ETAPA, &dados, Some(&arquivo), Err(&erro));
+            return Err(erro);
+        }
+    };
+    // Várias identidades: guarda só a escolhida. Formato que nem todo leitor abre: guarda a
+    // identidade no formato padrão, para abrir igual no Windows e no servidor Linux.
+    let reempacotar = arquivo.identidades.len() > 1 || arquivo.precisa_normalizar(&dados);
+    let fim = format!(
+        "identidade [{}] aceita para {}{}",
+        indice + 1,
+        format_documento(&doc),
+        if reempacotar { ", guardada reempacotada" } else { "" }
+    );
+    registrar_certificado(ETAPA, &dados, Some(&arquivo), Ok(&fim));
+    if reempacotar {
+        let convertido = arquivo.material(indice)?.empacotar(senha)?;
+        return Ok((convertido.to_vec(), doc));
+    }
+    Ok((dados, doc))
+}
+
+/// Modo Cliente: o que vai para o servidor no lugar do arquivo original, quando ele usa um
+/// formato que o servidor Linux não lê (PBMAC1) ou que só o Windows abre. `None`: envia o
+/// original. Sem escolha possível ou com falha aqui, também o original: quem responde é o
+/// servidor, com o mesmo motivo.
+pub(crate) fn pkcs12_para_envio(caminho: &str, senha: &str, impressao: Option<&str>) -> Res<Option<Vec<u8>>> {
+    let dados = ler_arquivo_pkcs12(caminho)?;
+    let Ok(arquivo) = certificado::abrir_pfx(&dados, senha) else {
+        return Ok(None);
+    };
+    if !arquivo.precisa_normalizar(&dados) {
+        return Ok(None);
+    }
+    let mut fiscais = arquivo
+        .identidades
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.fiscal() && impressao.is_none_or(|valor| valor == i.sha256()));
+    let (Some((indice, _)), None) = (fiscais.next(), fiscais.next()) else {
+        return Ok(None);
+    };
+    let leitor = arquivo.leitor.nome();
+    let convertido = arquivo.material(indice)?.empacotar(senha)?;
+    crate::registro::info(
+        "certificado",
+        &format!("Certificado reempacotado antes do envio ao servidor (aberto pelo {leitor}; {}).", certificado::protecao(&dados).algoritmos),
+    );
+    Ok(Some(convertido.to_vec()))
+}
+
+pub fn import_certificate(prestador: &str, caminho: &str, senha: &str) -> Res<String> {
+    importar_certificado(prestador, caminho, senha, None, false)
+}
+
+pub fn import_certificate_procurador(prestador: &str, caminho: &str, senha: &str) -> Res<String> {
+    importar_certificado(prestador, caminho, senha, None, true)
+}
+
+pub(crate) fn importar_certificado(
+    prestador: &str,
+    caminho: &str,
+    senha: &str,
+    impressao: Option<&str>,
+    procurador: bool,
 ) -> Res<String> {
     if prestador.is_empty() {
-        return Err(Erro::valor(
-            "Selecione um prestador antes de importar o certificado.",
-        ));
+        return Err(Erro::valor("Selecione um prestador antes de importar o certificado."));
     }
-    let (dados, material) = ler_pfx_do_arquivo(caminho_pfx, senha)?;
-    let cert_doc = doc_do_certificado(&certificado::titular(&material.cert_der)?);
-    if cert_doc.is_empty() {
-        return Err(Erro::valor(
-            "Não foi possível identificar o CPF/CNPJ do titular deste certificado.",
-        ));
-    }
-    if docs_compativeis(&cert_doc, prestador) {
-        return Err(Erro::valor(format!(
-            "Este certificado é do próprio prestador ({}). Importe-o no cartão \"Certificado digital (A1)\".",
-            format_documento(&cert_doc)
-        )));
-    }
-    let nome = nome_cert_procurador(prestador, &cert_doc);
-    segredos::set_cert_pfx(&nome, &dados)?;
-    segredos::set_cert_password(&nome, senha)?;
+    let (dados, doc) = certificado_para_importar(caminho, senha, impressao, prestador, procurador)?;
+    let nome = if procurador {
+        if docs_compativeis(&doc, prestador) {
+            return Err(Erro::valor(format!(
+                "Este certificado é do próprio prestador ({}). Importe-o no cartão de certificado digital A1.",
+                format_documento(&doc)
+            )));
+        }
+        nome_cert_procurador(prestador, &doc)
+    } else {
+        prestador.to_owned()
+    };
+    segredos::set_certificado(&nome, &dados, senha)?;
     Ok(nome)
 }
 
 /// Abre um .pfx, valida a senha e devolve (documento, titular por extenso). Não grava nada.
 pub fn inspect_certificate(caminho_pfx: &str, senha: &str) -> Res<(String, String)> {
-    let (_, material) = ler_pfx_do_arquivo(caminho_pfx, senha)?;
+    let pfx = ler_arquivo_pkcs12(caminho_pfx)?;
+    let material = certificado::carregar_pfx(&pfx, senha)?;
     let t = certificado::titular(&material.cert_der)?;
     Ok((doc_do_certificado(&t), t.sujeito))
+}
+
+/// Diagnóstico do arquivo escolhido pelo operador, inclusive para chaves fora do perfil fiscal.
+pub fn diagnostico_certificado(caminho: &str, senha: &str) -> Res<Value> {
+    let dados = ler_arquivo_pkcs12(caminho)?;
+    let inspecao = certificado::inspecionar_pfx(&dados, senha)?;
+    Ok(json!([
+        doc_do_certificado(&inspecao.titular),
+        inspecao.titular.sujeito,
+        {
+            "algoritmo": inspecao.algoritmo,
+            "algoritmo_fiscal": inspecao.algoritmo_fiscal
+        }
+    ]))
+}
+
+/// Lista só as informações necessárias para escolher um par, sem devolver chaves. `apto` e
+/// `impedimento` dizem se a identidade pode ser importada; `aviso` não impede.
+pub(crate) fn identidades_do_certificado(caminho: &str, senha: &str) -> Res<Value> {
+    const ETAPA: &str = "Leitura do certificado";
+    let (dados, arquivo) = abrir_para_importar(ETAPA, caminho, senha)?;
+    let agora = chrono::Utc::now().timestamp();
+    // Identidade inapta vai para o log já aqui: o operador pode desistir antes de importar.
+    let inaptas = arquivo.identidades.iter().filter(|i| i.impedimento(agora).is_some()).count();
+    if inaptas > 0 {
+        let fim = format!("{inaptas} identidade(s) inapta(s) para a NFS-e");
+        registrar_certificado(ETAPA, &dados, Some(&arquivo), Ok(&fim));
+    }
+    let mut resultado = Vec::new();
+    let mut erro_de_identificacao = None;
+    for identidade in arquivo.identidades {
+        let t = match certificado::titular(&identidade.der) {
+            Ok(titular) => titular,
+            Err(erro) => {
+                erro_de_identificacao.get_or_insert(erro);
+                continue;
+            }
+        };
+        let (_, cert) = x509_parser::parse_x509_certificate(&identidade.der)
+            .map_err(|_| Erro::valor("Certificado inválido."))?;
+        let situacao = if t.ate < agora {
+            "Vencido"
+        } else if t.de > agora {
+            "Ainda fora da validade"
+        } else {
+            "Dentro da validade"
+        };
+        let impedimento = identidade.impedimento(agora);
+        resultado.push(json!({
+            "apto": impedimento.is_none(),
+            "impedimento": impedimento,
+            "aviso": identidade.aviso(),
+            "tipo": identidade.tipo(),
+            "documento": doc_do_certificado(&t),
+            "sujeito": t.sujeito,
+            "titular": t.nome_comum,
+            "certificadora": cert.issuer().iter_common_name().next().and_then(|a| a.as_str().ok()),
+            "serie": cert.raw_serial_as_string(),
+            "sha256": identidade.sha256(),
+            "algoritmo": identidade.algoritmo()?,
+            "bits": identidade.bits(),
+            "algoritmo_fiscal": identidade.fiscal(),
+            "validade_inicio": iso_utc(t.de),
+            "validade_fim": iso_utc(t.ate),
+            "situacao": situacao,
+        }));
+    }
+    if resultado.is_empty() {
+        if let Some(erro) = erro_de_identificacao {
+            return Err(erro);
+        }
+    }
+    Ok(json!(resultado))
 }
 
 /// O material (chave + certificado) do prestador, aberto do banco.
@@ -476,13 +720,13 @@ pub fn material_do_prestador(
     prestador: &str,
     cert: Option<&str>,
 ) -> Res<Option<certificado::Material>> {
-    let pfx = cert_pfx(prestador, cert)?;
-    let Some(senha) = read_cert_password(prestador, cert)? else {
-        return Ok(None);
-    };
-    if pfx.is_empty() {
+    let cert = cert_escolhido(prestador, cert)?;
+    if cert.is_empty() {
         return Ok(None);
     }
+    let Some((pfx, senha)) = segredos::certificado_com_senha(&cert)? else {
+        return Ok(None);
+    };
     Ok(Some(certificado::carregar_pfx(&pfx, &senha)?))
 }
 
@@ -2930,7 +3174,7 @@ fn nome_do_regime(op: &str) -> &'static str {
     }
 }
 
-/// "(51) 3717-3888" para mostrar; outro tamanho sai como veio.
+/// Formata números brasileiros com DDD e preserva os de outros comprimentos.
 fn fone_br(digitos: &str) -> String {
     match digitos.len() {
         10 => format!("({}) {}-{}", &digitos[..2], &digitos[2..6], &digitos[6..]),
@@ -2948,8 +3192,7 @@ fn lista_com_e(itens: &[String]) -> String {
     }
 }
 
-/// O regime como a Receita mostra, para a tela: "3 - ME/EPP (Simples desde 13/01/2011, Empresa
-/// de Pequeno Porte)".
+/// Monta o rótulo do regime com as datas e o porte informados pela Receita.
 fn regime_da_receita(dados: &Value) -> String {
     let t = |k: &str| aparar(dados.get(k).and_then(Value::as_str).unwrap_or("")).to_string();
     let op = t("opSimpNac");
@@ -3010,7 +3253,9 @@ pub fn preencher_prestador(form: &PrestadorForm, dados: &Value) -> Value {
     if fantasia.chars().count() <= 40 && fantasia.to_uppercase() != novo.xNome.to_uppercase() {
         completar(&mut novo.nome_exib, fantasia, "nome de exibição", &mut preenchidos);
     }
-    completar(&mut novo.fone, only_digits(&t("fone")), "telefone", &mut preenchidos);
+    let fone = only_digits(&t("fone"));
+    let telefone_da_receita = (!fone.is_empty()).then(|| fone_br(&fone));
+    completar(&mut novo.fone, fone, "telefone", &mut preenchidos);
     completar(&mut novo.email, t("email").to_lowercase(), "e-mail", &mut preenchidos);
     let municipio = only_digits(&t("cMun"));
     if municipio.len() == 7 {
@@ -3070,8 +3315,8 @@ pub fn preencher_prestador(form: &PrestadorForm, dados: &Value) -> Value {
     if !cidade.is_empty() {
         resumo.push(if uf.is_empty() { cidade } else { format!("{cidade}/{uf}") });
     }
-    if !novo.fone.is_empty() {
-        resumo.push(format!("telefone {}", fone_br(&novo.fone)));
+    if let Some(telefone) = telefone_da_receita {
+        resumo.push(format!("telefone {telefone}"));
     }
     if !situacao.is_empty() && situacao.to_uppercase() != "ATIVA" {
         resumo.push(format!("situação {situacao}"));
@@ -3083,7 +3328,7 @@ pub fn preencher_prestador(form: &PrestadorForm, dados: &Value) -> Value {
         "regime": op,
         "regime_texto": regime,
         "mensagem": mensagem,
-        "resumo": if resumo.is_empty() { String::new() } else { format!("Da Receita: {}.", resumo.join(" · ")) },
+        "resumo": if resumo.is_empty() { String::new() } else { format!("{}.", resumo.join(" · ")) },
     })
 }
 
@@ -3250,6 +3495,18 @@ pub fn create_prestador_com_certificado_e_dados(
     procurador: bool,
     inicial: &PrestadorForm,
 ) -> Res<String> {
+    criar_com_identidade(documento, tipo_doc, caminho_pfx, senha, procurador, inicial, None)
+}
+
+pub(crate) fn criar_com_identidade(
+    documento: &str,
+    tipo_doc: &str,
+    caminho_pfx: &str,
+    senha: &str,
+    procurador: bool,
+    inicial: &PrestadorForm,
+    impressao: Option<&str>,
+) -> Res<String> {
     dados_iniciais_validos(inicial)?;
     let doc = only_doc(documento);
     if tipo_doc == "CNPJ" && doc.len() != 14 {
@@ -3258,44 +3515,15 @@ pub fn create_prestador_com_certificado_e_dados(
     if tipo_doc == "CPF" && doc.len() != 11 {
         return Err(Erro::valor("CPF deve ter 11 dígitos."));
     }
-    // Valida a senha + confere o documento ANTES de criar qualquer coisa.
-    let (cert_doc, _) = inspect_certificate(caminho_pfx, senha)?;
-    // Procurador marcado com o certificado do próprio prestador: é o certificado dele mesmo.
-    let de_procurador = procurador && !docs_compativeis(&cert_doc, &doc);
-    if de_procurador && cert_doc.is_empty() {
-        return Err(Erro::valor(
-            "Não foi possível identificar o CPF/CNPJ do titular deste certificado.",
-        ));
-    }
-    if !de_procurador && !docs_compativeis(&cert_doc, &doc) {
-        let tipo_cert = if cert_doc.len() == 11 {
-            "e-CPF (pessoa física)"
-        } else {
-            "e-CNPJ"
-        };
-        let extra = if tipo_doc == "CNPJ" {
-            "Para CNPJ, basta a MESMA raiz (8 primeiros caracteres) — um e-CNPJ da matriz serve para as filiais.".to_string()
-        } else {
-            format!("Selecione um certificado do mesmo {tipo_doc}.")
-        };
-        return Err(Erro::valor(format!(
-            "O certificado é um {tipo_cert} do documento {}, mas o prestador informado é {}. {extra} Se for o certificado de um procurador do prestador, marque \"Adicionar certificado digital como procurador do prestador\".",
-            format_documento(&cert_doc),
-            format_documento(&doc)
-        )));
-    }
-    criar_prestador(documento, tipo_doc, inicial)?;
-    let importado = if de_procurador {
-        import_certificate_procurador(&doc, caminho_pfx, senha)
+    let (dados, cert_doc) =
+        certificado_para_importar(caminho_pfx, senha, impressao, &doc, procurador)?;
+    let nome = if procurador && !docs_compativeis(&cert_doc, &doc) {
+        nome_cert_procurador(&doc, &cert_doc)
     } else {
-        import_certificate(&doc, caminho_pfx, senha)
+        doc.clone()
     };
-    if let Err(e) = importado {
-        // desfaz: nada de prestador pela metade
-        for nome in [doc.clone(), nome_cert_procurador(&doc, &cert_doc)] {
-            let _ = segredos::remove_cert_pfx(&nome);
-            let _ = segredos::remove_cert_password(&nome);
-        }
+    criar_prestador(documento, tipo_doc, inicial)?;
+    if let Err(e) = segredos::set_certificado(&nome, &dados, senha) {
         let _ = banco::delete_prefix(&prestador_dir(&doc));
         return Err(e);
     }

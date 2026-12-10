@@ -1450,10 +1450,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       final doc = (i['documento'] as String?) ?? '';
       final titular = (i['titular'] as String?) ?? '';
       final dias = (i['dias_restantes'] as num?)?.toInt();
-      final ate = (i['not_after'] as String?) ?? '';
-      final venc = ate.length >= 10
-          ? '${ate.substring(8, 10)}/${ate.substring(5, 7)}/${ate.substring(0, 4)}'
-          : '';
+      // Data local: o núcleo manda a validade em UTC.
+      final venc = diaBr(DateTime.tryParse('${i['not_after'] ?? ''}')?.toLocal());
       final vencido = dias != null && dias < 0;
       final escolhido = doc == atual;
       final validade = venc.isEmpty

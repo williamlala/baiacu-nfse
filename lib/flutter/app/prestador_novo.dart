@@ -1,6 +1,8 @@
 /// Janela "Adicionar prestador" e as peças de documento/busca que outros cadastros usam.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../kit/arquivos.dart';
@@ -9,6 +11,244 @@ import '../kit/flet.dart';
 import '../kit/svg_suave.dart';
 import '../editor_layout.dart';
 import 'app.dart';
+
+const extensoesCertificadoA1 = ['pfx', 'p12', 'pkcs12'];
+
+/// A escolha é vinculada à impressão digital. O núcleo confere novamente o arquivo ao salvar.
+Future<Map?> escolherIdentidadeA1(
+  App app,
+  String caminho,
+  String senha, {
+  required bool Function() aindaVale,
+}) async {
+  final dados = await chamar<List>('cadastro.inspect_certificate', {
+    'caminho': caminho,
+    'senha': senha,
+    'identidades': true,
+  });
+  if (!aindaVale()) return null;
+  final identidades = dados.cast<Map>();
+  if (identidades.length == 1) return identidades.single;
+  final porImpressao = {for (final i in identidades) i['sha256'] as String: i};
+  late final Suspensa estado;
+  final resposta = Completer<Map?>();
+  late final Dialogo d;
+  Map? selecionada() => porImpressao[estado.valor];
+  void responder(Map? valor) {
+    if (!resposta.isCompleted) resposta.complete(valor);
+  }
+
+  String data(Map i, String chave) {
+    final v = DateTime.tryParse('${i[chave]}')?.toLocal();
+    if (v == null) return '—';
+    return '${v.day.toString().padLeft(2, '0')}/${v.month.toString().padLeft(2, '0')}/${v.year}';
+  }
+
+  // O nome do titular ICP-Brasil termina com ":<documento>", que o cartão mostra à parte.
+  String nome(Map i) => '${i['titular'] ?? i['sujeito'] ?? 'Certificado'}'
+      .replaceFirst(RegExp(r':[0-9A-Za-z]{11,14}$'), '');
+
+  // SHA-256 em dois blocos de 32 caracteres: cabe no cartão sem cortar.
+  String impressao(Map i) {
+    final s = '${i['sha256']}';
+    return s.length == 64 ? '${s.substring(0, 32)}\n${s.substring(32)}' : s;
+  }
+
+  String chave(Map i) {
+    final bits = (i['bits'] as num?)?.toInt() ?? 0;
+    return bits > 0 ? '${i['algoritmo']} · $bits bits' : '${i['algoritmo']}';
+  }
+
+  d = Dialogo(
+    largura: 480,
+    titulo: (_) => textoTitulo('Selecionar certificado'),
+    idLayout: 'Janela.certificado.identidade',
+    conteudo: (context) {
+      final cores = Theme.of(context).colorScheme;
+      final i = selecionada();
+
+      Widget linha(String id, String rotulo, String valor, {Color? cor, String? fonte}) => lin(
+        [
+          Tx(
+            rotulo,
+            cor: cores.onSurfaceVariant,
+            largura: TamanhosIdentidadeA1.rotulo.largura,
+            idLayout: 'TamanhosIdentidadeA1.rotulo.$id',
+          ),
+          Expanded(
+            child: Tx(
+              valor,
+              cor: cor,
+              fonte: fonte,
+              selecionavel: true,
+              idLayout: 'Texto.certificado.identidade.$id',
+            ),
+          ),
+        ],
+        espaco: 8,
+        cruzado: CrossAxisAlignment.start,
+        idLayout: 'Grupo.certificado.identidade.$id',
+      );
+
+      // Faixa colorida com ícone: motivo da recusa (erro) ou aviso (laranja).
+      Widget faixa(String id, IconData icone, Color fundo, Color cor, String titulo, String texto) => Ct(
+        cor: fundo,
+        raio: BorderRadius.circular(10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        largura: TamanhosIdentidadeA1.detalhe.largura,
+        idLayout: 'Faixa.certificado.identidade.$id',
+        child: lin(
+          [
+            Ico(icone, tamanho: 18, cor: cor, idLayout: 'Icone.certificado.identidade.$id'),
+            Expanded(
+              child: col(
+                [
+                  Tx(titulo, peso: FontWeight.w600, cor: cor, idLayout: 'Texto.certificado.identidade.$id.titulo'),
+                  Tx(texto, cor: cor, selecionavel: true, idLayout: 'Texto.certificado.identidade.$id.texto'),
+                ],
+                espaco: 2,
+                justa: true,
+                idLayout: 'Grupo.certificado.identidade.$id.textos',
+              ),
+            ),
+          ],
+          espaco: 10,
+          cruzado: CrossAxisAlignment.start,
+          idLayout: 'Grupo.certificado.identidade.$id',
+        ),
+      );
+
+      final valido = i?['situacao'] == 'Dentro da validade';
+      final (icone, corIcone) = i?['apto'] != true
+          ? (Icons.gpp_bad_outlined, cores.error)
+          : i?['aviso'] is String
+          ? (Icons.gpp_maybe_outlined, corAviso)
+          : (Icons.verified_user_outlined, Colors.green.shade600);
+      return col([
+        ListaSuspensa(
+          estado: estado,
+          rotulo: 'Identidades no arquivo',
+          largura: TamanhosIdentidadeA1.seletor.largura!,
+          altura: TamanhosIdentidadeA1.seletor.altura,
+          aoSelecionar: (_) => d.atualizar(),
+          idLayout: 'TamanhosIdentidadeA1.seletor',
+        ),
+        if (i == null)
+          Tx(
+            'O arquivo tem ${identidades.length} certificados. Escolha um para ver os dados.',
+            tam: Letra.apoio,
+            cor: cores.onSurfaceVariant,
+            largura: TamanhosIdentidadeA1.detalhe.largura,
+            idLayout: 'TamanhosIdentidadeA1.instrucao',
+          )
+        else ...[
+          Ct(
+            cor: cores.surface,
+            raio: BorderRadius.circular(10),
+            borda: Border.all(color: cores.outlineVariant),
+            padding: const EdgeInsets.all(14),
+            largura: TamanhosIdentidadeA1.detalhe.largura,
+            idLayout: 'TamanhosIdentidadeA1.detalhe',
+            child: col(
+              [
+                lin(
+                  [
+                    Ico(icone, tamanho: 22, cor: corIcone, idLayout: 'Icone.certificado.identidade.situacao'),
+                    Expanded(
+                      child: col(
+                        [
+                          Tx(
+                            nome(i),
+                            tam: Letra.subtitulo,
+                            peso: FontWeight.w600,
+                            selecionavel: true,
+                            idLayout: 'Texto.certificado.identidade.nome',
+                          ),
+                          Tx(
+                            '${i['tipo'] ?? 'Certificado digital'}',
+                            tam: Letra.apoio,
+                            cor: cores.onSurfaceVariant,
+                            idLayout: 'Texto.certificado.identidade.tipo',
+                          ),
+                        ],
+                        espaco: 2,
+                        justa: true,
+                        idLayout: 'Grupo.certificado.identidade.cabecalho.textos',
+                      ),
+                    ),
+                  ],
+                  espaco: 10,
+                  idLayout: 'Grupo.certificado.identidade.cabecalho',
+                ),
+                Ct(altura: 1, cor: cores.outlineVariant, idLayout: 'Linha.certificado.identidade.divisor'),
+                col(
+                  [
+                    linha('documento', 'Documento', formatarDocumento('${i['documento']}')),
+                    linha(
+                      'validade',
+                      'Validade',
+                      '${data(i, 'validade_inicio')} a ${data(i, 'validade_fim')}'
+                          '${valido ? '' : ' · ${'${i['situacao']}'.toLowerCase()}'}',
+                      cor: valido ? Colors.green.shade700 : cores.error,
+                    ),
+                    linha('certificadora', 'Certificadora', '${i['certificadora'] ?? 'Não informada'}'),
+                    linha('chave', 'Chave', chave(i)),
+                    linha('serie', 'Série', '${i['serie']}'),
+                    linha('sha256', 'SHA-256', impressao(i), fonte: 'Consolas'),
+                  ],
+                  espaco: 6,
+                  justa: true,
+                  idLayout: 'Grupo.certificado.identidade.dados',
+                ),
+              ],
+              espaco: 12,
+              justa: true,
+              idLayout: 'Grupo.certificado.identidade.cartao',
+            ),
+          ),
+          if (i['impedimento'] is String)
+            faixa('impedimento', Icons.block, cores.errorContainer, cores.onErrorContainer,
+                'Não pode ser usado', '${i['impedimento']}')
+          else if (i['aviso'] is String)
+            faixa('aviso', Icons.warning_amber_rounded, corAviso.withValues(alpha: 0.10), corAviso,
+                'Atenção', '${i['aviso']}'),
+        ],
+      ], espaco: 12, justa: true, idLayout: 'Grupo.certificado.identidade');
+    },
+    acoes: (_) => [
+      Botao.texto(
+        'Cancelar',
+        aoClicar: () => app.fecharEsta(d),
+        altura: TamanhosIdentidadeA1.botao.altura,
+        idLayout: 'TamanhosIdentidadeA1.botao.cancelar',
+      ),
+      Botao(
+        'Usar certificado',
+        desabilitado: selecionada()?['apto'] != true,
+        aoClicar: selecionada()?['apto'] == true
+            ? () {
+                responder(selecionada());
+                app.fecharEsta(d);
+              }
+            : null,
+        altura: TamanhosIdentidadeA1.botao.altura,
+        idLayout: 'TamanhosIdentidadeA1.botao.usar',
+      ),
+    ],
+    aoFechar: () => responder(null),
+  );
+  // Nome e validade bastam para distinguir; documento, série e impressão ficam no cartão.
+  estado = d.suspensa(opcoes: [
+    for (final i in identidades)
+      Opcao(
+        i['sha256'] as String,
+        '${nome(i)} · até ${data(i, 'validade_fim')}'
+        '${i['apto'] == true ? '' : ' · não pode ser usado'}',
+      ),
+  ]);
+  app.mostrarDialogo(d);
+  return resposta.future;
+}
 
 /// Botão de busca com ícone próprio (CNPJ / CEP): fundo leve no hover + mãozinha.
 class BotaoBusca extends StatefulWidget {
@@ -121,14 +361,35 @@ void abrirNovoPrestador(App app) {
   late final TextEditingController doc, nome, senhaCert;
   var caminhoCert = '';
   var procurador = false;
+  String? impressaoCert;
+  var lendoCertificado = false;
+  var salvando = false;
   // Cadastro completado pela consulta do CNPJ (vai junto na criação) e para qual documento.
   Map<String, Object?>? completado;
   var completadoDoc = '';
   var resumoReceita = '';
+  String? documentoDoNomeAutomatico;
   var buscando = false;
 
   bool completadoVale() =>
-      completado != null && completadoDoc == soDoc(doc.text);
+      completado != null &&
+      tipo.valor == 'CNPJ' &&
+      completadoDoc == soDoc(doc.text);
+
+  void mudouDocumento() {
+    final documento = soDoc(doc.text);
+    if (documentoDoNomeAutomatico != null &&
+        documentoDoNomeAutomatico != documento) {
+      documentoDoNomeAutomatico = null;
+      nome.clear();
+    }
+    if (completado != null &&
+        (tipo.valor != 'CNPJ' || completadoDoc != documento)) {
+      completado = null;
+      resumoReceita = '';
+      d.atualizar();
+    }
+  }
 
   String dicaCert() => procurador
       ? 'Certificado de quem tem procuração eletrônica do prestador na Receita '
@@ -161,10 +422,9 @@ void abrirNovoPrestador(App app) {
       Map r;
       try {
         r = await completarPeloCnpj(numero, {
-          ...(completadoVale()
-              ? completado!
-              // regime vazio: o da Receita entra sem "troca"
-              : {'tipo_doc': 'CNPJ', 'documento': numero, 'opSimpNac': ''}),
+          'tipo_doc': 'CNPJ',
+          'documento': numero,
+          'opSimpNac': '',
           'xNome': nomeAntes.toUpperCase(),
         }, origem: 'prestadores');
       } catch (e) {
@@ -174,7 +434,9 @@ void abrirNovoPrestador(App app) {
         buscando = false;
       }
       // a janela fechou ou o documento mudou enquanto a consulta andava
-      if (!d.aberto || soDoc(doc.text) != numero) return;
+      if (!d.aberto || tipo.valor != 'CNPJ' || soDoc(doc.text) != numero) {
+        return;
+      }
       final f = Map<String, Object?>.from(r['form'] as Map);
       completado = f;
       completadoDoc = numero;
@@ -183,6 +445,7 @@ void abrirNovoPrestador(App app) {
       // só se o nome continua como estava (vazio) quando a consulta saiu
       if (nomeAntes.isEmpty && nome.text.trim().isEmpty && x.isNotEmpty) {
         nome.text = x;
+        documentoDoNomeAutomatico = numero;
       }
       app.toast((r['mensagem'] as String?) ?? 'Dados preenchidos pelo CNPJ.');
       d.atualizar();
@@ -193,26 +456,44 @@ void abrirNovoPrestador(App app) {
   /// e-CNPJ já busca o resto na Receita.
   Future<void> lerCertificado() async {
     if (caminhoCert.isEmpty) {
-      app.toast('Selecione o certificado (.pfx) do prestador.', erro: true);
+      app.toast('Selecione o certificado A1 do prestador.', erro: true);
       return;
     }
-    if (senhaCert.text.isEmpty) {
-      app.toast('Informe a senha do certificado.', erro: true);
-      return;
-    }
-    List lido;
+    if (lendoCertificado) return;
+    final caminhoLido = caminhoCert;
+    final senhaLida = senhaCert.text;
+    final eraProcurador = procurador;
+    bool leituraAtual() => app.viva &&
+        d.aberto &&
+        caminhoCert == caminhoLido &&
+        senhaCert.text == senhaLida &&
+        procurador == eraProcurador;
+    Map? lido;
+    lendoCertificado = true;
     try {
-      lido = await chamar<List>('cadastro.inspect_certificate', {
-        'caminho': caminhoCert,
-        'senha': senhaCert.text,
-      });
+      lido = await escolherIdentidadeA1(
+        app, caminhoLido, senhaLida, aindaVale: leituraAtual,
+      );
     } catch (e) {
-      app.toast('$e', erro: true);
+      if (leituraAtual()) app.toast('$e', erro: true);
+      return;
+    } finally {
+      lendoCertificado = false;
+    }
+    if (lido == null || !leituraAtual()) return;
+    final docCert = soDoc('${lido['documento']}');
+    final titular = nomeDoSujeito('${lido['sujeito']}');
+    // Chave fora do perfil, vencido, sem uso para assinar ou autenticar: o núcleo diz o motivo.
+    final impedimento = lido['apto'] == true
+        ? null
+        : (lido['impedimento'] as String?) ??
+            'Para emitir pelo Baiacu, use uma chave RSA compatível.';
+    impressaoCert = impedimento == null ? lido['sha256'] as String? : null;
+    void avisarImpedimento() => app.toast(impedimento!, erro: true);
+    if (impedimento != null && (procurador || docCert.isEmpty)) {
+      avisarImpedimento();
       return;
     }
-    if (!app.viva || !d.aberto) return;
-    final docCert = soDoc('${lido[0]}');
-    final titular = nomeDoSujeito('${lido[1]}');
     if (procurador) {
       app.toast(
         'Certificado de procurador${titular.isEmpty ? '' : ' ($titular)'}: informe o documento do prestador e busque o CNPJ.',
@@ -228,7 +509,8 @@ void abrirNovoPrestador(App app) {
     }
     final atual = soDoc(doc.text);
     // e-CNPJ da matriz serve para a filial: o CNPJ digitado com a mesma raiz fica
-    final mesmaRaiz = atual.length == 14 &&
+    final mesmaRaiz =
+        atual.length == 14 &&
         docCert.length == 14 &&
         atual.substring(0, 8) == docCert.substring(0, 8);
     if (atual.isNotEmpty && atual != docCert && !mesmaRaiz) {
@@ -242,11 +524,23 @@ void abrirNovoPrestador(App app) {
       tipo.por(docCert.length == 11 ? 'CPF' : 'CNPJ');
       doc.text = mascaraDocumento(docCert, tipo.valor);
     }
-    if (nome.text.trim().isEmpty && titular.isNotEmpty) {
+    // O titular da matriz pode assinar pela filial. O nome da filial vem da consulta dela.
+    if ((atual.isEmpty || atual == docCert) &&
+        (nome.text.trim().isEmpty || documentoDoNomeAutomatico == docCert) &&
+        titular.isNotEmpty) {
       nome.text = titular.toUpperCase();
+      documentoDoNomeAutomatico = docCert;
     }
     d.atualizar();
-    app.toast('Documento e nome lidos do certificado.');
+    if (impedimento != null) {
+      avisarImpedimento();
+      return;
+    }
+    app.toast(
+      lido['aviso'] is String
+          ? 'Certificado lido. ${lido['aviso']}'
+          : 'Certificado lido.',
+    );
     if ((tipo.valor ?? 'CNPJ') == 'CNPJ') buscar(automatico: true);
   }
 
@@ -255,41 +549,59 @@ void abrirNovoPrestador(App app) {
     String? caminho;
     try {
       caminho = await escolherArquivo(
-        titulo: 'Selecionar certificado (.pfx) do prestador',
-        extensoes: const ['pfx'],
+        titulo: 'Selecionar certificado A1 do prestador',
+        extensoes: extensoesCertificadoA1,
       );
     } catch (e) {
       app.toast('Não foi possível abrir o diálogo: $e', erro: true);
       return;
     }
     if (caminho != null) {
+      impressaoCert = null;
       caminhoCert = caminho;
       d.atualizar();
     }
   }
 
-  Future<void> salvar() async {
+  Future<void> criar() async {
     if (!await app.autorizarAcao('prestadores.adicionar')) return;
     if (caminhoCert.isEmpty) {
-      app.toast('Selecione o certificado (.pfx) do prestador.', erro: true);
+      app.toast('Selecione o certificado A1 do prestador.', erro: true);
       return;
     }
-    if (senhaCert.text.isEmpty) {
-      app.toast('Informe a senha do certificado.', erro: true);
-      return;
-    }
+    final caminho = caminhoCert;
+    final senha = senhaCert.text;
+    final eraProcurador = procurador;
+    final documento = doc.text;
     final tipoDoc = tipo.valor ?? 'CNPJ';
+    bool aindaVale() => app.viva && d.aberto && caminhoCert == caminho &&
+        senhaCert.text == senha && procurador == eraProcurador &&
+        doc.text == documento && (tipo.valor ?? 'CNPJ') == tipoDoc;
     String criado;
     try {
+      if (impressaoCert == null) {
+        final i = await escolherIdentidadeA1(app, caminho, senha, aindaVale: aindaVale);
+        if (i == null || !aindaVale()) return;
+        if (i['apto'] != true) {
+          app.toast(
+            (i['impedimento'] as String?) ??
+                'Para emitir pelo Baiacu, use uma chave RSA compatível.',
+            erro: true,
+          );
+          return;
+        }
+        impressaoCert = i['sha256'] as String;
+      }
       criado = await chamar<String>(
         'cadastro.create_prestador_com_certificado',
         {
-          'documento': doc.text,
+          'documento': documento,
           'xNome': nome.text.toUpperCase(),
           'tipo_doc': tipoDoc,
-          'caminho': caminhoCert,
-          'senha': senhaCert.text,
-          'procurador': procurador,
+          'caminho': caminho,
+          'senha': senha,
+          if (impressaoCert != null) 'sha256': impressaoCert,
+          'procurador': eraProcurador,
           // nome, contatos, município e regime trazidos pela consulta do CNPJ
           if (completadoVale())
             'form': {...completado!, 'xNome': nome.text.toUpperCase()},
@@ -331,6 +643,16 @@ void abrirNovoPrestador(App app) {
     );
   }
 
+  Future<void> salvar() async {
+    if (salvando || lendoCertificado) return;
+    salvando = true;
+    try {
+      await criar();
+    } finally {
+      salvando = false;
+    }
+  }
+
   d = Dialogo(
     titulo: (_) => textoTitulo('Adicionar prestador'),
     largura: 560,
@@ -344,6 +666,7 @@ void abrirNovoPrestador(App app) {
               largura: TamanhosPrestadores.campoTipo.largura!,
               aoSelecionar: (_) {
                 doc.text = mascaraDocumento(doc.text, tipo.valor);
+                mudouDocumento();
                 d.atualizar();
               },
               altura: TamanhosPrestadores.campoTipo.altura,
@@ -356,24 +679,20 @@ void abrirNovoPrestador(App app) {
               mascara: (s) => mascaraDocumento(s, tipo.valor),
               // outro documento: os dados da consulta anterior não valem mais (nem se o
               // mesmo CNPJ voltar: o resumo sumiu, então nada dele vai junto na criação)
-              aoMudar: (_) {
-                if (completado != null && !completadoVale()) {
-                  completado = null;
-                  resumoReceita = '';
-                  d.atualizar();
-                }
-              },
+              aoMudar: (_) => mudouDocumento(),
               altura: TamanhosPrestadores.campoDocumento.altura,
               idLayout: 'TamanhosPrestadores.campoDocumento',
             ),
-            BotaoBusca(
-              'Buscar CNPJ',
-              'cnpj_find.svg',
-              buscar,
-              largura: TamanhosPrestadores.botaoBuscarCNPJ.largura,
-              altura: TamanhosPrestadores.botaoBuscarCNPJ.altura,
-              idLayout: 'TamanhosPrestadores.botaoBuscarCNPJ',
-            ),
+            // CPF não tem consulta pública: o botão só existe para CNPJ.
+            if ((tipo.valor ?? 'CNPJ') == 'CNPJ')
+              BotaoBusca(
+                'Buscar CNPJ',
+                'cnpj_find.svg',
+                buscar,
+                largura: TamanhosPrestadores.botaoBuscarCNPJ.largura,
+                altura: TamanhosPrestadores.botaoBuscarCNPJ.altura,
+                idLayout: 'TamanhosPrestadores.botaoBuscarCNPJ',
+              ),
           ],
           quebra: true,
           idLayout: 'Grupo.prestador_novo.lin.1',
@@ -383,6 +702,7 @@ void abrirNovoPrestador(App app) {
             CampoTexto(
               controle: nome,
               rotulo: 'Razão social / Nome',
+              aoMudar: (_) => documentoDoNomeAutomatico = null,
               largura: TamanhosPrestadores.campoRazaoSocialNome.largura,
               altura: TamanhosPrestadores.campoRazaoSocialNome.altura,
               idLayout: 'TamanhosPrestadores.campoRazaoSocialNome',
@@ -398,7 +718,7 @@ void abrirNovoPrestador(App app) {
             cor: Colors.grey.shade700,
             largura: TamanhosPrestadores.rotuloResumoReceita.largura,
             altura: TamanhosPrestadores.rotuloResumoReceita.altura,
-            idLayout: 'TamanhosPrestadores.rotuloResumoReceita',
+            idLayout: TamanhosPrestadores.rotuloResumoReceita.id,
           ),
         divisor(),
         Tx(
@@ -433,7 +753,7 @@ void abrirNovoPrestador(App app) {
         lin(
           [
             Botao.contorno(
-              'Selecionar .pfx',
+              'Selecionar certificado',
               icone: Icons.folder_open,
               aoClicar: escolherCert,
               largura: TamanhosPrestadores.botaoSelecionarPfx.largura,
@@ -452,7 +772,9 @@ void abrirNovoPrestador(App app) {
               altura: TamanhosPrestadores
                   .rotuloCaminhoCertIsEmptyNenhumCertificadoSelecionadoCaminhoCert
                   .altura,
-              idLayout: 'TamanhosPrestadores.rotuloCaminhoCertIsEmptyNenhumCertificadoSelecionadoCaminhoCert',
+              idLayout: TamanhosPrestadores
+                  .rotuloCaminhoCertIsEmptyNenhumCertificadoSelecionadoCaminhoCert
+                  .id,
             ),
           ],
           quebra: true,
@@ -462,7 +784,8 @@ void abrirNovoPrestador(App app) {
           [
             CampoTexto(
               controle: senhaCert,
-              rotulo: 'Senha do certificado (.pfx)',
+              rotulo: 'Senha do certificado',
+              dicaMouse: 'Se o arquivo não tiver senha, deixe em branco.',
               largura: TamanhosPrestadores.campoSenhaDoCertificadoPfx.largura,
               senha: true,
               revelarSenha: true,
@@ -474,7 +797,7 @@ void abrirNovoPrestador(App app) {
               icone: Icons.badge,
               desabilitado: caminhoCert.isEmpty,
               dica: caminhoCert.isEmpty
-                  ? 'Selecione o .pfx e digite a senha.'
+                  ? 'Selecione o arquivo do certificado.'
                   : 'Preenche o documento e o nome pelo certificado e busca os dados do CNPJ.',
               aoClicar: lerCertificado,
               largura: TamanhosPrestadores.botaoLerCertificado.largura,
@@ -496,7 +819,8 @@ void abrirNovoPrestador(App app) {
           altura: TamanhosPrestadores
               .rotuloDepoisDeCriarPreenchaOsTributosDoPrestador
               .altura,
-          idLayout: 'TamanhosPrestadores.rotuloDepoisDeCriarPreenchaOsTributosDoPrestador',
+          idLayout:
+              'TamanhosPrestadores.rotuloDepoisDeCriarPreenchaOsTributosDoPrestador',
         ),
       ],
       justa: true,

@@ -246,7 +246,7 @@ class _CampoTextoState extends State<CampoTexto> {
     final temRotulo =
         !widget.emTabela &&
         !ajuste.oculto &&
-        (widget.rotulo != null || ajuste.texto != null);
+        (widget.rotulo != null || ajuste.substitui(''));
     Widget? rotulo;
     if (temRotulo) {
       final texto = ajuste.exibir(widget.rotulo ?? '');
