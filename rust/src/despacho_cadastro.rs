@@ -2,7 +2,8 @@
 use serde_json::{Value, json};
 
 use crate::cadastro::{self, PrestadorForm, ServicoForm, TomadorForm};
-use crate::despacho::{inteiro, js, lista_de_textos, logico, texto, texto_ou};
+use crate::argumentos::pares;
+use crate::despacho::{inteiro, js, logico, texto, texto_ou};
 use crate::erro::{Erro, Res};
 use crate::{catalogo, texto as tx};
 
@@ -17,10 +18,6 @@ fn opcional<'a>(a: &'a Value, nome: &str) -> Option<&'a str> {
     a.get(nome)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-}
-
-fn pares(v: &[(String, String)]) -> Value {
-    json!(v.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>())
 }
 
 fn secoes(s: &cadastro::Secoes) -> Value {
@@ -45,62 +42,8 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
         "cadastro.contatos_tomadores" => {
             (|| js(cadastro::contatos_tomadores(texto(a, "prestador")?)?))()
         }
-        // ---- texto ------------------------------------------------------------------ //
-        "texto.only_digits" => texto(a, "valor").and_then(|v| js(tx::only_digits(v))),
-        "texto.only_doc" => texto(a, "valor").and_then(|v| js(tx::only_doc(v))),
-        "texto.only_chave" => texto(a, "valor").and_then(|v| js(tx::only_chave(v))),
-        "texto.mascara_documento" => texto(a, "valor")
-            .and_then(|v| js(tx::mascara_documento(v, texto_ou(a, "tipo_doc", "CNPJ")))),
-        "texto.limpar_descricao" => texto(a, "valor").and_then(|v| js(tx::limpar_descricao(v))),
-        "texto.descricao_problemas" => {
-            texto(a, "valor").and_then(|v| js(tx::descricao_problemas(v)))
-        }
-        "texto.format_documento" => texto(a, "valor").and_then(|v| js(tx::format_documento(v))),
-        "texto.cpf_valido" => texto(a, "valor").and_then(|v| js(tx::cpf_valido(v))),
-        "texto.cnpj_valido" => texto(a, "valor").and_then(|v| js(tx::cnpj_valido(v))),
-        "texto.documento_valido" => {
-            texto(a, "valor").and_then(|v| js(tx::documento_valido(v, texto_ou(a, "tipo_doc", ""))))
-        }
-        "texto.norm_decimal" => texto(a, "valor").and_then(|v| js(tx::norm_decimal(v))),
-        "texto.is_decimal" => texto(a, "valor").and_then(|v| js(tx::is_decimal(v))),
-        "texto.sort_nome" => texto(a, "valor").and_then(|v| js(tx::sort_nome(v))),
-        "texto.upper_text" => texto(a, "valor").and_then(|v| js(tx::upper_text(v))),
-        "texto.lower_email" => texto(a, "valor").and_then(|v| js(tx::lower_email(v))),
 
-        // ---- catálogos ---------------------------------------------------------------- //
-        "catalogo.preload" => {
-            catalogo::preload();
-            Ok(Value::Null)
-        }
-        // Consultas das tabelas com versão: `ambiente` ("1" produção, "2" homologação) e
-        // `data` (AAAA-MM-DD; vazio = hoje) escolhem a tabela vigente.
-        "catalogo.indop_options" => Ok(pares(&catalogo::indop_options(texto_ou(a, "ambiente", "1"), texto_ou(a, "data", "")))),
-        "catalogo.cst_options" => Ok(pares(&catalogo::cst_options(texto_ou(a, "ambiente", "1"), texto_ou(a, "data", "")))),
-        "catalogo.compatibilidade" => Ok(catalogo::compatibilidade(
-            texto_ou(a, "ambiente", "1"),
-            texto_ou(a, "data", ""),
-            texto(a, "nbs").unwrap_or(""),
-            texto(a, "trib_nac").unwrap_or(""),
-        )),
-        "catalogo.avisos_correlacao" => {
-            let (amb, data) = (texto_ou(a, "ambiente", "1"), texto_ou(a, "data", ""));
-            let mut avisos = catalogo::avisos_tabelas(
-                amb,
-                data,
-                texto_ou(a, "indop", ""),
-                texto_ou(a, "cst", ""),
-                texto_ou(a, "cclasstrib", ""),
-            );
-            avisos.extend(catalogo::avisos_correlacao(
-                amb,
-                data,
-                texto(a, "trib_nac").unwrap_or(""),
-                texto(a, "nbs").unwrap_or(""),
-                texto(a, "indop").unwrap_or(""),
-                texto(a, "cclasstrib").unwrap_or(""),
-            ));
-            js(avisos)
-        }
+        // ---- catálogos (as consultas estão em despacho_local) ---------------------------- //
         "catalogo.situacao_tabelas" => Ok(catalogo::situacao_tabelas()),
         "catalogo.escolher_versao" => (|| {
             catalogo::escolher_versao(
@@ -111,27 +54,6 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             )
         })(),
         "catalogo.tabelas_em_uso" => Ok(catalogo::tabelas_em_uso()),
-        "catalogo.usar_tabelas_do_servidor" => catalogo::usar_tabelas_do_servidor(a.get("dados").unwrap_or(&Value::Null)),
-        "catalogo.recarregar" => {
-            catalogo::recarregar();
-            Ok(Value::Null)
-        }
-        "catalogo.class_options" => texto(a, "cst")
-            .map(|c| pares(&catalogo::class_options(texto_ou(a, "ambiente", "1"), texto_ou(a, "data", ""), c))),
-        "catalogo.tribnac_options" => Ok(pares(catalogo::tribnac_options())),
-        "catalogo.nbs_options" => Ok(pares(catalogo::nbs_options())),
-        "catalogo.valid_indop" => texto(a, "codigo")
-            .and_then(|c| js(catalogo::valid_indop(texto_ou(a, "ambiente", "1"), texto_ou(a, "data", ""), c))),
-        "catalogo.valid_tribnac" => texto(a, "codigo").and_then(|c| js(catalogo::valid_tribnac(c))),
-        "catalogo.valid_nbs" => texto(a, "codigo").and_then(|c| js(catalogo::valid_nbs(c))),
-        "catalogo.valid_classification" => (|| {
-            js(catalogo::valid_classification(
-                texto_ou(a, "ambiente", "1"),
-                texto_ou(a, "data", ""),
-                texto(a, "cst")?,
-                texto(a, "codigo")?,
-            ))
-        })(),
 
         // ---- prestadores -------------------------------------------------------------- //
         "cadastro.list_prestadores" => (|| {
@@ -165,10 +87,6 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             cadastro::guardar_ultimo_prestador(inteiro(a, "usuario_id")?, texto(a, "documento")?)?;
             Ok(Value::Null)
         })(),
-        "cadastro.escolher_prestador_inicial" => js(cadastro::escolher_prestador_inicial(
-            &lista_de_textos(a, "disponiveis"),
-            texto_ou(a, "preferido", ""),
-        )),
         "cadastro.get_prestador_form" => {
             (|| js(cadastro::get_prestador_form(texto(a, "prestador")?)?))()
         }
@@ -459,18 +377,7 @@ pub fn executar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             Ok(secoes(&f.to_sections()))
         })(),
         "cadastro.servico_padrao" => js(ServicoForm::default()),
-        "cadastro.calcular_vencimento" => (|| {
-            let referencia = tx::parse_iso_date(texto(a, "referencia")?)
-                .ok_or_else(|| Erro::valor("Data de referência inválida."))?;
-            let dia =
-                u32::try_from(inteiro(a, "dia")?).map_err(|_| Erro::valor("Dia inválido."))?;
-            let meses =
-                u32::try_from(inteiro(a, "meses")?).map_err(|_| Erro::valor("Mês inválido."))?;
-            js(crate::vencimento::calcular(referencia, dia, meses)?
-                .format("%Y-%m-%d")
-                .to_string())
-        })(),
-        "cadastro.detalhes_de_cobranca" => Ok(cadastro::detalhes_de_cobranca()),
+
         "cadastro.rtc_required" => (|| {
             let f: ServicoForm = form(a, "form")?;
             let competencia = opcional(a, "competencia")

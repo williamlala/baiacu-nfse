@@ -934,6 +934,9 @@ class Botao extends StatelessWidget {
     final aperta = ativo
         ? () {
             Trilha.acao(context, 'clique em "${_rotuloNaTrilha(context)}"');
+            // A dica some no clique: a janela que o botão abre cobre o botão, e o mouse, parado
+            // embaixo dela, nunca "sai" dele (a dica ficava presa na tela).
+            Tooltip.dismissAllToolTips();
             Diagnostico.acionar(idLayout, aoClicar);
           }
         : null;
@@ -1190,6 +1193,8 @@ class BotaoIcone extends StatelessWidget {
                 context,
                 'clique em "${dica ?? idLayout ?? 'botão de ícone sem dica'}"',
               );
+              // A dica some no clique (ver Botao).
+              Tooltip.dismissAllToolTips();
               Diagnostico.acionar(idLayout, aoClicar);
             }
           : null,

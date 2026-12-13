@@ -12,7 +12,18 @@ use crate::{
     usuarios::Usuario,
 };
 
-const TOLERANCIA: Duration = Duration::from_secs(90);
+/// Quanto a sessão espera pelo computador depois de uma queda (regra do painel do servidor).
+fn tolerancia() -> Duration {
+    crate::servidor_regras::tolerancia_queda()
+}
+
+/// Sessão com a conexão aberta: o pong de cada ping (a cada 30 s) renova o prazo, com folga para
+/// um ping atrasado mesmo quando a tolerância escolhida é curta.
+const PRAZO_CONECTADA: Duration = Duration::from_secs(90);
+
+fn prazo_conectada() -> Duration {
+    tolerancia().max(PRAZO_CONECTADA)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Recurso {
@@ -99,8 +110,18 @@ fn reserva_vencida() -> Erro {
 
 impl Situacao {
     fn limpar(&mut self, agora: Instant) {
-        self.sessoes
-            .retain(|_, s| s.prazo > agora || s.tarefa.is_some());
+        self.sessoes.retain(|id, s| {
+            let fica = s.prazo > agora || s.tarefa.is_some();
+            if !fica {
+                // Fecha no log o "fase=queda" do servidor: o computador não voltou a tempo.
+                let motivo = if s.conexao.is_none() { "queda" } else { "sem_pong" };
+                crate::registro::info(
+                    "servidor",
+                    &format!("sessao={id} fase=expirou motivo={motivo}"),
+                );
+            }
+            fica
+        });
     }
 
     fn conectar(
@@ -118,20 +139,16 @@ impl Situacao {
             operador: usuario.login.clone(),
             aberta: segundos(),
             contato: segundos(),
-            prazo: agora + TOLERANCIA,
+            prazo: agora + prazo_conectada(),
             prestador: None,
             tarefa: None,
             reservas: BTreeMap::new(),
         });
-        if s.conexao != Some(conexao) && s.tarefa.is_some() {
-            return Err(Erro::novo(
-                "ServidorOcupado",
-                "A operação da conexão anterior ainda está em andamento.",
-            ));
-        }
+        // Uma operação da conexão anterior pode continuar rodando: a resposta dela fica guardada
+        // (`servidor_respostas`) e o computador a busca nesta conexão nova.
         s.conexao = Some(conexao);
         s.contato = segundos();
-        s.prazo = agora + TOLERANCIA;
+        s.prazo = agora + prazo_conectada();
         Ok(())
     }
 
@@ -208,11 +225,13 @@ impl Sessoes {
             .filter(|s| s.conexao == Some(conexao))
             .ok_or_else(invalida)?;
         s.contato = segundos();
-        s.prazo = agora + TOLERANCIA;
+        s.prazo = agora + prazo_conectada();
         Ok(())
     }
 
-    pub(crate) fn desconectar(&self, id: u32, conexao: u32) {
+    /// A conexão da sessão caiu: ela espera o computador pela tolerância a quedas. Falso se a
+    /// sessão já tinha saído ou passado para outra conexão.
+    pub(crate) fn desconectar(&self, id: u32, conexao: u32) -> bool {
         if let Some(s) = self
             .estado()
             .sessoes
@@ -220,8 +239,10 @@ impl Sessoes {
             .filter(|s| s.conexao == Some(conexao))
         {
             s.conexao = None;
-            s.prazo = Instant::now() + TOLERANCIA;
+            s.prazo = Instant::now() + tolerancia();
+            return true;
         }
+        false
     }
 
     pub(crate) fn atividade(
@@ -239,7 +260,7 @@ impl Sessoes {
             .filter(|s| s.conexao == Some(conexao))
             .ok_or_else(invalida)?;
         s.contato = segundos();
-        s.prazo = agora + TOLERANCIA;
+        s.prazo = agora + prazo_conectada();
         s.tarefa = Some(metodo);
         Ok(Atividade { sessoes: self, id })
     }
@@ -321,7 +342,8 @@ impl Drop for Atividade<'_> {
     fn drop(&mut self) {
         if let Some(s) = self.sessoes.estado().sessoes.get_mut(&self.id) {
             s.tarefa = None;
-            s.prazo = Instant::now() + TOLERANCIA;
+            let prazo = if s.conexao.is_some() { prazo_conectada() } else { tolerancia() };
+            s.prazo = Instant::now() + prazo;
         }
     }
 }

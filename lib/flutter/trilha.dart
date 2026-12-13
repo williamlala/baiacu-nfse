@@ -124,6 +124,24 @@ abstract final class Trilha {
   static const _maxTexto = 500;
 
   static final List<Map<String, String>> _fila = [];
+
+  /// Chave interna da fila com a hora em que a linha aconteceu (não vai ao destino).
+  static const _em = '_em';
+
+  /// Linha de log que chega ao destino com este atraso leva no texto a hora em que aconteceu:
+  /// numa queda do Modo Cliente o servidor a carimbaria com a hora da volta, fora de ordem.
+  /// Vale para a fila daqui e para o canal do Modo Cliente, que segura os pedidos na queda.
+  static const atrasoAnotado = Duration(seconds: 2);
+
+  static const _marcaAtraso = ' (ocorreu às ';
+
+  /// [msg] com a hora em que aconteceu ([quando]) no fim. Linha vazia ou já anotada fica como
+  /// está.
+  static String comHoraDoAtraso(String msg, DateTime quando) {
+    if (msg.trim().isEmpty || msg.contains(_marcaAtraso)) return msg;
+    return '$msg$_marcaAtraso${_hora(quando)})';
+  }
+
   static int _descartadas = 0;
   static Timer? _envio;
   static bool _enviando = false;
@@ -828,7 +846,11 @@ abstract final class Trilha {
   static void _anotar(String msg, {String nivel = 'info'}) {
     if (!_ativa) return;
     final texto = _computador.isEmpty ? msg : '[$_computador] $msg';
-    _fila.add({'nivel': nivel, 'msg': texto});
+    _fila.add({
+      'nivel': nivel,
+      'msg': texto,
+      _em: '${DateTime.now().millisecondsSinceEpoch}',
+    });
     _aparar();
     _envio ??= Timer(const Duration(milliseconds: 300), () {
       _envio = null;
@@ -848,8 +870,10 @@ abstract final class Trilha {
     final destino = _destino;
     if (destino == null || _enviando || _fila.isEmpty) return _fila.isEmpty;
     _enviando = true;
-    final lote = _fila.take(_porPedido).toList();
-    _fila.removeRange(0, lote.length);
+    final originais = _fila.take(_porPedido).toList();
+    _fila.removeRange(0, originais.length);
+    final agora = DateTime.now();
+    final lote = [for (final l in originais) _paraEnvio(l, agora)];
     final descartadas = _descartadas;
     if (descartadas > 0) {
       lote.insert(0, {
@@ -864,7 +888,7 @@ abstract final class Trilha {
     } catch (_) {
       // Sem destino agora (núcleo ainda não aberto, servidor fora): tenta de novo daqui a pouco.
       ok = false;
-      _fila.insertAll(0, descartadas > 0 ? lote.sublist(1) : lote);
+      _fila.insertAll(0, originais);
       _aparar();
     } finally {
       _enviando = false;
@@ -876,5 +900,17 @@ abstract final class Trilha {
       });
     }
     return ok;
+  }
+
+  /// A linha como o destino a recebe (só nível e texto, como sempre). Atrasada: com a hora em
+  /// que aconteceu no fim do texto.
+  static Map<String, String> _paraEnvio(Map<String, String> l, DateTime agora) {
+    var msg = l['msg'] ?? '';
+    final em = int.tryParse(l[_em] ?? '');
+    if (em != null) {
+      final quando = DateTime.fromMillisecondsSinceEpoch(em);
+      if (agora.difference(quando) >= atrasoAnotado) msg = comHoraDoAtraso(msg, quando);
+    }
+    return {'nivel': l['nivel'] ?? 'info', 'msg': msg};
   }
 }

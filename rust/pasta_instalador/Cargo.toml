@@ -1,0 +1,15 @@
+[package]
+name = "baiacu-pasta"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+# A biblioteca que os instaladores (Inno Setup) carregam para conferir e proteger a pasta
+# escolhida: baiacu_pasta.dll, de 32 bits como o próprio instalador. compilar_exe.py a compila
+# com o runtime do Visual C++ embutido (crt-static), para não depender de outra DLL.
+[lib]
+name = "baiacu_pasta"
+crate-type = ["cdylib"]
+
+[dependencies]
+baiacu-atualizador = { path = "../atualizador" }

@@ -687,8 +687,113 @@ pub fn codigos_erro(corpo: &Value) -> Vec<String> {
     achados
 }
 
-/// Resumo curto do corpo de erro da SEFIN para exibir ao usuário.
-fn resumo_do_corpo(corpo: &Value) -> String {
+/// Resumo curto do corpo de erro da SEFIN para exibir ao usuário: "código - descrição
+/// (detalhe)" de cada erro, sem o JSON cru (que traz o idDPS com o CNPJ e barras de escape).
+/// Sem erros estruturados, cai no texto do corpo.
+pub fn resumo_do_corpo(corpo: &Value) -> String {
+    let erros = erros_da_sefin(corpo);
+    if !erros.is_empty() {
+        return erros.join("; ").chars().take(900).collect();
+    }
+    resumo_cru(corpo)
+}
+
+/// Os itens com "Codigo" e "Descricao" (em qualquer nível e caixa) do corpo da SEFIN.
+fn erros_da_sefin(corpo: &Value) -> Vec<String> {
+    fn campo<'a>(m: &'a Map<String, Value>, nome: &str) -> Option<&'a Value> {
+        m.iter().find(|(k, _)| k.eq_ignore_ascii_case(nome)).map(|(_, v)| v)
+    }
+    fn andar(v: &Value, achados: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                let cod = campo(m, "Codigo").map(texto_py).unwrap_or_default();
+                let desc = campo(m, "Descricao").map(texto_py).unwrap_or_default();
+                if !aparar(&cod).is_empty() || !aparar(&desc).is_empty() {
+                    let mut linha = [aparar(&cod), aparar(&desc)]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" - ");
+                    let compl = campo(m, "Complemento").map(texto_py).unwrap_or_default();
+                    let detalhe = detalhe_legivel(&compl);
+                    if !detalhe.is_empty() {
+                        linha = format!("{} ({detalhe})", linha.trim_end_matches('.'));
+                    }
+                    if revogacao_nao_conferida(&compl) {
+                        linha.push_str(
+                            ". A SEFIN não conseguiu consultar a revogação da cadeia do certificado; \
+                             costuma ser passageiro: tente de novo mais tarde.",
+                        );
+                    }
+                    achados.push(linha);
+                    return;
+                }
+                m.values().for_each(|x| andar(x, achados));
+            }
+            Value::Array(a) => a.iter().for_each(|x| andar(x, achados)),
+            _ => {}
+        }
+    }
+    let mut achados = Vec::new();
+    andar(corpo, &mut achados);
+    achados
+}
+
+/// O "Complemento" da SEFIN às vezes é outro JSON dentro de um texto: tira escapes, chaves e
+/// aspas e junta os valores, sem repetir.
+fn detalhe_legivel(complemento: &str) -> String {
+    let t = aparar(complemento);
+    if t.is_empty() {
+        return String::new();
+    }
+    let mut partes: Vec<String> = Vec::new();
+    fn juntar(v: &Value, partes: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => m.values().for_each(|x| juntar(x, partes)),
+            Value::Array(a) => a.iter().for_each(|x| juntar(x, partes)),
+            // Um texto que é outro JSON (a SEFIN manda a cadeia do certificado assim).
+            Value::String(s)
+                if matches!(aparar(s).chars().next(), Some('{' | '['))
+                    && serde_json::from_str::<Value>(aparar(s)).is_ok_and(|x| x.is_object() || x.is_array()) =>
+            {
+                if let Ok(x) = serde_json::from_str::<Value>(aparar(s)) {
+                    juntar(&x, partes);
+                }
+            }
+            outro => {
+                let s = texto_py(outro).split_whitespace().collect::<Vec<_>>().join(" ");
+                if !s.is_empty() && !partes.contains(&s) {
+                    partes.push(s);
+                }
+            }
+        }
+    }
+    match serde_json::from_str::<Value>(t) {
+        Ok(v) if v.is_object() || v.is_array() => juntar(&v, &mut partes),
+        _ => {
+            let limpo: String = t
+                .replace("\\r", " ")
+                .replace("\\n", " ")
+                .chars()
+                .filter(|c| !matches!(c, '\\' | '{' | '}' | '[' | ']' | '"'))
+                .collect();
+            partes.push(limpo.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    let junto = partes.join("; ");
+    if junto.chars().count() > 300 {
+        format!("{}…", junto.chars().take(300).collect::<String>().trim_end())
+    } else {
+        junto
+    }
+}
+
+fn revogacao_nao_conferida(complemento: &str) -> bool {
+    let t = complemento.to_lowercase();
+    t.contains("revocationstatusunknown") || t.contains("unable to check revocation")
+}
+
+fn resumo_cru(corpo: &Value) -> String {
     let s = match corpo {
         Value::Object(_) | Value::Array(_) => jsonpy::dumps(corpo, jsonpy::Formato::UTF8),
         outro => texto_py(outro),
@@ -1432,13 +1537,7 @@ pub fn emitir(
 pub(crate) fn validar_leiaute_transmissao(codigo: &str, ambiente: &str) -> Res<()> {
     // Nota que só existe no leiaute novo, num ambiente em que a SEFIN ainda não o aceita: nada é
     // numerado, assinado nem enviado.
-    if crate::leiaute::e_condominio(codigo) {
-        return Err(Erro::valor(
-            "Operações condominiais (99.05) entram no release 3 da NT 009, previsto para 07/12/2026, e ainda não foram liberadas para envio. O cadastro permite prévia, mas não transmissão.",
-        ));
-    }
-    if crate::leiaute::so_no_novo(codigo)
-        && !crate::leiaute::transmissao_liberada(codigo, ambiente)
+    if crate::leiaute::so_no_novo(codigo) && !crate::leiaute::transmissao_liberada(ambiente)
     {
         return Err(Erro::valor(crate::leiaute::recusa(ambiente)));
     }

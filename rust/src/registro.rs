@@ -302,10 +302,7 @@ fn regras_mascara() -> &'static [(Regex, &'static str)] {
             ),
             // CPF formatado: ***.456.789-**
             (r"\b\d{3}\.(\d{3})\.(\d{3})-\d{2}\b", "***.$1.$2-**"),
-            // CNPJ só com números: 12******0001**
-            (r"\b(\d{2})\d{6}(\d{4})\d{2}\b", "$1******$2**"),
-            // CPF (ou celular com DDD) só com números: ***456789**
-            (r"\b\d{3}(\d{6})\d{2}\b", "***$1**"),
+            // CNPJ e CPF só com números: em `mascarar_numeros`.
             // E-mail: j***@dominio.com.br
             (
                 r"\b([A-Za-z0-9])[A-Za-z0-9._%+-]*@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})\b",
@@ -327,7 +324,48 @@ pub fn mascarar(texto: &str) -> String {
             out = Cow::Owned(rx.replace_all(&out, *troca).into_owned());
         }
     }
+    if let Cow::Owned(trocado) = mascarar_numeros(&out) {
+        out = Cow::Owned(trocado);
+    }
     out.into_owned()
+}
+
+/// CNPJ (14 dígitos: 12******0001**) e CPF ou celular com DDD (11: ***456789**) escritos só com
+/// números. Cada trecho de letras e números é olhado inteiro: o que está colado em letras ou em
+/// mais números (chave de acesso, id da DPS) fica. O `_` separa, como qualquer outro sinal: com
+/// o `\b` de antes, o CNPJ no nome de um arquivo (`nfse_12345678000190_2026….zip`) saía inteiro.
+fn mascarar_numeros(texto: &str) -> Cow<'_, str> {
+    static LONGO: OnceLock<Regex> = OnceLock::new();
+    static TRECHO: OnceLock<Regex> = OnceLock::new();
+    // A maior parte das linhas não tem 11 dígitos seguidos: nada a fazer.
+    if !LONGO.get_or_init(|| Regex::new(r"\d{11}").expect("regex da máscara")).is_match(texto) {
+        return Cow::Borrowed(texto);
+    }
+    let trecho = TRECHO.get_or_init(|| Regex::new(r"[0-9A-Za-z]+").expect("regex da máscara"));
+    let mut saida = String::with_capacity(texto.len());
+    let mut ultimo = 0;
+    for m in trecho.find_iter(texto) {
+        let t = m.as_str();
+        let troca = if !t.bytes().all(|b| b.is_ascii_digit()) {
+            None
+        } else if t.len() == 14 {
+            Some(format!("{}******{}**", &t[..2], &t[8..12]))
+        } else if t.len() == 11 {
+            Some(format!("***{}**", &t[3..9]))
+        } else {
+            None
+        };
+        if let Some(troca) = troca {
+            saida.push_str(&texto[ultimo..m.start()]);
+            saida.push_str(&troca);
+            ultimo = m.end();
+        }
+    }
+    if ultimo == 0 {
+        return Cow::Borrowed(texto);
+    }
+    saida.push_str(&texto[ultimo..]);
+    Cow::Owned(saida)
 }
 
 // ------------------------------------------------------------------------------------------- //
@@ -872,6 +910,20 @@ mod testes {
         assert_eq!(mascarar(dps), dps);
         // Código IBGE e números curtos também.
         assert_eq!(mascarar("município 3550308, nota 123"), "município 3550308, nota 123");
+        // O `_` separa: nome de arquivo com o CNPJ (até a 1.1.1.2 saía inteiro no log).
+        assert_eq!(
+            mascarar("em nfse_12345678000190_20261201_20261231.zip"),
+            "em nfse_12******0001**_20261201_20261231.zip"
+        );
+        assert_eq!(mascarar("a_12345678909_b"), "a_***456789**_b");
+        assert_eq!(mascarar("12345678000190"), "12******0001**");
+        assert_eq!(
+            mascarar("12345678000190 e 98765432000110."),
+            "12******0001** e 98******0001**."
+        );
+        // Colado em letras continua como está (id da DPS, hash).
+        assert_eq!(mascarar("x12345678000190"), "x12345678000190");
+        assert_eq!(mascarar(&format!("chave={chave}.xml")), format!("chave={chave}.xml"));
     }
 
     #[test]

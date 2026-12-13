@@ -108,6 +108,24 @@ pub fn lower_email(valor: &str) -> String {
     aparar(valor).to_lowercase()
 }
 
+/// Número do endereço: "sn", "s/n", "S.N.", "s/nº", "sem número"… viram "S/N", a forma que a
+/// NFS-e usa para endereço sem número. Qualquer outro valor volta como veio, sem os espaços das
+/// pontas.
+pub fn numero_endereco(valor: &str) -> String {
+    let valor = aparar(valor);
+    if sem_numero(valor) { "S/N".to_owned() } else { valor.to_owned() }
+}
+
+/// Compara só letras e algarismos, em maiúsculas e sem º/ª: "s/nº" → "SN", "sem nº" → "SEMN".
+fn sem_numero(valor: &str) -> bool {
+    let compacto: String = valor
+        .chars()
+        .filter(|c| c.is_alphanumeric() && !matches!(c, 'º' | 'ª'))
+        .flat_map(char::to_uppercase)
+        .collect();
+    matches!(compacto.as_str(), "SN" | "SEMN" | "SEMNUM" | "SEMNUMERO" | "SEMNÚMERO")
+}
+
 // ------------------------------------------------------------------------------- //
 // Descrição do serviço (xDescServ): o que pode ir para a NFS-e
 // ------------------------------------------------------------------------------- //
@@ -467,4 +485,21 @@ pub fn tamanho_arquivo(bytes: u64) -> String {
         format!("{valor:.1}")
     };
     format!("{} {}", numero.replace('.', ","), unidades[i])
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn numero_sem_numero_vira_s_barra_n() {
+        for v in ["sn", "SN", "s/n", " S/N ", "s.n.", "S. N.", "s-n", "s/nº", "S/N°", "sem número",
+                  "SEM NUMERO", "sem nº", "Sem num."] {
+            assert_eq!(numero_endereco(v), "S/N", "{v:?}");
+        }
+        for (v, esperado) in [("123", "123"), (" 45A ", "45A"), ("", ""), ("KM 12", "KM 12"),
+                              ("SN 12", "SN 12"), ("snc", "snc")] {
+            assert_eq!(numero_endereco(v), esperado, "{v:?}");
+        }
+    }
 }

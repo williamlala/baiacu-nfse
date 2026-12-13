@@ -169,7 +169,7 @@ class ClientesState extends State<TelaClientes>
           chamar<List>('cadastro.contatos_tomadores', escopo),
           chamar<List>('cadastro.ultimas_nfse_clientes', escopo),
           chamar<List>('cadastro.list_tomadores', escopo),
-        ).wait;
+        ).wait.semEmbrulho;
         if (!atual()) return;
         _gruposCache = dados.$1.cast<String>().toSet();
         final grupos = {

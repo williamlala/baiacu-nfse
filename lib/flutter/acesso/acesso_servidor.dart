@@ -663,14 +663,21 @@ class _AcessoServidorState extends State<AcessoServidor> {
         'concluida',
         tempoUs: tempo.elapsedMicroseconds,
       );
-    } catch (erro) {
+    } catch (bruto, pilha) {
+      // Um `.wait` que falhou embrulha o erro do núcleo: a mensagem dele é a que serve.
+      final erro = desembrulhar(bruto);
       _registrarFalha(rota, tempo, erro);
       if (autenticado && erro is! ErroNucleo) {
+        // A mensagem manda conferir o log: ele precisa dizer o que aconteceu.
+        if (canal case final NucleoServidor nucleo) {
+          await _registrarErroAoAbrir(nucleo, erro, pilha);
+        }
         throw ErroNucleo(
           'FalhaAoAbrirAplicativo',
           'O servidor aceitou o login, mas houve uma falha ao abrir o Baiacu. Confira os logs do cliente.',
         );
       }
+      if (!identical(erro, bruto)) Error.throwWithStackTrace(erro, pilha);
       rethrow;
     } finally {
       if (canal != null && _canal != canal) {
@@ -688,6 +695,24 @@ class _AcessoServidorState extends State<AcessoServidor> {
       }
     }
   });
+
+  /// O erro que impediu o programa de abrir depois do login, no log do servidor (o deste
+  /// computador, no modo cliente). Vai pelo próprio canal: a sessão ainda está aberta.
+  Future<void> _registrarErroAoAbrir(
+    NucleoServidor canal,
+    Object erro,
+    StackTrace pilha,
+  ) async {
+    try {
+      await canal.rpc<Object?>('registro.registrar', {
+        'nome': 'app',
+        'nivel': 'error',
+        'msg': 'Falha ao abrir o Baiacu depois do login: $erro\n$pilha',
+      }).timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // Sem o log, a tela ainda mostra a falha.
+    }
+  }
 
   Future<Map<String, dynamic>> _identidade(ConexaoServidor canal) async {
     final identidade = await canal.chamar<Map<String, dynamic>>('identidade');
@@ -782,7 +807,11 @@ class _AcessoServidorState extends State<AcessoServidor> {
       if (rota != null) {
         _resultados[rota] = (false, 'A conexão com o servidor foi encerrada.');
       }
-      _mensagem = 'Servidor desconectado. Conecte novamente para continuar.';
+      // O motivo vem da conexão (tempo de reconexão esgotado, sessão encerrada no servidor).
+      final motivo = encerrado is NucleoServidor ? encerrado.mensagemDoFim : '';
+      _mensagem = motivo.isNotEmpty
+          ? motivo
+          : 'Servidor desconectado. Conecte novamente para continuar.';
     });
     _acompanharStatus(verificarAgora: false);
     widget.aoPerderSessao?.call();

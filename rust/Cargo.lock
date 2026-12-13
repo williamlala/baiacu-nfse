@@ -160,6 +160,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "baiacu-pasta"
+version = "1.0.0"
+dependencies = [
+ "baiacu-atualizador",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

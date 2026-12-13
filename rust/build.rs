@@ -1,4 +1,8 @@
 fn main() -> std::io::Result<()> {
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        // Núcleo do navegador (WebAssembly): só a parte pura, sem libxml2 nem recursos.
+        return Ok(());
+    }
     println!("cargo:rerun-if-env-changed=BAIACU_LIBXML2_ESTATICA");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         // Server no Linux (Dockerfile.servidor): a libxml2 estática na versão do Windows.

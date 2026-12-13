@@ -2,23 +2,69 @@
 /// progresso, o registro e a leitura em cache da configuração).
 library;
 
+import 'dart:async';
+
 import 'app.dart';
 
+int _geracaoEmail = 0;
+String? _lendoEmailDe;
+
+/// Esquece a config de e-mail em cache (o cartão E-mail foi salvo): a próxima tela relê.
+void esquecerConfigEmail(App app) {
+  _geracaoEmail++;
+  _lendoEmailDe = null;
+  app.emailCfg = null;
+}
+
 /// Config de e-mail do prestador em uso, em cache. Invalidada ao salvar o cartão E-mail e
-/// na troca de prestador.
+/// na troca de prestador. Chamada pelo desenho da Consulta: no Modo Cliente a leitura vai ao
+/// servidor em segundo plano e, até chegar, o e-mail conta como desabilitado; a tela
+/// redesenha quando ela chega.
 Map<String, dynamic> configEmail(App app) {
-  if (app.emailCfg == null || app.emailCfgPrest != app.prestador) {
-    try {
-      app.emailCfg = app.prestador.isEmpty
-          ? <String, dynamic>{}
-          : jaMapa('correio.get_settings', {'prestador': app.prestador});
-    } catch (_) {
-      app.emailCfg =
-          <String, dynamic>{}; // config ilegível: trata como desabilitado
-    }
-    app.emailCfgPrest = app.prestador;
+  final p = app.prestador;
+  if (app.emailCfg != null && app.emailCfgPrest == p) return app.emailCfg!;
+  if (p.isEmpty) return _guardarEmail(app, p, <String, dynamic>{});
+  if (_lendoEmailDe == p) return const <String, dynamic>{};
+  final geracao = _geracaoEmail;
+  FutureOr<Map<String, dynamic>> lido;
+  try {
+    lido = agoraMapa('correio.get_settings', {'prestador': p});
+  } catch (e) {
+    return _falhaEmail(app, p, e);
   }
-  return app.emailCfg!;
+  if (lido is! Future<Map<String, dynamic>>) return _guardarEmail(app, p, lido);
+  _lendoEmailDe = p;
+  lido.then(
+    (cfg) {
+      if (_lendoEmailDe == p) _lendoEmailDe = null;
+      if (geracao != _geracaoEmail || !app.viva || app.prestador != p) return;
+      _guardarEmail(app, p, cfg);
+      app.atualizar();
+    },
+    onError: (Object e) {
+      if (_lendoEmailDe == p) _lendoEmailDe = null;
+      if (geracao != _geracaoEmail || !app.viva || app.prestador != p) return;
+      _falhaEmail(app, p, e); // a tela já mostra o e-mail como desabilitado
+    },
+  );
+  return const <String, dynamic>{};
+}
+
+Map<String, dynamic> _guardarEmail(App app, String p, Map<String, dynamic> cfg) {
+  app.emailCfg = cfg;
+  app.emailCfgPrest = p;
+  return cfg;
+}
+
+Map<String, dynamic> _falhaEmail(App app, String p, Object e) {
+  // Sem conexão com o servidor (Modo Cliente): trata como desabilitado só agora, sem guardar,
+  // para ler de novo quando a conexão voltar.
+  if (e is ErroNucleo &&
+      (e.tipo == 'ServidorReconectando' || e.tipo == 'ServidorDesconectado')) {
+    return <String, dynamic>{};
+  }
+  // config ilegível: trata como desabilitado
+  return _guardarEmail(app, p, <String, dynamic>{});
 }
 
 // A resposta por ambiente da configuração em uso (a Consulta pergunta a cada LINHA).

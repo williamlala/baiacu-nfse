@@ -101,6 +101,29 @@ async fn atender(fluxo: Conexao, motor: Arc<Motor>) -> io::Result<()> {
     }
 }
 
+/// Recusa do servidor, com o tipo que ele deu (por exemplo "SenhaMestraNecessaria"). Na tela
+/// aparece só a mensagem.
+#[derive(Debug)]
+struct Recusa {
+    tipo: String,
+    mensagem: String,
+}
+
+impl std::fmt::Display for Recusa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.mensagem)
+    }
+}
+
+impl std::error::Error for Recusa {}
+
+/// O tipo da recusa do servidor ("" quando o erro não veio dele).
+fn tipo_da_recusa(e: &io::Error) -> &str {
+    e.get_ref()
+        .and_then(|interno| interno.downcast_ref::<Recusa>())
+        .map_or("", |recusa| recusa.tipo.as_str())
+}
+
 struct Painel {
     fluxo: BufReader<UnixStream>,
     login: String,
@@ -129,7 +152,10 @@ impl Painel {
             return Err(io::Error::other("Resposta inválida do servidor."));
         }
         if let Some(erro) = resposta["erro"].as_str() {
-            return Err(io::Error::other(limpo(erro)));
+            return Err(io::Error::other(Recusa {
+                tipo: resposta["tipo"].as_str().unwrap_or_default().to_owned(),
+                mensagem: limpo(erro),
+            }));
         }
         Ok(resposta["ok"].take())
     }
@@ -394,10 +420,13 @@ fn cabecalho(estado: &Value, login: &str) {
         format!("{simbolo} {}", caber(&situacao, l - 2)),
     ];
     if let (Some(porta), Some(web)) = (estado["porta"].as_u64(), estado["painel_web"].as_object()) {
-        let web = if web.get("ativo") == Some(&Value::Bool(true)) {
-            format!("Painel WEB na porta {}", web.get("porta").and_then(Value::as_u64).unwrap_or(8444))
-        } else {
-            "Painel WEB desligado".to_owned()
+        let porta_web = web.get("porta").and_then(Value::as_u64).unwrap_or(8444);
+        let painel = web.get("ativo") == Some(&Value::Bool(true));
+        let web = match (painel, estado["cliente_web"]["ativo"] == true) {
+            (false, false) => "WEB desativada".to_owned(),
+            (true, false) => format!("WEB na porta {porta_web}: Painel Servidor"),
+            (false, true) => format!("WEB na porta {porta_web}: Baiacu Cliente WEB"),
+            (true, true) => format!("WEB na porta {porta_web}: Painel Servidor e Baiacu Cliente WEB"),
         };
         linhas.push(fraco(&caber(&format!("Clientes na porta {porta} · {web}"), l)));
     }
@@ -612,7 +641,7 @@ fn sessao(painel: &mut Painel) -> io::Result<()> {
                 ("Computadores e acesso", texto(&[
                     "Computadores",
                     "Código de acesso dos clientes",
-                    "Portas e Painel WEB",
+                    "Portas e WEB",
                 ])),
                 ("Dados", texto(&[
                     "Database e senha mestra",
@@ -727,7 +756,7 @@ fn versao_e_atualizacao(p: &mut Painel, estado: &Value) -> io::Result<Depois> {
         if r["consultado_em"].is_i64() {
             sucesso("O servidor está na versão mais recente.");
         }
-        explicar("O servidor procura versão nova sozinho a cada 12 horas e avisa aqui e no Painel WEB.");
+        explicar("O servidor procura versão nova sozinho a cada 12 horas e avisa aqui e no Painel Servidor (navegador).");
         return Ok(Depois::Pausa);
     }
     item("Versão disponível", limpo(r["versao"].as_str().unwrap_or_default()));
@@ -801,17 +830,24 @@ fn resumo(p: &mut Painel) -> io::Result<Depois> {
 
     grupo("Conexões");
     item("Porta dos clientes", e["porta"].to_string());
+    item("Código de acesso", "use a opção Código de acesso dos clientes para exibir");
+
+    grupo("WEB");
     let web = &e["painel_web"];
-    item("Painel WEB", if web["ativo"] == true { verde("ativo") } else { fraco("desligado") });
-    item("Endereço do Painel WEB", limpo(&link_web(web)));
-    item("Escuta do Painel WEB", escuta_web(&e));
+    let baiacu = &e["cliente_web"];
+    item("Porta HTTPS", web["porta"].as_u64().unwrap_or(8444).to_string());
+    item("Escuta da porta WEB", escuta_web(&e));
     let proprio = dados.join("painel-web").join("certificado.pem").is_file()
         && dados.join("painel-web").join("chave.pem").is_file();
     item(
-        "Certificado do Painel WEB",
+        "Certificado HTTPS",
         if proprio { "próprio (painel-web/certificado.pem)" } else { "interno do servidor" },
     );
-    item("Código de acesso", "use a opção Código de acesso dos clientes para exibir");
+    item("Painel Servidor", ativado(web));
+    item("Endereço do painel", limpo(&link_web(web)));
+    item("Baiacu Cliente WEB", ativado(baiacu));
+    item("Endereço do Baiacu", limpo(&link_baiacu(web, baiacu)));
+    item("Máximo de conexões", limite_atual(baiacu).to_string());
 
     grupo("Computadores");
     let pcs = e["computadores"].as_array().map_or(&[][..], Vec::as_slice);
@@ -826,6 +862,7 @@ fn resumo(p: &mut Painel) -> io::Result<Depois> {
     item("Bloqueados", contar("bloqueado").to_string());
     let sessoes = e["atividade"]["sessoes"].as_array().map_or(0, Vec::len);
     item("Sessões de operadores", sessoes.to_string());
+    item("Tolerância a quedas", tolerancia(&e["regras"]));
 
     grupo("Emissão e Cofre");
     let r = &e["regras"];
@@ -920,19 +957,29 @@ fn situacao(p: &mut Painel) -> io::Result<Depois> {
 
 fn portas(p: &mut Painel) -> io::Result<Depois> {
     let atual = p.estado()?;
-    titulo("Portas e Painel WEB");
+    titulo("Portas e WEB");
     let web = &atual["painel_web"];
+    let baiacu = &atual["cliente_web"];
     item("Porta dos clientes", atual["porta"].to_string());
     item(
-        "Painel WEB",
-        if web["ativo"] == true {
-            format!("{} em {}", verde("ativo"), limpo(&link_web(web)))
+        "Painel Servidor",
+        if web["ativo"] == true { format!("{} em {}", verde("ativo"), limpo(&link_web(web))) } else { ativado(web) },
+    );
+    item(
+        "Baiacu Cliente WEB",
+        if baiacu["ativo"] == true {
+            format!(
+                "{} em {} · até {} conexões",
+                verde("ativo"),
+                limpo(&link_baiacu(web, baiacu)),
+                limite_atual(baiacu)
+            )
         } else {
-            fraco("desligado")
+            ativado(baiacu)
         },
     );
-    item("Escuta do Painel WEB", escuta_web(&atual));
-    match menu("O que alterar?", &["Porta dos clientes", "Painel WEB"])? {
+    item("Escuta da porta WEB", escuta_web(&atual));
+    match menu("O que alterar?", &["Porta dos clientes", "Painel Servidor", "Baiacu Cliente WEB"])? {
         1 => {
             println!();
             let porta = porta("Nova porta dos clientes")?;
@@ -943,42 +990,131 @@ fn portas(p: &mut Painel) -> io::Result<Depois> {
             p.confirmar("porta", json!({"porta": porta}))?;
         }
         2 => {
-            let ativo = match menu("Painel WEB", &["Ativar ou alterar", "Desativar"])? {
+            let ativo = match menu("Painel Servidor", &["Ativar ou alterar", "Desativar"])? {
                 1 => true,
                 2 => false,
                 _ => return Ok(Depois::Menu),
             };
-            let (endereco, porta) = if ativo {
+            let baiacu_ativo = baiacu["ativo"] == true;
+            let mut endereco = texto_de(web, "endereco", "");
+            let mut porta_web = u16::try_from(web["porta"].as_u64().unwrap_or(8444)).unwrap_or(8444);
+            let mut caminho = texto_de(web, "caminho", config::CAMINHO_PAINEL_PADRAO);
+            // O IP e a porta são da aba WEB inteira: com o Baiacu Cliente WEB ativo, eles continuam
+            // valendo mesmo com o Painel Servidor desativado.
+            if ativo || baiacu_ativo {
                 println!();
-                for linha in quebrar(
-                    "O painel escuta no endereço e na porta informados. Vazio ou localhost: só este computador. Um IPv4 deste computador: só esse endereço. Outro IPv4 (como o IP público de uma VPS) ou um domínio: todas as redes deste computador.",
-                    largura().saturating_sub(2),
-                ) {
-                    println!("  {}", fraco(&linha));
+                explicar("O IP ou domínio e a porta HTTPS valem para o Painel Servidor e para o Baiacu Cliente WEB. Vazio ou localhost: só este computador. Um IPv4 deste computador: só esse endereço. Outro IPv4 (como o IP público de uma VPS) ou um domínio: todas as redes deste computador.");
+                if !ativo {
+                    nota("O Painel Servidor fica desativado; o IP e a porta continuam valendo para o Baiacu Cliente WEB.");
                 }
                 println!();
-                (ler("IPv4 ou domínio (vazio: só este computador)")?.trim().to_owned(), porta("Porta HTTPS")?)
-            } else {
-                (
-                    campo(web, "endereco"),
-                    web["porta"].as_u64().and_then(|p| u16::try_from(p).ok()).unwrap_or(8444),
-                )
-            };
-            if !confirmar("Salvar o Painel WEB e reiniciar o servidor?")? {
+                let pergunta = if endereco.is_empty() {
+                    "IPv4 ou domínio (Enter: só este computador)".to_owned()
+                } else {
+                    format!("IPv4 ou domínio (Enter: {}; localhost: só este computador)", limpo(&endereco))
+                };
+                match ler(&pergunta)?.trim() {
+                    "" => {}
+                    texto => endereco = texto.to_owned(),
+                }
+                match ler(&format!("Porta HTTPS (Enter: {porta_web})"))?.trim() {
+                    "" => {}
+                    texto => {
+                        porta_web = texto
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|p| *p > 0)
+                            .ok_or_else(|| io::Error::other("Informe uma porta HTTPS entre 1 e 65535."))?;
+                    }
+                }
+            }
+            if ativo {
+                explicar("Caminho: o que vem depois do endereço, como /admin/. Só letras minúsculas, números e hífen; / é a raiz. O do Painel Servidor e o do Baiacu Cliente WEB precisam ser diferentes.");
+                match ler(&format!("Caminho do painel (Enter: {})", limpo(&caminho)))?.trim() {
+                    "" => {}
+                    texto => caminho = texto.to_owned(),
+                }
+                conferir_caminho(&caminho, &texto_de(baiacu, "caminho", config::CAMINHO_BAIACU_WEB_PADRAO))?;
+            }
+            if !confirmar("Salvar o Painel Servidor e reiniciar o servidor?")? {
                 return Ok(Depois::Menu);
             }
             p.confirmar(
                 "painel_web",
-                json!({"ativo": ativo, "endereco": endereco, "porta": porta}),
+                json!({"ativo": ativo, "endereco": endereco, "porta": porta_web, "caminho": caminho}),
             )?;
-            if ativo {
+            if ativo || baiacu_ativo {
                 sucesso("Configuração gravada. O servidor está reiniciando.");
                 let (ip, alcance) = web::escuta_do_endereco(&endereco);
-                nota(&format!(
-                    "Painel WEB em {}, escutando em {ip}:{porta} ({alcance}).",
-                    web::link_painel(&endereco, porta)
-                ));
+                let caminho = config::normalizar_caminho(&caminho);
+                if ativo {
+                    nota(&format!(
+                        "Painel Servidor em {}, escutando em {ip}:{porta_web} ({alcance}).",
+                        web::link_painel(&endereco, porta_web, &caminho)
+                    ));
+                }
+                if baiacu_ativo {
+                    nota(&format!(
+                        "Baiacu Cliente WEB em {}.",
+                        web::link_painel(&endereco, porta_web, &texto_de(baiacu, "caminho", config::CAMINHO_BAIACU_WEB_PADRAO))
+                    ));
+                }
                 nota("Confira a escuta em Resumo das configurações: se a porta estiver ocupada, o motivo aparece lá.");
+                return Ok(Depois::Sair);
+            }
+        }
+        3 => {
+            let ativo = match menu("Baiacu Cliente WEB", &["Ativar ou alterar", "Desativar"])? {
+                1 => true,
+                2 => false,
+                _ => return Ok(Depois::Menu),
+            };
+            let mut limite = limite_atual(baiacu);
+            let mut caminho = texto_de(baiacu, "caminho", config::CAMINHO_BAIACU_WEB_PADRAO);
+            if ativo {
+                println!();
+                explicar("O Baiacu Cliente WEB abre o Baiacu pelo navegador, sem instalar nada. Cada navegador entra como mais um computador, com usuário e senha do Baiacu, e usa o IP, a porta e o certificado HTTPS do Painel Servidor.");
+                explicar("Caminho: o que vem depois do endereço, como /baiacu/. Só letras minúsculas, números e hífen; / é a raiz. O do Painel Servidor e o do Baiacu Cliente WEB precisam ser diferentes.");
+                println!();
+                match ler(&format!("Caminho do Baiacu (Enter: {})", limpo(&caminho)))?.trim() {
+                    "" => {}
+                    texto => caminho = texto.to_owned(),
+                }
+                conferir_caminho(&caminho, &texto_de(web, "caminho", config::CAMINHO_PAINEL_PADRAO))?;
+                match ler(&format!(
+                    "Máximo de conexões, de 1 a {} (Enter: {limite})",
+                    config::LIMITE_WEB_MAXIMO
+                ))?
+                .trim()
+                {
+                    "" => {}
+                    texto => {
+                        limite = texto
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| (1..=config::LIMITE_WEB_MAXIMO).contains(n))
+                            .ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "Informe um máximo de 1 a {} conexões ao mesmo tempo.",
+                                    config::LIMITE_WEB_MAXIMO
+                                ))
+                            })?;
+                    }
+                }
+            }
+            if !confirmar("Salvar o Baiacu Cliente WEB e reiniciar o servidor?")? {
+                return Ok(Depois::Menu);
+            }
+            p.confirmar("cliente_web", json!({"ativo": ativo, "limite": limite, "caminho": caminho}))?;
+            if ativo {
+                sucesso("Configuração gravada. O servidor está reiniciando.");
+                nota(&format!(
+                    "Baiacu Cliente WEB em {}.",
+                    link_caminho(web, &config::normalizar_caminho(&caminho))
+                ));
+                if web["ativo"] != true {
+                    nota("O Painel Servidor continua desativado: só o Baiacu Cliente WEB responde na porta WEB.");
+                }
                 return Ok(Depois::Sair);
             }
         }
@@ -988,23 +1124,67 @@ fn portas(p: &mut Painel) -> io::Result<Depois> {
     Ok(Depois::Sair)
 }
 
-/// O link do painel web configurado (o mesmo endereço e porta em que ele escuta).
-fn link_web(web: &Value) -> String {
-    let porta = u16::try_from(web["porta"].as_u64().unwrap_or(8444)).unwrap_or(8444);
-    web::link_painel(web["endereco"].as_str().unwrap_or_default(), porta)
+/// Confere um caminho da aba WEB antes de pedir a senha (o motor confere de novo ao gravar).
+fn conferir_caminho(caminho: &str, outro: &str) -> io::Result<()> {
+    let caminho = config::normalizar_caminho(caminho);
+    if !config::caminho_valido(&caminho) {
+        return Err(io::Error::other(
+            "Use no caminho só letras minúsculas, números e hífen, como /baiacu/ ou /admin/ (ou / para a raiz).",
+        ));
+    }
+    if caminho == config::normalizar_caminho(outro) {
+        return Err(io::Error::other(
+            "O caminho do Painel Servidor e o do Baiacu Cliente WEB precisam ser diferentes.",
+        ));
+    }
+    Ok(())
 }
 
-/// Onde o painel web escuta de verdade, como o servidor informou (ou por que não conseguiu).
+/// Um texto do estado, ou o padrão quando falta (diferente de `campo`, que mostra "—").
+fn texto_de(v: &Value, chave: &str, padrao: &str) -> String {
+    limpo(v[chave].as_str().unwrap_or(padrao))
+}
+
+/// "ativo" ou "desativado", para os cartões da aba WEB.
+fn ativado(cartao: &Value) -> String {
+    if cartao["ativo"] == true { verde("ativo") } else { fraco("desativado") }
+}
+
+/// O máximo de conexões do Baiacu Cliente WEB.
+fn limite_atual(baiacu: &Value) -> u16 {
+    baiacu["limite"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .unwrap_or(config::LIMITE_WEB_PADRAO)
+}
+
+/// O endereço do Baiacu Cliente WEB: o IP e a porta do Painel Servidor, com o caminho dele.
+fn link_baiacu(web: &Value, baiacu: &Value) -> String {
+    link_caminho(web, baiacu["caminho"].as_str().unwrap_or(config::CAMINHO_BAIACU_WEB_PADRAO))
+}
+
+/// O link do Painel Servidor configurado (o mesmo endereço e porta em que ele escuta).
+fn link_web(web: &Value) -> String {
+    link_caminho(web, web["caminho"].as_str().unwrap_or("/"))
+}
+
+/// Um endereço da porta WEB (o IP e a porta do Painel Servidor), com o caminho dado.
+fn link_caminho(web: &Value, caminho: &str) -> String {
+    let porta = u16::try_from(web["porta"].as_u64().unwrap_or(8444)).unwrap_or(8444);
+    web::link_painel(web["endereco"].as_str().unwrap_or_default(), porta, caminho)
+}
+
+/// Onde a porta WEB escuta de verdade, como o servidor informou (ou por que não conseguiu).
 fn escuta_web(e: &Value) -> String {
     let escuta = &e["painel_web_escuta"];
     if let Some(erro) = escuta["erro"].as_str() {
         vermelho(&limpo(erro))
     } else if let Some(endereco) = escuta["endereco"].as_str() {
         format!("{} ({})", limpo(endereco), limpo(escuta["alcance"].as_str().unwrap_or_default()))
-    } else if e["painel_web"]["ativo"] == true {
+    } else if e["painel_web"]["ativo"] == true || e["cliente_web"]["ativo"] == true {
         fraco("iniciando")
     } else {
-        fraco("não escuta (desligado)")
+        fraco("não escuta (WEB desativada)")
     }
 }
 
@@ -1046,6 +1226,7 @@ fn computadores(p: &mut Painel) -> io::Result<Depois> {
         "Aprovação de novos",
         if estado["aprovar"] == true { "exigida".to_owned() } else { "não exigida".to_owned() },
     );
+    item("Tolerância a quedas", tolerancia(&estado["regras"]));
     match menu(
         "O que fazer?",
         &[
@@ -1053,12 +1234,31 @@ fn computadores(p: &mut Painel) -> io::Result<Depois> {
             "Liberar um computador",
             "Bloquear um computador",
             "Excluir um computador",
+            "Configurar a tolerância a quedas da conexão",
         ],
     )? {
         1 => {
             println!();
             let ativa = perguntar_bool("Exigir aprovação para computadores novos?")?;
             p.confirmar("aprovacao", json!({"ativa": ativa}))?;
+        }
+        5 => {
+            println!();
+            explicar(&format!(
+                "Se a conexão de um computador cair (rede instável, Wi-Fi, VPN), ele reconecta sozinho dentro deste tempo, sem perder o que estava aberto nem o resultado das operações a caminho. Depois dele, o computador volta para a tela de entrada. Reiniciar, pausar ou atualizar o servidor encerra as sessões: os computadores entram de novo. {}",
+                nucleo::servidor_regras::limites_tolerancia()
+            ));
+            let em_minutos = match menu("Informar a tolerância em", &["Segundos", "Minutos"])? {
+                1 => false,
+                2 => true,
+                _ => return Ok(Depois::Menu),
+            };
+            println!();
+            let texto = ler(if em_minutos { "Minutos (como 2 ou 1,5)" } else { "Segundos (como 90)" })?;
+            let segundos = nucleo::servidor_regras::ler_tolerancia(&texto, em_minutos).map_err(io::Error::other)?;
+            p.confirmar("definir_regras", json!({"regras": {"tolerancia_queda": segundos}}))?;
+            sucesso(&format!("Tolerância a quedas: {}.", nucleo::servidor_regras::rotulo_tolerancia(segundos)));
+            return Ok(Depois::Pausa);
         }
         opcao @ (2..=4) => {
             if pcs.is_empty() {
@@ -1097,6 +1297,11 @@ fn codigo_acesso(p: &mut Painel) -> io::Result<Depois> {
         _ => return Ok(Depois::Menu),
     }
     Ok(Depois::Pausa)
+}
+
+/// Tolerância a quedas da conexão gravada nas regras (servidor antigo: sem a regra, 90 s fixos).
+fn tolerancia(regras: &Value) -> String {
+    nucleo::servidor_regras::rotulo_tolerancia(regras["tolerancia_queda"].as_i64().unwrap_or(90))
 }
 
 fn regras(p: &mut Painel) -> io::Result<Depois> {
@@ -1201,11 +1406,24 @@ fn backup(p: &mut Painel) -> io::Result<Depois> {
     if !confirmar("Restaurar as partes escolhidas e reiniciar o servidor?")? {
         return Ok(Depois::Menu);
     }
-    let mestra = segredo("Senha mestra do backup")?;
-    let r = p.com_senha(
-        "restaurar_backup",
-        json!({"partes": partes, "arquivo": arquivo.trim(), "senha_mestra": mestra.as_str()}),
-    )?;
+    // A senha mestra do backup só é pedida para um backup de outro database (outra instalação,
+    // ou anterior a uma troca de senha mestra): o deste database abre com a chave em uso. Como
+    // no Painel Servidor, ela é pedida quando o servidor diz que precisa.
+    let senha = segredo("Senha de nível 4")?;
+    let mut dados = json!({
+        "partes": partes, "arquivo": arquivo.trim(), "senha_mestra": "",
+        "login": p.login, "senha": senha.as_str(),
+    });
+    let r = match p.chamar("restaurar_backup", dados.clone()) {
+        Err(e) if tipo_da_recusa(&e) == "SenhaMestraNecessaria" => {
+            println!();
+            nota(&e.to_string());
+            let mestra = segredo("Senha mestra do backup")?;
+            dados["senha_mestra"] = json!(mestra.as_str());
+            p.chamar("restaurar_backup", dados)?
+        }
+        resultado => resultado?,
+    };
     sucesso("Backup restaurado.");
     aviso(&r);
     Ok(Depois::Sair)

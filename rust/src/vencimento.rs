@@ -2,6 +2,7 @@
 use chrono::{Datelike, NaiveDate};
 
 use crate::erro::{Erro, Res};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{ini::Ini, leiaute, texto};
 
 pub fn calcular(referencia: NaiveDate, dia: u32, meses: u32) -> Res<NaiveDate> {
@@ -26,6 +27,7 @@ pub fn calcular(referencia: NaiveDate, dia: u32, meses: u32) -> Res<NaiveDate> {
 }
 
 /// Aplica somente à config final. As preferências ficam fora do XML e a data segue em ISO.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn aplicar(cfg: &mut Ini) -> Res<()> {
     let codigo = cfg.val("serv.cServ", "cTribNac", "");
     if (!leiaute::e_imovel(&codigo) && !leiaute::e_condominio(&codigo))

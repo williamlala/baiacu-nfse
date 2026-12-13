@@ -24,12 +24,14 @@ void prepararNavegador() {
 }
 
 Future<TransportePainel> abrirTransporte(IniciarProcesso? iniciar) async {
-  final origem = Uri.base;
+  // Relativo ao caminho da página (o `<base href>` que o servidor põe no index.html): o
+  // painel pode estar na raiz ou em /admin/.
+  final base = Uri.parse(web.document.baseURI);
   final uri = Uri(
     scheme: 'wss',
-    host: origem.host,
-    port: origem.port,
-    path: '/ws',
+    host: base.host,
+    port: base.port,
+    path: base.resolve('ws').path,
   );
   final socket = web.WebSocket(uri.toString());
   final abriu = Completer<void>();
@@ -109,21 +111,83 @@ Future<ArquivoPainel?> escolherBackup() {
   return resultado.future;
 }
 
-Future<void> enviarBackup(String url, ArquivoPainel arquivo) async {
+/// Tamanho do backup escolhido (o servidor confere se chegou inteiro).
+int tamanhoDoBackup(ArquivoPainel arquivo) => (arquivo.arquivo as web.File).size;
+
+/// Pedaço de cada envio: uma queda perde no máximo isto, e o envio continua de onde parou.
+const _pedacoEnvio = 8 * 1024 * 1024;
+
+/// Quanto do envio já chegou ao servidor (nulo: não deu para saber agora).
+Future<int?> _recebido(String url) async {
   try {
-    final resposta = await web.window
-        .fetch(
-          url.toJS,
-          web.RequestInit(method: 'POST', body: arquivo.arquivo as web.File),
-        )
-        .toDart;
-    if (resposta.ok) return;
+    final resposta = await web.window.fetch(url.toJS).toDart;
+    if (!resposta.ok) return null;
+    final json = (await resposta.json().toDart).dartify();
+    return json is Map ? (json['recebido'] as num?)?.toInt() : null;
   } on Object {
-    throw const FalhaTransportePainel(
-      'A conexão caiu durante o envio do backup.',
-    );
+    return null;
   }
-  throw const FalhaTransportePainel('O servidor recusou o envio do backup.');
+}
+
+/// Nome, tamanho e data do arquivo escolhido: o mesmo arquivo escolhido de novo dá o mesmo texto.
+String identidadeDoBackup(ArquivoPainel arquivo) {
+  final f = arquivo.arquivo as web.File;
+  return '${f.name}|${f.size}|${f.lastModified}';
+}
+
+/// O backup enviado antes continua inteiro no servidor (não venceu nem foi restaurado)?
+Future<bool> backupInteiroNoServidor(String url, int tamanho) async =>
+    tamanho > 0 && await _recebido(url) == tamanho;
+
+/// Envia o backup aos pedaços (`POST <url>?inicio=N`). Se a conexão cair, pergunta ao servidor
+/// quanto chegou e continua dali: a ficha vale por 30 minutos sem uso, então um envio demorado
+/// não se perde. Desiste depois de 12 falhas seguidas (uns 3 minutos sem conseguir enviar).
+Future<void> enviarBackup(String url, ArquivoPainel arquivo) async {
+  final backup = arquivo.arquivo as web.File;
+  final total = backup.size;
+  var inicio = 0;
+  var falhas = 0;
+  while (inicio < total) {
+    final fim = (inicio + _pedacoEnvio).clamp(0, total);
+    web.Response resposta;
+    try {
+      resposta = await web.window
+          .fetch(
+            '$url?inicio=$inicio'.toJS,
+            web.RequestInit(method: 'POST', body: backup.slice(inicio, fim)),
+          )
+          .toDart;
+    } on Object {
+      if (++falhas > 12) {
+        throw const FalhaTransportePainel(
+          'A conexão caiu durante o envio do backup e não voltou. Tente de novo.',
+        );
+      }
+      await Future<void>.delayed(Duration(seconds: (falhas * 2).clamp(2, 20)));
+      inicio = await _recebido(url) ?? inicio;
+      continue;
+    }
+    if (resposta.ok || resposta.status == 409) {
+      // 200: o pedaço chegou; 409: o servidor já tinha outra parte (continua de onde ele diz).
+      final json = (await resposta.json().toDart).dartify();
+      final recebido = json is Map ? (json['recebido'] as num?)?.toInt() : null;
+      if (recebido == null) {
+        throw const FalhaTransportePainel('O servidor recusou o envio do backup.');
+      }
+      if (resposta.ok) falhas = 0;
+      inicio = recebido;
+      continue;
+    }
+    if (resposta.status == 403 || resposta.status == 404) {
+      throw const FalhaTransportePainel(
+        'O envio do backup venceu (30 minutos sem uso). Escolha o arquivo de novo.',
+      );
+    }
+    if (resposta.status == 413) {
+      throw const FalhaTransportePainel('O backup é grande demais para o envio.');
+    }
+    throw const FalhaTransportePainel('O servidor recusou o envio do backup.');
+  }
 }
 
 void baixarArquivo(String url) {

@@ -1,15 +1,26 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../acesso/canal_servidor.dart';
 import '../kit/flet.dart';
 
 /// Mede o tempo de ida e volta de uma resposta curta na conexão da sessão.
+///
+/// Durante uma queda (aviso de reconexão na tela) mostra "sem resposta" na hora e não mede;
+/// quando a conexão volta, mede de novo sem esperar o próximo intervalo.
 class IndicadorConexaoCliente extends StatefulWidget {
-  const IndicadorConexaoCliente({super.key, required this.canal});
+  const IndicadorConexaoCliente({
+    super.key,
+    required this.canal,
+    this.situacao,
+  });
 
   final ConexaoServidor? canal;
+
+  /// Fase da conexão (queda e volta), a mesma que abre o aviso de reconexão.
+  final ValueListenable<SituacaoConexao>? situacao;
 
   @override
   State<IndicadorConexaoCliente> createState() =>
@@ -22,6 +33,9 @@ class _IndicadorConexaoClienteState extends State<IndicadorConexaoCliente> {
   bool _medindo = false;
   bool _semResposta = false;
   int _geracao = 0;
+  ValueListenable<SituacaoConexao>? _situacao;
+
+  bool get _caiu => _situacao?.value.reconectando ?? false;
 
   @override
   void initState() {
@@ -32,20 +46,31 @@ class _IndicadorConexaoClienteState extends State<IndicadorConexaoCliente> {
   @override
   void didUpdateWidget(IndicadorConexaoCliente antigo) {
     super.didUpdateWidget(antigo);
-    if (antigo.canal != widget.canal) _acompanhar();
+    if (antigo.canal != widget.canal || antigo.situacao != widget.situacao) {
+      _acompanhar();
+    }
   }
 
   void _acompanhar() {
     _timer?.cancel();
+    _situacao?.removeListener(_mudouSituacao);
     final geracao = ++_geracao;
     final canal = widget.canal;
+    _situacao = widget.situacao;
+    _situacao?.addListener(_mudouSituacao);
     _ping = null;
     _medindo = false;
-    _semResposta = canal == null;
+    _semResposta = canal == null || _caiu;
     if (canal == null) return;
-    unawaited(_medir(canal, geracao));
-    _timer = Timer.periodic(const Duration(seconds: 10), (_) {
+    // A primeira medida espera a tela abrir: logo depois de entrar, a resposta curta ia para a
+    // fila atrás de tudo o que a primeira tela pede, e o ping saía vermelho (cerca de 1 s) com
+    // a conexão boa. Até lá aparece "medindo…".
+    _timer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || geracao != _geracao) return;
       unawaited(_medir(canal, geracao));
+      _timer = Timer.periodic(const Duration(seconds: 10), (_) {
+        unawaited(_medir(canal, geracao));
+      });
     });
     unawaited(
       canal.fim.then((_) {
@@ -60,8 +85,23 @@ class _IndicadorConexaoClienteState extends State<IndicadorConexaoCliente> {
     );
   }
 
+  void _mudouSituacao() {
+    final canal = widget.canal;
+    if (!mounted || canal == null) return;
+    if (_caiu) {
+      if (_ping == null && _semResposta) return;
+      setState(() {
+        _ping = null;
+        _semResposta = true;
+      });
+    } else if (_situacao?.value.fase == FaseConexao.conectada) {
+      unawaited(_medir(canal, _geracao));
+    }
+  }
+
   Future<void> _medir(ConexaoServidor canal, int geracao) async {
-    if (_medindo) return;
+    // Na queda o pedido ficaria na fila da reconexão: o aviso já diz que caiu.
+    if (_medindo || _caiu) return;
     _medindo = true;
     final tempo = Stopwatch()..start();
     int? ping;
@@ -85,6 +125,7 @@ class _IndicadorConexaoClienteState extends State<IndicadorConexaoCliente> {
   @override
   void dispose() {
     _timer?.cancel();
+    _situacao?.removeListener(_mudouSituacao);
     super.dispose();
   }
 

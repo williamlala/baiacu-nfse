@@ -1,13 +1,13 @@
 //! Consulta e exportações do sistema, com o mesmo filtro e conteúdo do Python.
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 use rust_xlsxwriter::{Formula, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::cofre::{self, Filtro, Nota};
 use crate::despacho::Avisar;
@@ -1044,21 +1044,161 @@ pub fn exportar_registros_lotes(
     })
 }
 
+/// Anexa `arquivo` ao .zip `destino` (escolhido pelo usuário), como `nome` dentro dele. Sem
+/// `destino`, cria o .zip.
 pub fn zip_anexar(destino: &Path, arquivo: &Path, nome: &str) -> Res<()> {
-    gravar(destino, |tmp| {
-        let mut zf = ZipWriter::new(crate::caminhos::arquivo_usuario(|| std::fs::File::create(tmp))?);
-        if crate::caminhos::arquivo_usuario::<_, std::io::Error>(|| Ok(destino.exists()))? {
-            let mut anterior = ZipArchive::new(crate::caminhos::arquivo_usuario(|| std::fs::File::open(destino))?).map_err(erro_zip)?;
-            for i in 0..anterior.len() {
-                let mut arq = anterior.by_index(i).map_err(erro_zip)?;
-                let nome = arq.name().map(|n| n.to_string()).unwrap_or_default();
-                let mut bytes = Vec::new();
-                arq.read_to_end(&mut bytes)?;
-                anexar(&mut zf, &nome, &bytes)?;
-            }
+    let (zip, origem) = crate::caminhos::arquivo_usuario(|| {
+        let zip = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(destino)?;
+        Ok::<_, std::io::Error>((zip, std::fs::File::open(arquivo)?))
+    })?;
+    anexar_no_lugar(zip, origem, nome)
+}
+
+/// O mesmo que [zip_anexar], em arquivos do próprio processo (o servidor, nas transferências).
+pub fn zip_anexar_no_lugar(destino: &Path, arquivo: &Path, nome: &str) -> Res<()> {
+    let zip = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(destino)?;
+    anexar_no_lugar(zip, std::fs::File::open(arquivo)?, nome)
+}
+
+/// O .zip cresce no fim: o que já está nele não é lido nem reescrito (até a 1.1.1.2, cada
+/// anexo descompactava e recompactava o .zip inteiro). Serve para .zip de qualquer tamanho,
+/// inclusive acima de 4 GB (o diretório sai em ZIP64 quando precisa), e o arquivo anexado é
+/// copiado aos pedaços, sem passar inteiro pela memória.
+fn anexar_no_lugar(zip: std::fs::File, mut origem: std::fs::File, nome: &str) -> Res<()> {
+    let vazio = zip.metadata()?.len() == 0;
+    let mut zf = if vazio { ZipWriter::new(zip) } else { abrir_para_anexar(zip)? };
+    // Um anexo de 4 GB ou mais precisa do cabeçalho ZIP64 no próprio arquivo.
+    let grande = origem.metadata()?.len() >= 0xFFFF_0000;
+    zf.start_file(
+        nome,
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .large_file(grande),
+    )
+    .map_err(erro_zip)?;
+    std::io::copy(&mut origem, &mut zf)?;
+    zf.finish().map_err(erro_zip)?;
+    Ok(())
+}
+
+/// Abre um .zip nosso para anexar. Sem dizer onde ele começa, a biblioteca lê o arquivo inteiro
+/// procurando o diretório (26 s num .zip de 4,4 GB); os nossos começam no byte 0, e ela só lê o
+/// fim. Um .zip com algo antes (feito por outro programa) cai na procura completa.
+fn abrir_para_anexar(zip: std::fs::File) -> Res<ZipWriter<std::fs::File>> {
+    use zip::read::{ArchiveOffset, Config};
+    let no_inicio = Config { archive_offset: ArchiveOffset::Known(0) };
+    if let Ok(zf) = ZipWriter::new_append_with_config(no_inicio, zip.try_clone()?) {
+        return Ok(zf);
+    }
+    ZipWriter::new_append(zip).map_err(erro_zip)
+}
+
+#[cfg(test)]
+mod testes_anexo {
+    use std::io::Read;
+
+    use super::*;
+
+    fn pasta(nome: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("baiacu-anexo-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn conteudo(zip: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut a = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+        (0..a.len())
+            .map(|i| {
+                let mut f = a.by_index(i).unwrap();
+                let mut dados = Vec::new();
+                f.read_to_end(&mut dados).unwrap();
+                (f.name().unwrap().into_owned(), dados)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn anexa_no_fim_sem_reescrever_o_zip() {
+        let p = pasta("fim");
+        let zip = p.join("notas.zip");
+        // Um .zip com duas notas, feito como a exportação faz.
+        let mut zf = ZipWriter::new(std::fs::File::create(&zip).unwrap());
+        anexar(&mut zf, "xml/1.xml", b"<nota>1</nota>").unwrap();
+        anexar(&mut zf, "xml/2.xml", &vec![b'x'; 50_000]).unwrap();
+        zf.finish().unwrap();
+        let antes = std::fs::read(&zip).unwrap();
+        let relatorio = p.join("r.csv");
+        std::fs::write(&relatorio, "a;b\n1;2\n").unwrap();
+        zip_anexar_no_lugar(&zip, &relatorio, "Relatorios/r.csv").unwrap();
+        let depois = std::fs::read(&zip).unwrap();
+        // As notas (até o diretório antigo) ficam onde estavam, byte a byte.
+        let notas = antes.windows(4).position(|j| j == b"PK\x01\x02").unwrap();
+        assert_eq!(depois[..notas], antes[..notas]);
+        // O diretório antigo foi substituído, não deixado no meio do arquivo.
+        assert_eq!(depois.windows(4).filter(|j| *j == b"PK\x05\x06").count(), 1);
+        let lidos = conteudo(&zip);
+        assert_eq!(lidos.len(), 3);
+        assert_eq!(lidos[0], ("xml/1.xml".to_owned(), b"<nota>1</nota>".to_vec()));
+        assert_eq!(lidos[1].1.len(), 50_000);
+        assert_eq!(lidos[2], ("Relatorios/r.csv".to_owned(), b"a;b\n1;2\n".to_vec()));
+        // Sem o .zip (só relatórios), cria.
+        let so = p.join("so.zip");
+        zip_anexar(&so, &relatorio, "Relatorios/r.csv").unwrap();
+        zip_anexar(&so, &relatorio, "Relatorios/r2.csv").unwrap();
+        assert_eq!(conteudo(&so).len(), 2);
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// .zip acima de 4 GB (ZIP64): o Cofre de um ano com DANFSe passa disso, e o servidor junta
+    /// os relatórios no fim dele. Grava uns 4,4 GB: rode à mão, com
+    /// `BAIACU_TESTE_ZIP64=<pasta> cargo test --lib zip_acima_de_4gb -- --ignored`.
+    #[test]
+    #[ignore = "grava uns 4,4 GB"]
+    fn zip_acima_de_4gb_aceita_anexo() {
+        let pasta = std::path::PathBuf::from(std::env::var("BAIACU_TESTE_ZIP64").expect("BAIACU_TESTE_ZIP64"));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let zip = pasta.join("grande.zip");
+        // 70 arquivos de 64 MiB sem compressão (dados que não comprimem): o .zip passa de 4 GB,
+        // os últimos começam depois dos 4 GB e o diretório sai em ZIP64.
+        let mut bloco = vec![0u8; 64 * 1024 * 1024];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for b in bloco.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
         }
-        anexar(&mut zf, nome, &crate::caminhos::arquivo_usuario(|| std::fs::read(arquivo))?)?;
-        zf.finish().map_err(erro_zip)?;
-        Ok(())
-    })
+        let mut zf = ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&zip).unwrap()));
+        let guardado = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..70 {
+            zf.start_file(format!("danfse/{i:03}.pdf"), guardado).unwrap();
+            bloco[0] = i as u8;
+            zf.write_all(&bloco).unwrap();
+        }
+        zf.finish().unwrap();
+        let antes = std::fs::metadata(&zip).unwrap().len();
+        assert!(antes > 4 * 1024 * 1024 * 1024, "{antes}");
+        let relatorio = pasta.join("r.csv");
+        std::fs::write(&relatorio, "NFS-e;Cliente\n1;Exemplo\n").unwrap();
+        let inicio = std::time::Instant::now();
+        zip_anexar_no_lugar(&zip, &relatorio, "Relatorios/r.csv").unwrap();
+        let tempo = inicio.elapsed();
+        let depois = std::fs::metadata(&zip).unwrap().len();
+        println!("anexo em {tempo:?}; {antes} -> {depois} bytes");
+        // Cresce o anexo e o diretório reescrito (com os campos ZIP64), nunca o .zip inteiro,
+        // e não lê o arquivo todo (a procura completa levava 26 s).
+        assert!(depois - antes < 64 * 1024, "o anexo não reescreve o .zip");
+        assert!(tempo < std::time::Duration::from_secs(5), "{tempo:?}");
+        let mut a = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
+        assert_eq!(a.len(), 71);
+        let mut ultimo = a.by_name("danfse/069.pdf").unwrap();
+        let mut dados = Vec::new();
+        ultimo.read_to_end(&mut dados).unwrap();
+        assert_eq!((dados.len(), dados[0]), (64 * 1024 * 1024, 69));
+        drop(ultimo);
+        let mut r = String::new();
+        a.by_name("Relatorios/r.csv").unwrap().read_to_string(&mut r).unwrap();
+        assert_eq!(r, "NFS-e;Cliente\n1;Exemplo\n");
+    }
 }

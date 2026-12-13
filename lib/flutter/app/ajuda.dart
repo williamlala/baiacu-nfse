@@ -22,7 +22,9 @@ void abrirAjuda(App app) {
   }
   final d = Dialogo(
     largura: 620,
-    titulo: (context) => const Tx('Ajuda', idLayout: 'Texto.ajuda.ajuda'),
+    // Letra.titulo, como o título das outras janelas (textoTitulo); sem ela saía no tamanho do corpo.
+    titulo: (context) =>
+        const Tx('Ajuda', tam: Letra.titulo, idLayout: 'Texto.ajuda.ajuda'),
     conteudo: (context) => _conteudo(context, app, info),
     acoes: (context) => [
       Botao(

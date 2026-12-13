@@ -34,6 +34,19 @@ fn achar<'a, 'i>(n: No<'a, 'i>, tag: &str) -> No<'a, 'i> {
     })
 }
 
+fn filhos<'a, 'i>(n: No<'a, 'i>, tag: &str) -> Vec<Node<'a, 'i>> {
+    n.map(|n| {
+        n.children()
+            .filter(|e| {
+                e.is_element()
+                    && e.tag_name().name() == tag
+                    && e.tag_name().namespace() == Some(NS)
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 fn t(n: No<'_, '_>, tag: &str) -> String {
     achar(n, tag)
         .and_then(|e| e.text())
@@ -112,6 +125,45 @@ fn soma(xs: &[&str]) -> String {
                 .sum::<f64>()
                 .to_string(),
         )
+    }
+}
+
+/// Soma mostrada sem o sinal (NT 008 v1.03: os ajustes da base do IBS/CBS podem dar negativo por
+/// causa do comércio exterior, mas o DANFSe mostra o valor sem sinal).
+fn soma_sem_sinal(xs: &[&str]) -> String {
+    if xs.iter().all(|x| x.is_empty()) {
+        "-".into()
+    } else {
+        moeda(
+            &xs.iter()
+                .map(|x| x.parse::<f64>().unwrap_or(0.0))
+                .sum::<f64>()
+                .abs()
+                .to_string(),
+        )
+    }
+}
+
+/// Endereço de imóvel como a NT pede: "logradouro, número, complemento, bairro, CEP nn.nnn-nnn".
+fn endereco_com_cep(n: No<'_, '_>) -> String {
+    let mut partes: Vec<String> = [t(n, "xLgr"), t(n, "nro"), t(n, "xCpl"), t(n, "xBairro")]
+        .into_iter()
+        .filter(|x| !x.trim().is_empty())
+        .collect();
+    let c = t(n, "CEP");
+    if !c.is_empty() {
+        partes.push(format!("CEP {}", cep(&c)));
+    }
+    partes.join(", ")
+}
+
+/// Unidades do imóvel: no leiaute 1.02 cada uma é um gUnidImob; nos anteriores o próprio grupo.
+fn unidades<'a, 'i>(imovel: No<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    let u = filhos(imovel, "gUnidImob");
+    if u.is_empty() {
+        imovel.into_iter().collect()
+    } else {
+        u
     }
 }
 
@@ -303,6 +355,9 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
     let (dt_nfse, hr_nfse) = data(&t(inf, "dhProc"));
     let (dt_dps, hr_dps) = data(&t(dps, "dhEmi"));
     let nacional = t(serv, "cTribNac");
+    // NT 008 v1.03, item 3: as operações que só existem no leiaute novo (99.02 a 99.05) usam o
+    // DANFSe Especial, sem ISSQN.
+    let especial = crate::leiaute::so_no_novo(&nacional);
     let nacional_format = if nacional.len() >= 6 {
         format!("{}.{}.{}", &nacional[..2], &nacional[2..4], &nacional[4..])
     } else {
@@ -354,16 +409,19 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
             "name":ou(&reticencias(um(&[&t(prest,"xNome"),&t(fb,"xNome")]),77)),"email":ou(um(&[&t(prest,"email"),&t(fb,"email")])),
             "address":ou(&reticencias(&endereco(end),77)),"city":juntos(&[&mun,&estado]),"ibge_cep":ibge_cep,
             "simples":reticencias(&dominio("SIMPLES_OP",&t(reg,"opSimpNac"),"-"),37),"tax_regim":ou(&reticencias(&dominio("REG_AP_TRIB_SN",&t(reg,"regApTribSN"),""),77)),
+            "reg_ibscbs":ou(&reticencias(&dominio("REG_AP_IBSCBS_SN",&t(reg,"regApIBSCBSSN"),&t(reg,"regApIBSCBSSN")),37)),
         },
         "service":{"tax_code":juntos(&[&nacional_format,&t(serv,"cTribMun")]),"nbs":ou(&nbs_format),
             "place_of_provision":juntos(&[&t(inf,"xLocPrestacao"),uf(&t(serv,"cLocPrestacao")),um(&[&t(serv,"cPaisPrestacao"),"BR"])]),
-            "tax_code_description":reticencias(um(&[&t(inf,"xTribMun"),&t(inf,"xTribNac")]),167),"description":ou(&reticencias(&t(serv,"xDescServ"),1297))},
+            "tax_code_description":reticencias(um(&[&t(inf,"xTribMun"),&t(inf,"xTribNac")]),167),"description":ou(&reticencias(&t(serv,"xDescServ"),1297)),
+            "nac_code":ou(&nacional_format),"nac_desc":ou(&reticencias(&t(inf,"xTribNac"),77)),"nbs_desc":ou(&reticencias(&t(inf,"xNBS"),77)),
+            "atv_sn":reticencias(&dominio("C_ATV_SN",&t(serv,"cAtvSN"),&t(serv,"cAtvSN")),167)},
         "municipal_taxes":{
             "suppressed":tribmun.is_none(),"issqn_tax":dominio("TRIB_ISSQN",&t(dps,"tribISSQN"),"-"),
             "city":juntos(&[&t(inf,"xLocIncid"),uf(&t(inf,"cLocIncid")),um(&[&t(dps,"cPaisResult"),"BR"])]),
             "special_tax_regim":dominio("REG_ESP_TRIB",&t(reg,"regEspTrib"),"-"),"immunity_type":ou(&reticencias(&dominio("TP_IMUNIDADE",&t(dps,"tpImunidade"),&t(dps,"tpImunidade")),37)),
             "suspension_issqn":"-","suspension_number":"-","municipal_benefit":reticencias(&beneficio,37),"municipal_benefit_math":moeda(um(&[&t(val,"vCalcBM"),&v_red])),
-            "deduct_reduc_amount":if filho(infd,"finNFSe").is_some() {soma(&[&ded,&ded_calculada])} else {soma(&[ded_anterior,&ree])},"discount_unconditioned":"-","calculation_basis":moeda(&t(val,"vBC")),"aliq_applied":percentual(&t(val,"pAliqAplic")),
+            "deduct_reduc_amount":soma(&[ded_anterior,&ree]),"discount_unconditioned":"-","calculation_basis":moeda(&t(val,"vBC")),"aliq_applied":percentual(&t(val,"pAliqAplic")),
             "issqn_retention":dominio("TP_RET_ISSQN",&t(dps,"tpRetISSQN"),"-"),"issqn_cleared":moeda(&iss)},
         "total_value":{"service_amount":moeda(&vserv),"discount_conditioned":"-","discount_unconditioned":"-","total_retentions":moeda(&t(val,"vTotalRet")),"net_value":moeda(&t(val,"vLiq")),"total_ibscbs":"-","net_value_ibscbs":"-"},
         "taker":pessoa(achar(dps,"toma"),true),"intermed":pessoa(achar(dps,"interm"),true),"dest":pessoa(filho(infd,"dest").or(achar(ibsd,"dest")),false),
@@ -385,8 +443,17 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
     let fed = achar(dps, "tribFed");
     let pis = t(fed, "vPis");
     let cofins = t(fed, "vCofins");
-    dados["federal_taxes"] = json!({"irrf":moeda(&t(fed,"vRetIRRF")),"previdenciary_contribution":moeda(&t(fed,"vRetCP")),"social_contribution":moeda(&t(fed,"vRetCSLL")),
-        "social_description":reticencias(&dominio("TP_RET_PIS_COFINS",&t(fed,"tpRetPisCofins"),"-"),35),"pis_debit":moeda(&pis),"cofins_debit":moeda(&cofins),
+    let csll = t(fed, "vRetCSLL");
+    // NT 008 v1.03: com PIS/COFINS retidos (tpRetPisCofins = 1), as contribuições retidas somam
+    // CSLL, PIS e COFINS, e o débito de apuração própria fica zerado.
+    let retido = t(fed, "tpRetPisCofins") == "1";
+    let (retidas, pis_debito, cofins_debito) = if retido {
+        (soma(&[&csll, &pis, &cofins]), moeda("0"), moeda("0"))
+    } else {
+        (moeda(&csll), moeda(&pis), moeda(&cofins))
+    };
+    dados["federal_taxes"] = json!({"irrf":moeda(&t(fed,"vRetIRRF")),"previdenciary_contribution":moeda(&t(fed,"vRetCP")),"social_contribution":retidas,
+        "social_description":reticencias(&dominio("TP_RET_PIS_COFINS",&t(fed,"tpRetPisCofins"),"-"),35),"pis_debit":pis_debito,"cofins_debit":cofins_debito,
         "show_pis_cofins":um(&[&compet.chars().take(4).collect::<String>(),"0000"]) <= "2026"});
     let iv = filho(ibsn, "valores");
     let iuf = achar(iv, "uf");
@@ -397,52 +464,192 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
     let ibst = t(tot, "vIBSTot");
     let cbs = t(tot, "vCBS");
     dados["total_value"]["total_ibscbs"] = json!(soma(&[&ibst, &cbs]));
-    dados["total_value"]["net_value_ibscbs"] = json!(moeda(&t(tot, "vTotNF")));
+    // Sem o grupo IBSCBS na DPS, o "Valor Líquido + IBS/CBS" é o próprio vLiq (NT 008 v1.03).
+    dados["total_value"]["net_value_ibscbs"] = json!(if ibsd.is_none() {
+        moeda(&t(val, "vLiq"))
+    } else {
+        moeda(&t(tot, "vTotNF"))
+    });
     let reds = [
         t(iuf, "pRedAliqUF"),
         t(imun, "pRedAliqMun"),
         t(ifed, "pRedAliqCBS"),
     ];
     let aliqs = [t(iuf, "pIBSUF"), t(imun, "pIBSMun")];
+    // Ajustes da base do IBS/CBS (NT 008 v1.03). Padrão: desconto incondicionado + reembolsos +
+    // ISSQN + PIS + COFINS + ajuste do comércio exterior. Especial: no lugar do ISSQN entram as
+    // parcelas fora da base da locação de imóveis.
+    let comext = t(achar(dps, "vAjusteBC"), "vAjusteBCIBSCBSComExt");
+    let ajustes_ibscbs = if especial {
+        soma_sem_sinal(&[&inc, &ree, &ajuste_imovel, &pis, &cofins, &comext])
+    } else {
+        soma_sem_sinal(&[&inc, &ree, &iss, &pis, &cofins, &comext])
+    };
     dados["ibscbs"] = json!({"cst_cclasstrib":juntos(&[&t(ibsd,"CST"),&t(ibsd,"cClassTrib")]),"ind_op":juntos(&[&t(ibsd,"cIndOp"),&loc,&t(ibsn,"xLocalidadeIncid"),uf(&loc)]),
-        "exclusions":soma(&[&inc,&ree,&ajuste_imovel,&iss,&pis,&cofins]),"bc_after":moeda(&t(iv,"vBC")),
+        "exclusions":ajustes_ibscbs,"bc_after":moeda(&t(iv,"vBC")),
         "red_aliq":if reds.iter().all(String::is_empty) {"-".into()} else {juntos(&[&percentual(&reds[0]),&percentual(&reds[1]),&percentual(&reds[2])])},
         "aliq_ibs":if aliqs.iter().all(String::is_empty) {"-".into()} else {juntos(&[&percentual(&aliqs[0]),&percentual(&aliqs[1])])},
         "aliq_efet_mun":percentual(&t(imun,"pAliqEfetMun")),"v_ibs_mun":moeda(&t(tot,"vIBSMun")),"aliq_efet_uf":percentual(&t(iuf,"pAliqEfetUF")),"v_ibs_uf":moeda(&t(tot,"vIBSUF")),
         "v_ibs_tot":moeda(&ibst),"aliq_cbs":percentual(&t(ifed,"pCBS")),"aliq_efet_cbs":percentual(&t(ifed,"pAliqEfetCBS")),"v_cbs":moeda(&cbs)});
+    // Destinatário sem grupo próprio: indDest = 0 diz que é o próprio tomador/adquirente.
+    let ind_dest = t(infd, "indDest");
+    dados["dest_empty"] = json!(if dados["taker"].is_null() || ind_dest == "1" {
+        "TXT_DEST_NOT_IDENTIFIED"
+    } else {
+        "TXT_DEST_IS_TAKER"
+    });
+    dados["especial"] = json!(especial);
+
+    // Bloco "Simples Nacional": só para optantes (opSimpNac 2, 3 ou 4). A linha das alíquotas
+    // e valores apurados sai quando o XML traz algum deles.
+    let sn = achar(tot, "gTribSN");
+    let sn_valores = [
+        t(sn, "pIBSSN"),
+        t(sn, "vIBSSN"),
+        t(sn, "pCBSSN"),
+        t(sn, "vCBSSN"),
+    ];
+    dados["simples_nacional"] = json!({
+        "suppressed": !matches!(t(reg, "opSimpNac").as_str(), "2" | "3" | "4"),
+        "receita": moeda(&t(iv, "vReceitaBrutaSN")),
+        "p_ibs": percentual(&sn_valores[0]), "v_ibs": moeda(&sn_valores[1]),
+        "p_cbs": percentual(&sn_valores[2]), "v_cbs": moeda(&sn_valores[3]),
+        "linha2": sn_valores.iter().any(|v| !v.is_empty()),
+    });
+
+    // Blocos do DANFSe Especial: imóveis, bens móveis e condomínios.
+    let imovel = filho(ibsd, "imovel");
+    dados["imovel"] = if imovel.is_some() {
+        let cmun_imovel = t(imovel, "cMun");
+        let (nome_imovel, uf_imovel) = municipio(&cmun_imovel);
+        let locacao = filho(imovel, "gLocacao");
+        let (venc, _) = data(&t(locacao, "dVencOrig"));
+        let linhas: Vec<Value> = filhos(imovel, "gUnidImob")
+            .into_iter()
+            .map(|u| {
+                let cib = t(Some(u), "cCIB");
+                let onde = if cib.is_empty() {
+                    endereco_com_cep(filho(Some(u), "end"))
+                } else {
+                    cib
+                };
+                json!([ou(&reticencias(&onde, 77)), ou(&t(Some(u), "inscImobFisc"))])
+            })
+            .collect();
+        json!({
+            "city": juntos(&[&cmun_imovel, nome_imovel, um(&[uf_imovel, uf(&cmun_imovel)])]),
+            "venc": ou(&venc),
+            "locacao": locacao.is_some(),
+            "copropriedade": percentual(&t(locacao, "pCopropriedade")),
+            "v_tot_oper": moeda(&t(locacao, "vTotOper")),
+            "v_desc_incond_tot": moeda(&t(locacao, "vDescIncondTot")),
+            "v_desc_cond_tot": moeda(&t(locacao, "vDescCondTot")),
+            "unidades": linhas,
+        })
+    } else {
+        Value::Null
+    };
+    dados["bens"] = Value::Array(
+        filhos(ibsd, "bensMoveis")
+            .into_iter()
+            .map(|b| {
+                let ncm = crate::texto::only_digits(&t(Some(b), "cNCMBemMovel"));
+                let ncm = if ncm.len() == 8 {
+                    format!("{}.{}.{}", &ncm[..4], &ncm[4..6], &ncm[6..])
+                } else {
+                    ncm
+                };
+                json!([
+                    ou(&ncm),
+                    ou(&reticencias(&t(Some(b), "xNCMBemMovel"), 77)),
+                    ou(&t(Some(b), "qtdNCMBemMovel"))
+                ])
+            })
+            .collect(),
+    );
+    let condominios = filho(ibsd, "condominios");
+    dados["condominio"] = if condominios.is_some() {
+        let (venc, _) = data(&t(condominios, "dVencOrig"));
+        let cobrancas: Vec<Value> = filhos(condominios, "gCobranca")
+            .into_iter()
+            .map(|c| {
+                let tipo = t(Some(c), "tpCobranca");
+                json!([
+                    ou(&dominio("TP_COBRANCA", &tipo, &tipo)),
+                    ou(&reticencias(&t(Some(c), "xTpCobranca"), 77)),
+                    moeda(&t(Some(c), "vCobranca"))
+                ])
+            })
+            .collect();
+        let descontos: Vec<Value> = filhos(condominios, "gDesconto")
+            .into_iter()
+            .map(|d| {
+                let tipo = t(Some(d), "tpDesconto");
+                json!([
+                    ou(&dominio("TP_DESCONTO", &tipo, &tipo)),
+                    ou(&reticencias(&t(Some(d), "xTpDesconto"), 77)),
+                    moeda(&t(Some(d), "vDesconto"))
+                ])
+            })
+            .collect();
+        json!({"venc": ou(&venc), "cobrancas": cobrancas, "descontos": descontos})
+    } else {
+        Value::Null
+    };
+
+    // Informações complementares, na ordem da NT 008 v1.03. Só o texto do contribuinte (xInfComp)
+    // é abreviado para caber; os demais aparecem inteiros.
     let info = achar(serv, "infoCompl");
-    let mut segmentos = Vec::new();
-    for (rotulo, valor) in [
-        ("Inf. Cont.:", t(info, "xInfComp")),
+    let itens_pedido = info
+        .map(|n| {
+            n.descendants()
+                .filter(|n| {
+                    n.is_element()
+                        && n.tag_name().name() == "xItemPed"
+                        && n.tag_name().namespace() == Some(NS)
+                })
+                .filter_map(|n| n.text())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    let mut itens: Vec<(&str, String)> = vec![
         ("NFS-e Subst.:", t(dps, "chSubstda")),
         ("Doc. Ref.:", t(info, "docRef")),
-        ("Cod. Obra:", t(serv, "cObra")),
-        ("Insc. Imob.:", t(ibsd, "inscImobFisc")),
-        ("Cod. Evt.:", t(serv, "idAtvEvt")),
+    ];
+    if !especial {
+        let obra = achar(serv, "obra");
+        let obra_end = filho(obra, "end");
+        itens.extend([
+            ("Inf. Obra - Cód. Obra:", t(obra, "cObra")),
+            ("Inf. Obra - CIB:", t(obra, "cCIB")),
+            ("Inf. Obra - CEP:", t(obra_end, "CEP")),
+            ("Inf. Obra - CEP Ext.:", t(obra_end, "cEndPost")),
+            ("Insc. Imob.:", t(obra, "inscImobFisc")),
+        ]);
+        for u in unidades(achar(ibsd, "imovel")) {
+            itens.extend([
+                ("Inf. Imóvel - CIB:", t(Some(u), "cCIB")),
+                ("Inf. Imóvel - CEP:", t(filho(Some(u), "end"), "CEP")),
+                ("Insc. Imob.:", t(Some(u), "inscImobFisc")),
+            ]);
+        }
+        itens.push(("Cod. Evt.:", t(serv, "idAtvEvt")));
+    }
+    itens.extend([
         ("Doc. Tec.:", t(info, "idDocTec")),
         ("Núm. Ped.:", t(info, "xPed")),
-        (
-            "Item Ped.:",
-            info.map(|n| {
-                n.descendants()
-                    .filter(|n| {
-                        n.is_element()
-                            && n.tag_name().name() == "xItemPed"
-                            && n.tag_name().namespace() == Some(NS)
-                    })
-                    .filter_map(|n| n.text())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .unwrap_or_default(),
-        ),
-        ("Inf. A. T. Mun.:", t(inf, "xOutInf")),
-    ] {
-        if !valor.is_empty() {
-            segmentos.push(format!("{rotulo} {valor}"));
-        }
+        ("Item Ped.:", itens_pedido),
+    ]);
+    if !especial {
+        itens.push(("Inf. A. T. Mun.:", t(inf, "xOutInf")));
     }
+    let segmentos: Vec<String> = itens
+        .into_iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(rotulo, v)| format!("{rotulo} {v}"))
+        .collect();
     let tributo = |valor: &str, pct: &str| {
         if !valor.is_empty() {
             moeda(valor)
@@ -450,7 +657,20 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
             percentual(pct)
         }
     };
-    dados["complementary_info"] = json!({"segments":segmentos,"approx_taxes":format!("Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012: Federais: {} ; Estaduais: {} ; Municipais: {}",
-        tributo(&t(dps,"vTotTribFed"),&t(dps,"pTotTribFed")),tributo(&t(dps,"vTotTribEst"),&t(dps,"pTotTribEst")),tributo(&t(dps,"vTotTribMun"),&t(dps,"pTotTribMun")))});
+    let sn_total = t(dps, "pTotTribSN");
+    let aproximados = if sn_total.is_empty() {
+        format!(
+            "Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012: Federais: {} ; Estaduais: {} ; Municipais: {}",
+            tributo(&t(dps, "vTotTribFed"), &t(dps, "pTotTribFed")),
+            tributo(&t(dps, "vTotTribEst"), &t(dps, "pTotTribEst")),
+            tributo(&t(dps, "vTotTribMun"), &t(dps, "pTotTribMun"))
+        )
+    } else {
+        format!(
+            "Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012: Alíquota no Simples Nacional: {}",
+            percentual(&sn_total)
+        )
+    };
+    dados["complementary_info"] = json!({"inf_cont": t(info, "xInfComp"), "segments": segmentos, "approx_taxes": aproximados});
     Ok(dados)
 }

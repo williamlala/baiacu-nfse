@@ -92,7 +92,6 @@ impl OrdemXsd {
         let versao = match leiaute {
             Leiaute::EmVigor => None,
             Leiaute::Novo => Some(leiaute::versao_do_novo()?),
-            Leiaute::Futuro => Some(leiaute::versao_do_futuro()?),
         };
         let caminho = caminho_do_xsd_de_ordem(versao.as_deref())?;
         let mapa = GUARDADAS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -333,10 +332,6 @@ pub fn montar(cfg: &Ini, ns_nfse: &str) -> Res<Montada> {
         Leiaute::EmVigor => cfg,
         Leiaute::Novo => {
             no_novo = leiaute::para_o_novo(cfg)?;
-            &no_novo
-        }
-        Leiaute::Futuro => {
-            no_novo = leiaute::para_o_futuro(cfg);
             &no_novo
         }
     };

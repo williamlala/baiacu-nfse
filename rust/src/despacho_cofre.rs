@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::cofre::{self, Acompanhar, Filtro, Nota};
 use crate::despacho::{self, Avisar, bytes_b64, inteiro, js, logico, texto, texto_ou};
 use crate::erro::Res;
-use crate::{busca, cadastro};
+use crate::cadastro;
 
 fn nota_js(n: &Nota) -> Value {
     let mut v = serde_json::to_value(n).unwrap_or(Value::Null);
@@ -77,14 +77,6 @@ pub fn executar(metodo: &str, a: &Value, avisar: Avisar) -> Option<Res<Value>> {
                 a.get("parametros").unwrap_or(&Value::Null),
             )
         })(),
-        // ---- busca --------------------------------------------------------------------- //
-        "busca.rotulo" => js(busca::ROTULO),
-        "busca.numero_exato" => js(busca::numero_exato(texto_ou(a, "consulta", ""))),
-        "busca.casa" => js(busca::casa(
-            texto_ou(a, "consulta", ""),
-            texto_ou(a, "texto", ""),
-            texto_ou(a, "chave", ""),
-        )),
 
         // ---- notas ----------------------------------------------------------------------- //
         "cofre.existe" => js(cofre::existe()),

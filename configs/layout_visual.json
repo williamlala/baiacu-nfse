@@ -79,7 +79,7 @@
     "Grupo.emitir.lin.6": {},
     "Grupo.emitir.lin.5": {},
     "TamanhosTributosEmissao.campoDestinatarioEOProprioAdquirente": {
-      "largura": 200.0
+      "largura": 300.0
     },
     "TamanhosTributosEmissao.campoSituacaoTributariaIBSCBSCST": {
       "largura": 250.0
@@ -154,7 +154,7 @@
       "largura": 310.0
     },
     "TamanhosServicosTributos.campoDestinatarioEOProprioAdquirente": {
-      "largura": 240.0
+      "largura": 300.0
     },
     "TamanhosServicosTributos.campoSituacaoTributariaIBSCBSCST": {
       "largura": 620.0

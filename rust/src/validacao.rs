@@ -173,7 +173,6 @@ pub fn caminho_xsd_validacao_do(leiaute: Leiaute) -> Res<PathBuf> {
     let versao = match leiaute {
         Leiaute::EmVigor => None,
         Leiaute::Novo => Some(leiaute::versao_do_novo()?),
-        Leiaute::Futuro => Some(leiaute::versao_do_futuro()?),
     };
     let caminho = caminho_do_esquema_na("schema_validacao_xml", versao.as_deref())?;
     if !caminho.exists() {

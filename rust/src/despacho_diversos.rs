@@ -5,9 +5,6 @@ use crate::despacho::{lista_de_textos, logico, texto, texto_ou};
 use crate::erro::Res;
 use crate::{aparencia, backup, cadastro, consulta, registros};
 
-fn numero(a: &Value, nome: &str, padrao: f64) -> f64 {
-    a.get(nome).and_then(Value::as_f64).unwrap_or(padrao)
-}
 
 pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Option<Res<Value>> {
     Some(match metodo {
@@ -67,40 +64,6 @@ pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Opt
             let (fundo, cartoes) = aparencia::salvar(texto(a, "fundo")?, texto(a, "cartoes")?)?;
             Ok(json!({ "fundo": fundo, "cartoes": cartoes }))
         })(),
-        "aparencia.validar" => (|| Ok(json!(aparencia::validar(texto(a, "cor")?)?)))(),
-        "aparencia.normalizar" => (|| Ok(json!(aparencia::normalizar(texto(a, "cor")?)?)))(),
-        "aparencia.hsv" => (|| {
-            let (h, s, v) = aparencia::hsv(texto(a, "cor")?)?;
-            Ok(json!([h, s, v]))
-        })(),
-        "aparencia.de_hsv" => Ok(json!(aparencia::de_hsv(
-            numero(a, "matiz", 0.0),
-            numero(a, "intensidade", 0.0),
-            numero(a, "claridade", 0.0)
-        ))),
-        "aparencia.escurecer" => (|| {
-            Ok(json!(aparencia::escurecer(
-                texto(a, "cor")?,
-                numero(a, "fator", 1.0)
-            )?))
-        })(),
-        "aparencia.superficies" => {
-            (|| aparencia::superficies(texto(a, "fundo")?, texto(a, "cartoes")?))()
-        }
-        "aparencia.temas" => Ok(json!(
-            aparencia::temas()
-                .into_iter()
-                .map(|(n, f, c)| json!([n, f, c]))
-                .collect::<Vec<_>>()
-        )),
-        "aparencia.limites" => Ok(json!({
-            "nativo": { "fundo": aparencia::NATIVO.0, "cartoes": aparencia::NATIVO.1 },
-            "padrao": { "fundo": aparencia::PADRAO.0, "cartoes": aparencia::PADRAO.1 },
-            "intensidade_max": aparencia::INTENSIDADE_MAX,
-            "claridade_min": aparencia::CLARIDADE_MIN,
-            "controle_intensidade_max": aparencia::CONTROLE_INTENSIDADE_MAX,
-            "controle_claridade_min": aparencia::CONTROLE_CLARIDADE_MIN,
-        })),
 
         // ---- consultas online ----------------------------------------------------------- //
         "consulta.cep" => (|| consulta::consultar_cep(texto(a, "cep")?))(),
@@ -111,15 +74,6 @@ pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Opt
                 .map(|(c, n, u)| json!([c, n, u]))
                 .collect::<Vec<_>>()
         )),
-        "consulta.url_nfse" => Ok(json!(consulta::url_consulta_nfse(texto_ou(
-            a, "ambiente", ""
-        )))),
-        "consulta.url_nfse_completa" => (|| {
-            Ok(json!(consulta::url_consulta_nfse_completa(
-                texto(a, "chave")?,
-                texto_ou(a, "ambiente", "")
-            )))
-        })(),
 
         // ---- registros ------------------------------------------------------------------ //
         "registros.consultar" => Ok(json!(registros::consultar_registros(

@@ -15,9 +15,14 @@ use crate::{
     despacho,
     erro::{Erro, Res},
     permissoes,
+    servidor_transferencias::{self as transferencias, Dono},
 };
 
+/// Teto do arquivo que vai inteiro na resposta: o Modo Cliente até a 1.1.1.1 (que não pede a
+/// ficha) e a DANFSe para ver. Com a ficha, o arquivo não tem teto (ver servidor_transferencias).
 const LIMITE_ARQUIVO: usize = 32 * 1024 * 1024;
+/// Pedaço que o Modo Cliente pede quando não diz o tamanho.
+const PEDACO_PADRAO: usize = 4 * 1024 * 1024;
 
 /// Prestador e ambiente sendo sincronizados agora (por um computador ou pela rodada
 /// automática). Dois pedidos do mesmo par não consultam o ADN ao mesmo tempo.
@@ -63,7 +68,7 @@ fn pares_de(args: &Value, metodo: &str) -> Vec<(String, String)> {
     args["pares"].as_array().map_or_else(Vec::new, |l| l.iter().filter_map(par).collect())
 }
 
-pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) -> Res<Value> {
+pub(crate) fn executar(sessao: u32, dispositivo: &str, pedido: &Value, avisar: despacho::Avisar) -> Res<Value> {
     let metodo = despacho::texto(pedido, "metodo")?;
     let mut args = pedido
         .get("parametros")
@@ -71,6 +76,10 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
         .filter(Value::is_object)
         .ok_or_else(|| Erro::valor("Parâmetros inválidos."))?;
     let operador = permissoes::operador_atual()?;
+    let dono = Dono::Sessao { sessao, dispositivo: dispositivo.to_owned() };
+    if let Some(resposta) = transferencia(metodo, &args, &dono)? {
+        return Ok(json!({"ok": {"valor": resposta}}));
+    }
 
     if metodo == "autorizar_local" {
         let alvo = despacho::texto(&args, "metodo")?;
@@ -186,7 +195,10 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
     }
 
     let entrada = match metodo {
-        "cadastro.create_prestador_com_certificado"
+        // O Baiacu pelo navegador não lê certificados na página: o servidor confere as
+        // identidades do arquivo enviado (o programa do Windows faz isso no próprio computador).
+        "cadastro.inspect_certificate"
+        | "cadastro.create_prestador_com_certificado"
         | "cadastro.import_certificate"
         | "cadastro.import_certificate_procurador" => Some(("caminho", "certificado.pfx")),
         "clientes.previa_importacao" | "clientes.importar_planilha" => {
@@ -229,12 +241,16 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
         conferir_ambiente(&args)?;
     }
 
+    // O computador que sabe buscar o arquivo por ficha (desde a 1.1.1.2) recebe a ficha; os
+    // anteriores recebem o arquivo inteiro na resposta, até LIMITE_ARQUIVO.
+    let por_ficha = destino.is_some() && pedido["transferencia"] == true;
+    if por_ficha {
+        transferencias::conferir_espaco()?;
+    }
     let pasta = if entrada.is_some() || destino.is_some() {
-        Some(
-            tempfile::Builder::new()
-                .prefix("baiacu-arquivo-")
-                .tempdir()?,
-        )
+        let mut modelo = tempfile::Builder::new();
+        modelo.prefix("baiacu-arquivo-");
+        Some(if por_ficha { modelo.tempdir_in(transferencias::pasta())? } else { modelo.tempdir()? })
     } else {
         None
     };
@@ -258,6 +274,10 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
         if let Some(dados) = valor["erro"]["dados"].as_object_mut() {
             dados.remove("log_path");
         }
+        // O disco do servidor encheu no meio da geração: o motivo claro no lugar do erro cru.
+        if por_ficha && let Some(sem_espaco) = transferencias::sem_espaco() {
+            return Ok(despacho::envelope(Err(sem_espaco)));
+        }
         if valor["erro"]["tipo"] == "TransmissionPending"
             && let Some(prestador) = args["prestador"].as_str()
         {
@@ -272,6 +292,11 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
         return Ok(json!({"erro": erro}));
     }
     let valor = &valor["ok"];
+    if por_ficha && let Some(local) = saida.as_ref().filter(|l| l.is_file()) {
+        let nome = nome_sugerido(pedido, destino.unwrap_or("arquivo"));
+        let ficha = transferencias::criar(local, &nome, dono)?;
+        return Ok(json!({"ok": {"valor": valor, "transferencia": ficha.json()}}));
+    }
     let arquivo = if let Some(local) = saida {
         local.is_file().then(|| ler_arquivo(&local)).transpose()?
     } else if metodo == "cofre.gerar_danfse" {
@@ -288,6 +313,71 @@ pub(crate) fn executar(sessao: u32, pedido: &Value, avisar: despacho::Avisar) ->
         valor.clone()
     };
     Ok(json!({"ok": {"valor": valor, "arquivo": arquivo}}))
+}
+
+/// Os pedidos das transferências por ficha (o computador busca o arquivo gerado). Nulo: não é
+/// uma delas.
+fn transferencia(metodo: &str, args: &Value, dono: &Dono) -> Res<Option<Value>> {
+    let ficha = || despacho::texto(args, "ficha");
+    Ok(Some(match metodo {
+        // Um pedaço do arquivo, a partir de `inicio`: o Modo Cliente grava direto no disco e,
+        // depois de uma queda, continua do último byte gravado.
+        "transferencia.ler" => {
+            let inicio = args["inicio"].as_u64().unwrap_or(0);
+            let tamanho = args["tamanho"].as_u64().map_or(PEDACO_PADRAO, |t| t as usize);
+            let (dados, total) = transferencias::ler(ficha()?, dono, inicio, tamanho)?;
+            json!({"dados": STANDARD.encode(dados), "tamanho": total})
+        }
+        "transferencia.fim" => json!(transferencias::encerrar(ficha()?, dono, "concluida")),
+        "transferencia.cancelar" => json!(transferencias::encerrar(ficha()?, dono, "cancelada")),
+        // O Baiacu pelo navegador junta os relatórios ao .zip das notas aqui, num .zip só (a
+        // página não grava no disco do computador). Sem `base`, o .zip começa vazio.
+        "transferencia.juntar" => {
+            let nome = nome_sugerido(args, "exportacao.zip");
+            let base = match args["base"].as_str() {
+                Some(base) => base.to_owned(),
+                None => {
+                    transferencias::conferir_espaco()?;
+                    let vazio = tempfile::Builder::new()
+                        .prefix("baiacu-arquivo-")
+                        .tempfile_in(transferencias::pasta())?
+                        .into_temp_path()
+                        .keep()
+                        .map_err(|e| Erro::from(e.error))?;
+                    transferencias::criar(&vazio, &nome, dono.clone())?.ficha
+                }
+            };
+            let mut atual = None;
+            for anexo in args["anexos"].as_array().map(Vec::as_slice).unwrap_or_default() {
+                let (Some(de), Some(caminho)) = (anexo["ficha"].as_str(), anexo["nome"].as_str()) else {
+                    return Err(Erro::valor("Anexo inválido."));
+                };
+                let arquivo = transferencias::tirar(de, dono)?;
+                atual = Some(transferencias::anexar_ao_zip(&base, dono, &arquivo, caminho)?);
+            }
+            match atual {
+                Some(ficha) => ficha.json(),
+                None => transferencias::descrever(&base, dono)?.json(),
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// O nome com que o arquivo é baixado: o que a tela mandou (só o nome, sem pasta), ou o padrão.
+fn nome_sugerido(pedido: &Value, padrao: &str) -> String {
+    let nome: String = pedido["nome"]
+        .as_str()
+        .unwrap_or_default()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '<' | '>' | ':' | '|' | '?' | '*'))
+        .take(200)
+        .collect();
+    let nome = nome.trim().trim_matches('.');
+    if nome.is_empty() { padrao.to_owned() } else { nome.to_owned() }
 }
 
 /// Com o ambiente fixado no servidor, a emissão só segue no ambiente gravado nele (a tela pode
@@ -357,6 +447,27 @@ fn permitido(metodo: &str) -> bool {
             | "registro.nivel"
             | "registro.sincronizar"
             | "registros.consultar"
+            // Notícias do portal (só www.gov.br/nfse, ver noticias.rs): o Baiacu pelo navegador
+            // não alcança o gov.br (CORS) e pede ao servidor.
+            | "noticias.buscar"
+            | "noticias.ler"
+            // O que o Modo Cliente do Windows faz no próprio computador e o núcleo do navegador
+            // (despacho_local.rs) não tem: valores fixos que a página lê uma vez ao entrar e
+            // conferências feitas no clique. Nenhuma toca o banco de outro operador.
+            | "cadastro.servico_padrao"
+            | "cadastro.prestador_validate"
+            | "cadastro.tomador_validate"
+            | "cadastro.preencher_prestador"
+            | "consulta.municipios"
+            | "emissao.canc_motivos"
+            | "emissao.subst_motivos"
+            | "emissao.subst_campos_imutaveis"
+            | "emissao.subst_overrides"
+            | "ajuda.info"
+            | "doacao.info"
+            | "doacao.apos_emissao"
+            | "usuarios.validar_senha"
+            | "usuarios.validar_credenciais_novas"
             | "backup.nome_sugerido"
             | "backup.tamanhos"
             | "backup.em_andamento"

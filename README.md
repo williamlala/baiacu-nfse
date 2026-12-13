@@ -107,7 +107,8 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 ### 🖥️ Vários computadores com os mesmos dados
 - Com o **Baiacu NFS-e Server**, um computador do escritório guarda os dados de todos, e os outros usam o Baiacu no **Modo Cliente**. Cada pessoa entra com a própria conta, com o nível e as empresas liberadas para ela.
 - O servidor reserva cada número de DPS sem repetir entre os computadores, sincroniza o Cofre uma vez para todos e registra quem fez o quê, em qual computador e em qual empresa.
-- O painel do servidor mostra os computadores conectados e as operações em tempo real, aprova ou bloqueia computadores e reúne o backup, os logs e as atualizações. Ele também abre no navegador, pelo **Painel WEB**.
+- O painel do servidor mostra os computadores conectados e as operações em tempo real, aprova ou bloqueia computadores e reúne o backup, os logs e as atualizações. Ele também abre no navegador, pelo **Painel Servidor** da aba **WEB**.
+- **O Baiacu também abre no navegador**, pelo próprio servidor: as mesmas telas e os mesmos dados, sem instalar nada no computador. Veja [Baiacu Cliente WEB](#baiacu-cliente-web).
 - O servidor roda no Windows, como serviço, ou no Linux, pelo Docker. Veja [como instalar](#servidor).
 
 ![Painel do Baiacu NFS-e Server com computadores conectados e operações em tempo real (dados fictícios)](assets/images/documentacao/servidor-tempo-real.gif)
@@ -196,25 +197,43 @@ Só um Baiacu NFS-e Server pode ficar instalado por computador. Para usar outra 
 
 Na versão instalada, os perfis de conexão ficam protegidos na conta do Windows de cada pessoa. Na versão portátil, eles ficam na pasta do Baiacu.
 
-### Painel WEB
+### WEB
 
-O painel do servidor também abre no navegador. No painel do Windows, abra **Configurações do servidor → Painel WEB**, ative o painel, informe o IPv4 ou o domínio de acesso e escolha a porta HTTPS (a padrão é **8444**). Salvar pede a confirmação de um usuário de nível 4 e reinicia o serviço. Para usar um domínio, configure também o DNS.
+A aba **WEB** das configurações do servidor tem dois cartões, cada um com a sua caixa de ativação e o seu botão de salvar: o **Painel Servidor** (o painel do servidor no navegador) e o **Baiacu Cliente WEB** (o próprio Baiacu no navegador). Os dois usam o mesmo IP, a mesma porta HTTPS e o mesmo certificado, informados no cartão Painel Servidor, e cada um fica num caminho do endereço. Salvar pede a confirmação de um usuário de nível 4 e reinicia o serviço.
 
-O painel escuta de verdade no endereço e na porta informados:
+#### Painel Servidor
 
-| Endereço | Onde o painel escuta |
+O painel do servidor também abre no navegador. No painel do Windows, abra **Configurações do servidor → WEB**, marque **Ativar Painel Servidor**, informe o IPv4 ou o domínio de acesso, a porta HTTPS (a padrão é **8444**) e o caminho do painel (o padrão é `/`, a raiz) e clique em **Salvar Painel Servidor**. Para usar um domínio, configure também o DNS.
+
+A porta WEB escuta de verdade no endereço e na porta informados:
+
+| Endereço | Onde a porta WEB escuta |
 |---|---|
 | vazio ou `localhost` | só no próprio computador do servidor |
 | um IPv4 do computador do servidor | só nesse endereço |
 | outro IPv4 (como o IP público de uma VPS, que chega por NAT) ou um domínio | em todas as redes do computador do servidor |
 
-O painel mostra onde está escutando ou, se não conseguiu, o motivo (por exemplo, a porta em uso por outro programa). Liberar a porta no firewall e no provedor de nuvem fica com quem administra o servidor.
+O cartão mostra onde a porta está escutando ou, se não conseguiu, o motivo (por exemplo, a porta em uso por outro programa). Com o Painel Servidor desativado e o Baiacu Cliente WEB ativo, o IP e a porta continuam valendo para o Baiacu Cliente WEB. Liberar a porta no firewall e no provedor de nuvem fica com quem administra o servidor.
 
-No Windows, a cadeia do certificado e a chave HTTPS ficam em `%ProgramData%\Baiacu NFS-e Server\painel-web\certificado.pem` e `chave.pem`. Sem esses arquivos, o painel usa o certificado interno do servidor, que o navegador não reconhece por padrão.
+O caminho é o que vem depois do endereço, como `/admin/`: só letras minúsculas, números e hífen, ou `/` para a raiz. O caminho do Painel Servidor e o do Baiacu Cliente WEB precisam ser diferentes. Pelo navegador, o caminho do painel não muda (a página sairia do ar): use o painel do Windows ou o terminal do servidor.
+
+No Windows, a cadeia do certificado e a chave HTTPS ficam em `%ProgramData%\Baiacu NFS-e Server\painel-web\certificado.pem` e `chave.pem`. Sem esses arquivos, a aba WEB usa o certificado interno do servidor, que o navegador não reconhece por padrão.
 
 No navegador, o database é escolhido pelo caminho na máquina do servidor, e os backups e os logs são baixados e enviados pelo próprio navegador. A instalação, a parada e a atualização do serviço ficam no painel do Windows. No Linux, elas são feitas pelo Docker.
 
-![Painel WEB do Baiacu NFS-e Server no navegador, com dados fictícios](assets/images/documentacao/servidor-painel-web.gif)
+![Painel Servidor do Baiacu NFS-e Server no navegador, com dados fictícios](assets/images/documentacao/servidor-painel-web.gif)
+
+#### Baiacu Cliente WEB
+
+O próprio Baiacu também abre no navegador, sem instalar nada no computador, com as mesmas telas e os mesmos dados do servidor. Ele usa o IP, a porta e o certificado HTTPS do cartão Painel Servidor.
+
+1. No painel do servidor, abra **Configurações do servidor → WEB**, marque **Ativar Baiacu Cliente WEB**, confira o caminho do Baiacu (o padrão é `/baiacu/`) e o máximo de conexões (o padrão é 20 navegadores ao mesmo tempo, de 1 a 500) e clique em **Salvar Baiacu Cliente WEB**.
+2. No navegador, abra `https://<IP ou domínio da aba WEB>:<porta>/baiacu/`, como `https://192.168.0.10:8444/baiacu/`.
+3. Entre com o usuário e a senha do Baiacu, os mesmos do Modo Cliente.
+
+Cada navegador é uma conexão e entra como mais um computador: aparece em **Computadores** e passa pela aprovação de acesso quando ela está ligada. O certificado digital, o database e a emissão ficam no servidor, como no Modo Cliente. Arquivos escolhidos no navegador (certificado, planilha de clientes, lote) vão para o servidor, e PDF, XML, planilhas e backups são baixados pelo navegador.
+
+No navegador não há atualizador, leitor de PDF próprio nem Área de Trabalho Remota: a página acompanha a versão do servidor, e o PDF da nota abre numa aba nova. Use um navegador atual, como Edge, Chrome ou Firefox.
 
 ### Servidor no Linux, com Docker
 
@@ -237,7 +256,7 @@ O `instalar.sh` confere se o pacote é da arquitetura do servidor, carrega a ima
 
 O contêiner roda com o usuário `10001`. A pasta `dados` guarda a configuração, os certificados internos, o database e os logs.
 
-O contêiner usa a rede do próprio servidor (`network_mode: host`): as portas e o endereço configurados no Baiacu são os reais, sem remapeamento no Compose. Depois da instalação, o Painel WEB escuta só em `127.0.0.1:8444`, e a porta dos computadores (8443) abre quando o database é configurado. Se uma delas estiver ocupada por outro programa, troque-a pelo terminal; o motivo aparece no resumo das configurações. No Docker Desktop (Windows e macOS), ative **Settings › Resources › Network › Enable host networking** e recrie o contêiner com `docker compose up -d --force-recreate`: sem isso, as portas do servidor não aparecem no computador. Depois de reiniciar o Docker Desktop ou o computador, rode `docker compose restart` pelo mesmo motivo.
+O contêiner usa a rede do próprio servidor (`network_mode: host`): as portas e o endereço configurados no Baiacu são os reais, sem remapeamento no Compose. Depois da instalação, o Painel Servidor (aba WEB) escuta só em `127.0.0.1:8444`, e a porta dos computadores (8443) abre quando o database é configurado. Se uma delas estiver ocupada por outro programa, troque-a pelo terminal; o motivo aparece no resumo das configurações. No Docker Desktop (Windows e macOS), ative **Settings › Resources › Network › Enable host networking** e recrie o contêiner com `docker compose up -d --force-recreate`: sem isso, as portas do servidor não aparecem no computador. Depois de reiniciar o Docker Desktop ou o computador, rode `docker compose restart` pelo mesmo motivo.
 
 Para a primeira configuração, use o terminal:
 
@@ -247,11 +266,11 @@ docker compose exec baiacu baiacu-painel
 
 Ou, de outro computador, abra um túnel SSH (`ssh -N -L 8444:127.0.0.1:8444 usuário@servidor`) e use o link com o código de instalação que aparece em `docker compose logs baiacu`. Crie a conta MASTER e guarde a senha mestra exibida no fim. O servidor reinicia e passa a aceitar os computadores.
 
-Para abrir o painel pela rede, informe no terminal, em **Portas e Painel WEB**, o IPv4 ou o domínio de acesso e a porta HTTPS, como na tabela do Painel WEB acima. Para o navegador confiar no HTTPS, coloque a cadeia PEM em `dados/painel-web/certificado.pem` e a chave PEM em `dados/painel-web/chave.pem`, legíveis pelo usuário do contêiner, e reinicie o serviço. O certificado vale para o painel web; os computadores continuam usando o certificado indicado pelo código de acesso.
+Para abrir o painel pela rede, informe no terminal, em **Portas e WEB → Painel Servidor**, o IPv4 ou o domínio de acesso, a porta HTTPS e o caminho, como na tabela da aba WEB acima. O Baiacu Cliente WEB é ativado no mesmo menu, em **Portas e WEB → Baiacu Cliente WEB** (caminho e máximo de conexões). Para o navegador confiar no HTTPS, coloque a cadeia PEM em `dados/painel-web/certificado.pem` e a chave PEM em `dados/painel-web/chave.pem`, legíveis pelo usuário do contêiner, e reinicie o serviço. O certificado vale para a aba WEB (Painel Servidor e Baiacu Cliente WEB); os computadores continuam usando o certificado indicado pelo código de acesso.
 
 Para atualizar, faça um backup e repita os mesmos comandos com o pacote da versão nova, na mesma pasta. A pasta `dados` é mantida, e os computadores precisam conectar de novo.
 
-O servidor procura versão nova no GitHub a cada 12 horas (e quando você pede, em **Versão e atualização** no terminal ou em **Configurações › Servidor › Atualizações** no Painel WEB). Quando encontra, os dois painéis avisam e mostram os comandos que baixam o pacote da sua arquitetura, conferem a impressão digital do catálogo assinado e rodam o `instalar.sh`. O servidor não se atualiza sozinho.
+O servidor procura versão nova no GitHub a cada 12 horas (e quando você pede, em **Versão e atualização** no terminal ou em **Configurações › Servidor › Atualizações** no Painel Servidor). Quando encontra, os dois painéis avisam e mostram os comandos que baixam o pacote da sua arquitetura, conferem a impressão digital do catálogo assinado e rodam o `instalar.sh`. O servidor não se atualiza sozinho.
 
 <details>
 <summary><b>Instalar sem o instalar.sh</b></summary>
@@ -273,11 +292,15 @@ A imagem também traz uma cópia do `compose.yaml`: `docker run --rm --entrypoin
 <summary><b>Gerar a imagem a partir do código-fonte</b></summary>
 <br>
 
-Compile o painel web na raiz do código:
+Compile o Painel Servidor (`painel-web`) e o Baiacu Cliente WEB (`baiacu-web`) na raiz do código. O núcleo do navegador (`nucleo.wasm`) precisa do alvo `wasm32-unknown-unknown` do Rust:
 
 ```sh
 flutter pub get --enforce-lockfile
 flutter build web --release --no-pub --no-web-resources-cdn --wasm --pwa-strategy=none -t lib/flutter/servidor/main_web.dart
+rustup target add wasm32-unknown-unknown
+(cd rust && cargo build --locked --lib --release --target wasm32-unknown-unknown --config "profile.release.opt-level='s'" --config profile.release.lto=true)
+flutter build web --release --no-pub --no-web-resources-cdn --wasm --pwa-strategy=none -t lib/flutter/main_web_cliente.dart -o build/baiacu-web
+cp rust/target/wasm32-unknown-unknown/release/nucleo.wasm build/baiacu-web/
 ```
 
 Gere a imagem para a arquitetura da máquina que vai executá-la (em ARM, use `linux/arm64`):
@@ -301,13 +324,13 @@ Numa instalação Linux sem contêiner, rode `baiacu-servidor --painel-terminal`
 O topo mostra a versão, a situação, as portas e os computadores conectados. As opções ficam em grupos:
 
 - **Servidor**: o **Resumo das configurações** (tudo o que está em uso, organizado por assunto), a situação com as operações recentes, reiniciar e pausar ou retomar a conexão do servidor;
-- **Computadores e acesso**: aprovar, liberar, bloquear e excluir computadores, o código de acesso, as portas e o Painel WEB;
+- **Computadores e acesso**: aprovar, liberar, bloquear e excluir computadores, o código de acesso e **Portas e WEB** (a porta dos clientes, o Painel Servidor e o Baiacu Cliente WEB);
 - **Dados**: database, senha mestra, backup e restauração, regras de emissão e do Cofre;
 - **Manutenção**: logs e versão.
 
 ![Resumo das configurações no painel de terminal do servidor, com dados fictícios](assets/images/documentacao/servidor-terminal.png)
 
-O terminal funciona também com o Painel WEB desligado. A primeira configuração pelo terminal não pede código: quem abre o terminal já administra o Docker do servidor. Para recuperar a conta MASTER de um database existente, use a senha mestra. Com o servidor pausado (**Pausar conexão do servidor**), os computadores se desconectam e não conseguem conectar até a conexão ser retomada, e a sincronização automática do Cofre pausa; os painéis continuam disponíveis. Depois de uma ação que reinicia o servidor, abra o menu de novo.
+O terminal funciona também com o Painel Servidor desativado. A primeira configuração pelo terminal não pede código: quem abre o terminal já administra o Docker do servidor. Para recuperar a conta MASTER de um database existente, use a senha mestra. Com o servidor pausado (**Pausar conexão do servidor**), os computadores se desconectam e não conseguem conectar até a conexão ser retomada, e a sincronização automática do Cofre pausa; os painéis continuam disponíveis. Depois de uma ação que reinicia o servidor, abra o menu de novo.
 
 O backup fica na pasta de dados do servidor. O menu mostra o caminho do ZIP e, para restaurar, aceita um ZIP dentro dela. Use `docker compose cp` para copiar os arquivos.
 

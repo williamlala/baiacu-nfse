@@ -21,6 +21,8 @@ import '../app/dialogo.dart';
 import '../diagnostico.dart';
 import '../kit/campo.dart';
 import '../kit/flet.dart';
+import '../kit/formatos.dart'
+    show rotuloTolerancia, segundosDaTolerancia, textoDaTolerancia, toleranciaEmMinutos;
 import '../kit/tabela.dart' show estiloBotaoDaLinha;
 import 'mapa_computadores.dart';
 import 'operacoes_servidor.dart';
@@ -53,9 +55,16 @@ Future<void> registrarTelaDoPainel(List<Map<String, String>> linhas) async {
 /// Painel do Baiacu NFS-e Server: o mapa dos computadores e as operações em tempo real.
 /// O serviço funciona com ou sem o painel aberto; o painel só acompanha e configura.
 class PainelServidor extends StatefulWidget {
-  const PainelServidor({super.key, this.iniciarProcesso});
+  const PainelServidor({
+    super.key,
+    this.iniciarProcesso,
+    this.escolherArquivoDeBackup = escolherBackup,
+  });
 
   final IniciarProcesso? iniciarProcesso;
+
+  /// Escolhe o .zip a restaurar (o seletor do Windows ou o do navegador; os testes trocam).
+  final Future<ArquivoPainel?> Function() escolherArquivoDeBackup;
 
   @override
   State<PainelServidor> createState() => _PainelServidorState();
@@ -86,11 +95,22 @@ class _PainelServidorState extends State<PainelServidor> {
   String _enderecoWebSalvo = '';
   int _portaWebSalva = 8444;
 
-  /// Onde o painel web escuta de verdade, como o serviço informou, ou por que não conseguiu.
+  /// Onde a porta WEB escuta de verdade, como o serviço informou, ou por que não conseguiu.
   String _escutaWeb = '';
   bool _escutaWebFalhou = false;
   final _enderecoWeb = TextEditingController();
   final _portaWeb = TextEditingController(text: '8444');
+
+  /// Baiacu Cliente WEB (o Baiacu no navegador): o que está salvo no serviço.
+  bool _baiacuWebAtivo = false;
+  bool _baiacuWebInstalado = false;
+  int _limiteWebSalvo = 20;
+  String _caminhoWebSalvo = '/baiacu/';
+  String _caminhoPainelSalvo = '/';
+  bool _editarBaiacuWeb = false;
+  final _limiteWeb = TextEditingController(text: '20');
+  final _caminhoWeb = TextEditingController(text: '/baiacu/');
+  final _caminhoPainel = TextEditingController(text: '/');
 
   /// Onde "Criar novo database" cria quando ninguém escolhe a pasta, e se ela está livre.
   String? _pastaPadrao;
@@ -134,6 +154,10 @@ class _PainelServidorState extends State<PainelServidor> {
     ],
   );
   final _cofreIntervalo = Suspensa();
+  final _campoTolerancia = TextEditingController();
+  final _unidadeTolerancia = Suspensa(
+    opcoes: const [Opcao('s', 'Segundos'), Opcao('min', 'Minutos')],
+  );
   final _logsTamanho = Suspensa();
   final _logsPrazo = Suspensa();
   final _logsNivel = Suspensa();
@@ -150,8 +174,10 @@ class _PainelServidorState extends State<PainelServidor> {
   bool _redefinindoMaster = false;
 
   /// Aviso que fica na tela de login depois de uma operação que encerra a sessão (restaurar um
-  /// backup troca os usuários): a janela do resultado se fecharia junto com a sessão.
-  String? _avisoLogin;
+  /// backup troca os usuários): a janela do resultado se fecharia junto com a sessão. `feito`:
+  /// o resultado de uma operação que deu certo (faixa com ✓); senão, um aviso do que aconteceu
+  /// (a conexão caiu, a página recarregou), na faixa laranja com o ícone de informação.
+  ({String texto, bool feito})? _avisoLogin;
 
   /// O database configurado abre (há usuários para entrar e confirmar alterações).
   bool _databaseOk = true;
@@ -159,6 +185,12 @@ class _PainelServidorState extends State<PainelServidor> {
   /// Confirmação de nível 4: o código que o serviço devolveu e até quando ele vale.
   String? _autorizacao;
   DateTime _autorizacaoAte = DateTime(0);
+
+  /// O backup que o navegador enviou (ou está enviando) ao servidor. Se a restauração não
+  /// acontecer (senha mestra errada, ou a conexão caiu e o painel voltou ao login), escolher o
+  /// mesmo arquivo de novo usa o que já está no servidor, sem enviar tudo outra vez: ele fica lá
+  /// até 30 minutos sem uso.
+  ({String identidade, String nome, Future<String> ficha})? _backupEnviado;
 
   bool get _emExecucao => _servico == 'em_execucao';
   bool get _recebendo => _emExecucao && _fase == 'em_execucao';
@@ -181,8 +213,11 @@ class _PainelServidorState extends State<PainelServidor> {
     Diagnostico.registrar('servidor', 'painel', 'aberto');
     if (painelRecarregadoPeloVigia()) {
       Diagnostico.registrar('servidor', 'painel', 'recarregado_pelo_vigia');
-      _avisoLogin =
-          'A página foi recarregada sozinha porque o navegador parou de desenhar a tela (isso acontece quando a placa de vídeo do computador reinicia). Entre de novo para continuar.';
+      _avisoLogin = (
+        texto:
+            'A página foi recarregada sozinha porque o navegador parou de desenhar a tela (isso acontece quando a placa de vídeo do computador reinicia). Entre de novo para continuar.',
+        feito: false,
+      );
     }
     unawaited(_abrirPonte());
   }
@@ -200,12 +235,17 @@ class _PainelServidorState extends State<PainelServidor> {
       _busca,
       _enderecoWeb,
       _portaWeb,
+      _limiteWeb,
+      _caminhoWeb,
+      _caminhoPainel,
+      _campoTolerancia,
     ]) {
       campo.dispose();
     }
     for (final lista in [
       _cofreAmbientes,
       _cofreIntervalo,
+      _unidadeTolerancia,
       _logsTamanho,
       _logsPrazo,
       _logsNivel,
@@ -275,14 +315,20 @@ class _PainelServidorState extends State<PainelServidor> {
   /// ao login e o painel reconecta sozinho.
   void _conexaoWebCaiu() {
     final estavaDentro = _usuario != null;
+    // A restauração estava em andamento (o envio do backup segue sozinho).
+    final backup = _ocupado != null ? _backupEnviado?.nome : null;
     _usuario = null;
     _depoisDeSair();
     _servico = '';
     _fase = '';
     _mensagemFase = '';
     if (estavaDentro) {
-      _avisoLogin ??=
-          'A conexão com o servidor caiu. Ele reinicia para aplicar algumas alterações: entre de novo para continuar.';
+      _avisoLogin ??= (
+        texto: backup == null
+            ? 'A conexão com o servidor caiu. Ele reinicia para aplicar algumas alterações: entre de novo para continuar.'
+            : 'A conexão com o servidor caiu durante a restauração do backup $backup. Entre de novo e clique em Restaurar backup com o mesmo arquivo: se ele ainda estiver no servidor (fica 30 minutos), não precisa ser enviado outra vez.',
+        feito: false,
+      );
     }
     _tentativasReconexao = 0;
     _agendarReconexao();
@@ -363,8 +409,41 @@ class _PainelServidorState extends State<PainelServidor> {
         web['porta'] as int? ?? 8444,
         (v) => _portaWebSalva = v,
       );
+      definir(
+        _caminhoPainelSalvo,
+        web['caminho'] as String? ?? '/',
+        (v) => _caminhoPainelSalvo = v,
+      );
       if (mudou && !_editarPainelWeb) _preencherPainelWeb();
     }
+    var mudouBaiacuWeb = false;
+    if (estado['cliente_web'] case final Map<String, dynamic> baiacu) {
+      final antes = mudou;
+      mudou = false;
+      definir(
+        _baiacuWebAtivo,
+        baiacu['ativo'] == true,
+        (v) => _baiacuWebAtivo = v,
+      );
+      definir(
+        _limiteWebSalvo,
+        baiacu['limite'] as int? ?? 20,
+        (v) => _limiteWebSalvo = v,
+      );
+      definir(
+        _caminhoWebSalvo,
+        baiacu['caminho'] as String? ?? '/baiacu/',
+        (v) => _caminhoWebSalvo = v,
+      );
+      mudouBaiacuWeb = mudou;
+      mudou = antes || mudou;
+    }
+    if (mudouBaiacuWeb && !_editarBaiacuWeb) _preencherBaiacuWeb();
+    definir(
+      _baiacuWebInstalado,
+      estado['baiacu_web_instalado'] == true,
+      (v) => _baiacuWebInstalado = v,
+    );
     final escuta = estado['painel_web_escuta'];
     definir(_escutaWeb, switch (escuta) {
       {'erro': final String erro} => erro,
@@ -562,7 +641,10 @@ class _PainelServidorState extends State<PainelServidor> {
     setState(() {
       _mensagemLogin = '';
       _ultimoLogin = usuario?['login'] as String? ?? _ultimoLogin;
-      _avisoLogin = 'Conta MASTER redefinida. Entre com a senha nova.';
+      _avisoLogin = (
+        texto: 'Conta MASTER redefinida. Entre com a senha nova.',
+        feito: true,
+      );
     });
   }
 
@@ -625,10 +707,20 @@ class _PainelServidorState extends State<PainelServidor> {
     if (_ocupado != null) return null;
     final autorizacao = await _confirmarNivel4();
     if (autorizacao == null) return null;
-    return _executar<T>(texto, acao, {
-      ...dados,
-      'autorizacao': autorizacao,
-    }, progresso);
+    var vencida = false;
+    final resposta = await _executar<T>(
+      texto,
+      acao,
+      {...dados, 'autorizacao': autorizacao},
+      progresso,
+      () => vencida = true,
+    );
+    if (!vencida) return resposta;
+    // O serviço reiniciou (salvar a aba WEB, a porta…) e esqueceu a confirmação, ou o prazo
+    // acabou: o pedido foi recusado antes de gravar nada, então pede a senha de novo e repete.
+    final nova = await _confirmarNivel4();
+    if (nova == null) return null;
+    return _executar<T>(texto, acao, {...dados, 'autorizacao': nova}, progresso);
   }
 
   /// Escolher ou criar o database: sem database que abra, não há quem confirme (é o caminho
@@ -646,6 +738,7 @@ class _PainelServidorState extends State<PainelServidor> {
     String acao, [
     Map<String, Object?> dados = const {},
     void Function(Map<String, dynamic>)? progresso,
+    void Function()? aoVencerConfirmacao,
   ]) async {
     final ponte = _ponte;
     if (ponte == null || _ocupado != null) return null;
@@ -656,7 +749,14 @@ class _PainelServidorState extends State<PainelServidor> {
       unawaited(_consultar());
       return resposta;
     } on ErroPainel catch (erro) {
-      if (erro.tipo == 'Nivel4') _autorizacao = null;
+      if (erro.tipo == 'Nivel4') {
+        _autorizacao = null;
+        if (aoVencerConfirmacao != null) {
+          Diagnostico.registrar('servidor', acao, 'confirmacao_vencida_pede_de_novo');
+          aoVencerConfirmacao();
+          return null;
+        }
+      }
       if (erro.tipo == 'Login') {
         _usuario = null;
         _depoisDeSair();
@@ -1356,11 +1456,78 @@ class _PainelServidorState extends State<PainelServidor> {
     ];
     _cofreIntervalo.por('${regras['cofre_intervalo'] ?? 60}');
     _cofreIntervalo.avisar();
+    // Outro painel mudou as regras: o número que a pessoa está digitando fica.
+    if (!_toleranciaEditada) _preencherTolerancia();
+  }
+
+  /// A tolerância gravada, em segundos.
+  int get _toleranciaSalva => (_regras['tolerancia_queda'] as num?)?.toInt() ?? 90;
+  int get _toleranciaMinima => (_regras['tolerancia_minima'] as num?)?.toInt() ?? 15;
+  int get _toleranciaMaxima => (_regras['tolerancia_maxima'] as num?)?.toInt() ?? 600;
+  bool get _toleranciaEmMinutos => _unidadeTolerancia.valor == 'min';
+
+  /// Mostra a tolerância gravada na unidade que dá o número mais curto.
+  void _preencherTolerancia() {
+    final segundos = _toleranciaSalva;
+    final minutos = toleranciaEmMinutos(segundos);
+    _unidadeTolerancia.por(minutos ? 'min' : 's');
+    _unidadeTolerancia.avisar();
+    _campoTolerancia.text = textoDaTolerancia(segundos, emMinutos: minutos);
+  }
+
+  /// Os segundos que estão no campo, na unidade escolhida (`null` se não é um número).
+  int? get _toleranciaDigitada =>
+      segundosDaTolerancia(_campoTolerancia.text, emMinutos: _toleranciaEmMinutos);
+
+  /// Digitar na tolerância acende ou apaga o Salvar tolerância (o mesmo tempo apaga).
+  bool _toleranciaEditada = false;
+  void _editarTolerancia([String? _]) {
+    final editada = _toleranciaDigitada != _toleranciaSalva;
+    if (editada == _toleranciaEditada) return;
+    _toleranciaEditada = editada;
+    _redesenhar();
+  }
+
+  /// Trocar a unidade converte o número no campo: o tempo continua o mesmo.
+  void _trocarUnidadeTolerancia(String? unidade) {
+    final emMinutos = unidade == 'min';
+    final anterior = segundosDaTolerancia(_campoTolerancia.text, emMinutos: !emMinutos);
+    if (anterior != null && anterior >= 0) {
+      _campoTolerancia.text = textoDaTolerancia(anterior, emMinutos: emMinutos);
+    }
+    _editarTolerancia();
+  }
+
+  Future<void> _salvarTolerancia() async {
+    final segundos = _toleranciaDigitada;
+    final limites =
+        'A tolerância a quedas vai de ${rotuloTolerancia(_toleranciaMinima)} a ${rotuloTolerancia(_toleranciaMaxima)}.';
+    if (segundos == null) {
+      await _mensagem(
+        _toleranciaEmMinutos
+            ? 'Informe os minutos com um número, como 2 ou 1,5. $limites'
+            : 'Informe os segundos com um número inteiro, como 90. $limites',
+      );
+      return;
+    }
+    if (segundos < _toleranciaMinima || segundos > _toleranciaMaxima) {
+      await _mensagem(limites);
+      return;
+    }
+    if (segundos == _toleranciaSalva) return;
+    _toleranciaEditada = false;
+    await _definirRegras({'tolerancia_queda': segundos});
+    // Gravada ou recusada, o campo mostra o que vale no servidor.
+    _preencherTolerancia();
+    _redesenhar();
   }
 
   /// Grava uma mudança das regras (vale na hora para todos os computadores).
   Future<void> _definirRegras(Map<String, Object?> mudanca) async {
-    final novas = {..._regras, ...mudanca}..remove('opcoes_intervalo');
+    final novas = {..._regras, ...mudanca}
+      ..remove('opcoes_intervalo')
+      ..remove('tolerancia_minima')
+      ..remove('tolerancia_maxima');
     final resposta = await _alterar<Map<String, dynamic>>(
       'Salvando…',
       'definir_regras',
@@ -1447,6 +1614,7 @@ class _PainelServidorState extends State<PainelServidor> {
     FutureOr<Map<String, Object?>> Function(String login, String senha)? dados,
     String? Function()? conferir,
     List<Widget> Function(Dialogo dialogo, bool ocupado)? extras,
+    bool Function(ErroPainel erro)? aoRecusar,
   }) async {
     final dialogo = Dialogo(
       idLayout: 'Janela.painel_servidor.nivel4',
@@ -1496,7 +1664,9 @@ class _PainelServidorState extends State<PainelServidor> {
         if (janela.mounted) Navigator.of(janela).pop();
       } on ErroPainel catch (e) {
         erro = e.mensagem;
-        senha.clear();
+        // `aoRecusar` devolve true quando a recusa não é da senha de nível 4 (ela já foi aceita
+        // e continua no campo); nos outros casos a senha é apagada.
+        if (aoRecusar?.call(e) != true) senha.clear();
       } on FalhaTransportePainel catch (e) {
         erro = e.mensagem;
       } finally {
@@ -1670,7 +1840,7 @@ class _PainelServidorState extends State<PainelServidor> {
   Future<void> _restaurarBackup() async {
     final ArquivoPainel? arquivo;
     try {
-      arquivo = await escolherBackup();
+      arquivo = await widget.escolherArquivoDeBackup();
     } on Exception {
       await _mensagem('Não foi possível abrir o seletor de arquivos.');
       return;
@@ -1679,6 +1849,10 @@ class _PainelServidorState extends State<PainelServidor> {
     final backup = arquivo;
     final partes = _partes();
     TextEditingController? mestra;
+    // A senha mestra do backup só serve para um backup de outro database (outra instalação, ou
+    // anterior a uma troca de senha mestra): o deste database abre com a chave em uso. O campo
+    // aparece quando o servidor a pede.
+    var pedirMestra = false;
     final r = await _comNivel4(
       titulo: 'Restaurar backup',
       explicacao: 'Backup: ${arquivo.nome}',
@@ -1692,37 +1866,32 @@ class _PainelServidorState extends State<PainelServidor> {
         mestra ??= dialogo.texto();
         return [
           _listaDePartes(partes, ocupado, 'restaurar'),
-          CampoTexto(
-            idLayout: 'Campo.painel_servidor.restaurar.senhaMestra',
-            rotulo: 'Senha mestra do backup',
-            controle: mestra!,
-            largura: TamanhosPainelServidor.campoNivel4.largura,
-            altura: TamanhosPainelServidor.campoNivel4.altura,
-            senha: true,
-            revelarSenha: true,
-            ocultarContador: true,
-            desabilitado: ocupado,
-          ),
+          if (pedirMestra)
+            CampoTexto(
+              idLayout: 'Campo.painel_servidor.restaurar.senhaMestra',
+              rotulo: 'Senha mestra do backup',
+              controle: mestra!,
+              largura: TamanhosPainelServidor.campoNivel4.largura,
+              altura: TamanhosPainelServidor.campoNivel4.altura,
+              senha: true,
+              revelarSenha: true,
+              focoInicial: true,
+              ocultarContador: true,
+              desabilitado: ocupado,
+            ),
         ];
       },
-      conferir: () => (mestra?.text.trim() ?? '').isEmpty
+      conferir: () => pedirMestra && (mestra?.text.trim() ?? '').isEmpty
           ? 'Informe a senha mestra do backup.'
           : null,
+      aoRecusar: (erro) {
+        if (erro.tipo != 'SenhaMestraNecessaria') return false;
+        pedirMestra = true;
+        return true;
+      },
       dados: (login, senha) async {
         Object referencia = backup.arquivo;
-        if (kIsWeb) {
-          final ficha = await _ponte?.pedir<Map<String, dynamic>>(
-            'preparar_envio',
-            {'login': login, 'senha': senha},
-          );
-          if (ficha == null) {
-            throw const ErroPainel(
-              'Não foi possível preparar o envio do backup.',
-            );
-          }
-          await enviarBackup(ficha['enviar'] as String, backup);
-          referencia = ficha['ficha'] as String;
-        }
+        if (kIsWeb) referencia = await _fichaDoBackup(backup, login, senha);
         return {
           'arquivo': referencia,
           'senha_mestra': mestra?.text.trim() ?? '',
@@ -1731,13 +1900,70 @@ class _PainelServidorState extends State<PainelServidor> {
       },
     );
     if (r == null) return;
+    _backupEnviado = null;
     final feitos = (r['restaurado'] as List? ?? const []).join(' e ');
     // Os usuários agora são os do backup: o painel volta ao login e o resultado fica nele.
-    _avisoLogin =
-        'Backup restaurado ($feitos). Entre de novo; os computadores também precisam entrar de novo no servidor.${r['aviso'] is String ? ' ${r['aviso']}' : ''}';
+    _avisoLogin = (
+      texto:
+          'Backup restaurado ($feitos). Entre de novo; os computadores também precisam entrar de novo no servidor.${r['aviso'] is String ? ' ${r['aviso']}' : ''}',
+      feito: true,
+    );
     _usuario = null;
     _depoisDeSair();
     _redesenhar();
+  }
+
+  /// A ficha do backup no servidor: a do envio anterior do mesmo arquivo, se ele continua lá
+  /// inteiro (inclusive um envio que ainda está terminando), ou a de um envio novo.
+  Future<String> _fichaDoBackup(
+    ArquivoPainel backup,
+    String login,
+    String senha,
+  ) async {
+    final identidade = identidadeDoBackup(backup);
+    final tamanho = tamanhoDoBackup(backup);
+    final anterior = _backupEnviado;
+    if (anterior != null && anterior.identidade == identidade) {
+      try {
+        final ficha = await anterior.ficha;
+        if (await backupInteiroNoServidor('enviar/$ficha', tamanho)) {
+          Diagnostico.registrar('servidor', 'painel', 'backup_ja_enviado');
+          return ficha;
+        }
+      } on Object {
+        // O envio anterior não terminou: vai de novo.
+      }
+    }
+    final envio = (
+      identidade: identidade,
+      nome: backup.nome,
+      ficha: _enviarBackup(backup, tamanho, login, senha),
+    );
+    _backupEnviado = envio;
+    try {
+      return await envio.ficha;
+    } on Object {
+      if (identical(_backupEnviado, envio)) _backupEnviado = null;
+      rethrow;
+    }
+  }
+
+  Future<String> _enviarBackup(
+    ArquivoPainel backup,
+    int tamanho,
+    String login,
+    String senha,
+  ) async {
+    final ficha = await _ponte?.pedir<Map<String, dynamic>>('preparar_envio', {
+      'login': login,
+      'senha': senha,
+      'tamanho': tamanho,
+    });
+    if (ficha == null) {
+      throw const ErroPainel('Não foi possível preparar o envio do backup.');
+    }
+    await enviarBackup(ficha['enviar'] as String, backup);
+    return ficha['ficha'] as String;
   }
 
   Future<void> _trocarSenhaMestra() async {
@@ -1813,11 +2039,12 @@ class _PainelServidorState extends State<PainelServidor> {
   /// que abra, ninguém consegue entrar: a tela diz o motivo e oferece o caminho de volta.
   Widget _telaDeLogin() {
     final cores = Theme.of(context).colorScheme;
-    final (String mensagem, String? botao, VoidCallback? acao) = switch (null) {
+    // `espera`: a mensagem é de espera (conectando, serviço iniciando), não de erro; sai em cinza.
+    final (String mensagem, String? botao, VoidCallback? acao, bool espera) = switch (null) {
       // Navegador sem conexão: tentando sozinho, ou desistiu e oferece tentar de novo.
       _ when kIsWeb && _ponte == null =>
         _falhaPonte == null
-            ? ('Conectando ao servidor…', null, null)
+            ? ('Conectando ao servidor…', null, null, true)
             : (
                 _falhaPonte!,
                 'Tentar de novo',
@@ -1825,29 +2052,34 @@ class _PainelServidorState extends State<PainelServidor> {
                   _tentativasReconexao = 0;
                   unawaited(_abrirPonte());
                 },
+                false,
               ),
-      _ when _servico == '' => ('', null, null),
+      _ when _servico == '' => ('', null, null, false),
       _ when _servico == 'ausente' => (
         'O serviço do Baiacu NFS-e Server não está instalado neste computador. Instale o serviço para entrar.',
         'Instalar serviço',
         _instalarServico,
+        false,
       ),
       _ when _servico == 'parado' => (
         'O serviço do servidor está parado. Inicie o serviço para entrar.',
         'Iniciar serviço',
         () => _executar<Object?>('Iniciando o serviço…', 'iniciar'),
+        false,
       ),
       _ when !_emExecucao || _fase == '' || _fase == 'iniciando' => (
         _ocupado ?? 'Aguarde o serviço do servidor iniciar.',
         null,
         null,
+        true,
       ),
       _ when !_databaseOk => (
         'O database do servidor não abre. $_mensagemFase Escolha ou crie outro database para continuar.',
         'Escolher database',
         _abrirConfiguracao,
+        false,
       ),
-      _ => (_mensagemLogin, null, null),
+      _ => (_mensagemLogin, null, null, false),
     };
     final podeEntrar =
         _emExecucao && _databaseOk && _fase != '' && _fase != 'iniciando';
@@ -1866,6 +2098,7 @@ class _PainelServidorState extends State<PainelServidor> {
             coroa: true,
             entrarNoPainel: _entrarNoPainel,
             mensagem: mensagem,
+            mensagemDeEspera: espera,
             ocupado: !podeEntrar || _entrando || _ocupado != null,
             aoRedefinir: podeEntrar
                 ? () => setState(() => _redefinindoMaster = true)
@@ -1877,26 +2110,7 @@ class _PainelServidorState extends State<PainelServidor> {
             right: 0,
             top: 16,
             child: Center(
-              child: Ct(
-                largura: TamanhosPainelServidor.configuracao.largura,
-                cor: cores.secondaryContainer,
-                raio: BorderRadius.circular(10),
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-                child: lin([
-                  Icon(
-                    Icons.check_circle_outline,
-                    color: cores.onSecondaryContainer,
-                    size: 20,
-                  ),
-                  Expanded(
-                    child: Tx(
-                      aviso,
-                      cor: cores.onSecondaryContainer,
-                      idLayout: 'Texto.painel_servidor.login.aviso',
-                    ),
-                  ),
-                ], idLayout: 'Grupo.painel_servidor.lin.avisoLogin'),
-              ),
+              child: FaixaAvisoLogin(texto: aviso.texto, feito: aviso.feito),
             ),
           ),
         if (botao != null && acao != null)
@@ -2398,7 +2612,7 @@ class _PainelServidorState extends State<PainelServidor> {
         ('Cofre', Icons.lock_outlined),
         ('Backup', Icons.backup_outlined),
         ('Logs', Icons.article_outlined),
-        ('Painel WEB', Icons.language),
+        ('WEB', Icons.language),
       ],
       aoMudar: (indice) {
         // Como no resto do programa: sair da aba sem salvar desfaz o que foi digitado.
@@ -2423,23 +2637,83 @@ class _PainelServidorState extends State<PainelServidor> {
     _ativarPainelWeb = _painelWebAtivo;
     _enderecoWeb.text = _enderecoWebSalvo;
     _portaWeb.text = '$_portaWebSalva';
+    _caminhoPainel.text = _caminhoPainelSalvo;
   }
 
-  /// O Painel WEB na tela difere do salvo (o botão Salvar só acende assim).
+  /// O cartão Painel Servidor na tela difere do salvo (o botão Salvar só acende assim).
   bool get _painelWebAlterado =>
       _ativarPainelWeb != _painelWebAtivo ||
       _enderecoWeb.text.trim() != _enderecoWebSalvo ||
-      _portaWeb.text.trim() != '$_portaWebSalva';
+      _portaWeb.text.trim() != '$_portaWebSalva' ||
+      _caminhoPainel.text.trim() != _caminhoPainelSalvo;
 
   /// A porta na tela difere da salva.
   bool get _portaAlterada => _campoPorta.text.trim() != '$_porta';
+
+  bool _ativarBaiacuWeb = false;
+
+  void _preencherBaiacuWeb() {
+    _ativarBaiacuWeb = _baiacuWebAtivo;
+    _limiteWeb.text = '$_limiteWebSalvo';
+    _caminhoWeb.text = _caminhoWebSalvo;
+  }
+
+  /// O cartão Baiacu Cliente WEB na tela difere do salvo (o botão Salvar só acende assim).
+  bool get _baiacuWebAlterado =>
+      _ativarBaiacuWeb != _baiacuWebAtivo ||
+      _limiteWeb.text.trim() != '$_limiteWebSalvo' ||
+      _caminhoWeb.text.trim() != _caminhoWebSalvo;
+
+  void _editarCamposBaiacuWeb(String _) {
+    final alterado = _baiacuWebAlterado;
+    if (alterado == _editarBaiacuWeb) return;
+    _editarBaiacuWeb = alterado;
+    _redesenhar();
+  }
+
+  Future<void> _salvarBaiacuWeb() async {
+    final limite = int.tryParse(_limiteWeb.text.trim());
+    if (limite == null || limite < 1 || limite > _limiteWebMaximo) {
+      await _mensagem(
+        'Informe um máximo de 1 a $_limiteWebMaximo conexões ao mesmo tempo.',
+      );
+      return;
+    }
+    final recusa = _recusaDoCaminho(_caminhoWeb.text, _caminhoPainelSalvo);
+    if (recusa != null) {
+      await _mensagem(recusa);
+      return;
+    }
+    final resposta = await _alterar<Map<String, dynamic>>(
+      'Salvando o Baiacu Cliente WEB…',
+      'cliente_web',
+      {
+        'ativo': _ativarBaiacuWeb,
+        'limite': limite,
+        'caminho': _caminhoWeb.text.trim(),
+      },
+    );
+    if (resposta == null || !mounted) return;
+    _editarBaiacuWeb = false;
+    final baiacu = resposta['cliente_web'] as Map<String, dynamic>?;
+    _baiacuWebAtivo = baiacu?['ativo'] == true;
+    _limiteWebSalvo = baiacu?['limite'] as int? ?? limite;
+    _caminhoWebSalvo = baiacu?['caminho'] as String? ?? _caminhoWebSalvo;
+    _preencherBaiacuWeb();
+    if (resposta['aviso'] case final String aviso) await _mensagem(aviso);
+    _redesenhar();
+  }
 
   /// Volta os campos ao que está salvo no serviço.
   void _descartarEdicoes() {
     _preencherPainelWeb();
     _editarPainelWeb = false;
+    _preencherBaiacuWeb();
+    _editarBaiacuWeb = false;
     _campoPorta.text = '$_porta';
     _portaEditada = false;
+    _toleranciaEditada = false;
+    _preencherTolerancia();
   }
 
   void _editarEnderecoWeb(String _) {
@@ -2462,13 +2736,23 @@ class _PainelServidorState extends State<PainelServidor> {
     final porta = int.tryParse(_portaWeb.text.trim());
     final endereco = _enderecoWeb.text.trim();
     if (porta == null || porta < 1 || porta > 65535) {
-      await _mensagem('Informe uma porta entre 1 e 65535 para o painel web.');
+      await _mensagem('Informe uma porta HTTPS entre 1 e 65535.');
+      return;
+    }
+    final recusa = _recusaDoCaminho(_caminhoPainel.text, _caminhoWebSalvo);
+    if (recusa != null) {
+      await _mensagem(recusa);
       return;
     }
     final resposta = await _alterar<Map<String, dynamic>>(
-      'Salvando o Painel WEB…',
+      'Salvando o Painel Servidor…',
       'painel_web',
-      {'ativo': _ativarPainelWeb, 'endereco': endereco, 'porta': porta},
+      {
+        'ativo': _ativarPainelWeb,
+        'endereco': endereco,
+        'porta': porta,
+        'caminho': _caminhoPainel.text.trim(),
+      },
     );
     if (resposta == null || !mounted) return;
     _editarPainelWeb = false;
@@ -2476,21 +2760,49 @@ class _PainelServidorState extends State<PainelServidor> {
     _painelWebAtivo = web?['ativo'] == true;
     _enderecoWebSalvo = web?['endereco'] as String? ?? endereco;
     _portaWebSalva = web?['porta'] as int? ?? porta;
+    _caminhoPainelSalvo = web?['caminho'] as String? ?? _caminhoPainelSalvo;
     _preencherPainelWeb();
     if (resposta['aviso'] case final String aviso) await _mensagem(aviso);
     _redesenhar();
   }
 
+  /// O maior máximo de conexões que o servidor aceita (`LIMITE_WEB_MAXIMO`, config.rs).
+  static const _limiteWebMaximo = 500;
+
+  /// A regra do servidor para os caminhos da aba WEB (`normalizar_caminho` e `caminho_valido`,
+  /// config.rs), conferida antes de pedir a senha, como no terminal. Devolve o motivo da recusa.
+  static String? _recusaDoCaminho(String caminho, String outro) {
+    String normal(String c) {
+      final nome = c.trim().replaceAll(RegExp(r'^/+|/+$'), '');
+      return nome.isEmpty ? '/' : '/$nome/';
+    }
+
+    final escolhido = normal(caminho);
+    if (escolhido != '/' &&
+        !RegExp(r'^/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?/$').hasMatch(escolhido)) {
+      return 'Use no caminho só letras minúsculas, números e hífen, como /baiacu/ ou /admin/ (ou / para a raiz).';
+    }
+    if (escolhido == normal(outro)) {
+      return 'O caminho do Painel Servidor e o do Baiacu Cliente WEB precisam ser diferentes.';
+    }
+    return null;
+  }
+
+  /// Aba WEB: o cartão Painel Servidor (o painel pelo navegador, com o IP e a porta da aba) e o
+  /// cartão Baiacu Cliente WEB (o Baiacu pelo navegador, no mesmo IP e porta).
   List<Widget> _abaPainelWeb() {
     final livre = _ocupado == null && _usuario != null;
-    // O endereço e a porta salvos são os mesmos em que o painel escuta (vazio: localhost).
+    // O endereço e a porta salvos são os mesmos em que a porta WEB escuta (vazio: localhost).
     final host = _enderecoWebSalvo.isEmpty ? 'localhost' : _enderecoWebSalvo;
-    final url = 'https://$host:$_portaWebSalva/';
+    final url = 'https://$host:$_portaWebSalva$_caminhoPainelSalvo';
+    final urlBaiacu = 'https://$host:$_portaWebSalva$_caminhoWebSalvo';
+    // O IP e a porta servem aos dois cartões: ficam editáveis se qualquer um estiver marcado.
+    final portaWeb = _ativarPainelWeb || _ativarBaiacuWeb;
     return [
-      _secao('Acesso pelo navegador', 'painelWeb', [
+      _secao('Painel Servidor', 'painelWeb', [
         Marcar(
           valor: _ativarPainelWeb,
-          rotulo: 'Ativar Painel WEB',
+          rotulo: 'Ativar Painel Servidor',
           desabilitado: !livre || kIsWeb,
           aoMudar: (valor) {
             _ativarPainelWeb = valor == true;
@@ -2507,7 +2819,7 @@ class _PainelServidorState extends State<PainelServidor> {
               controle: _enderecoWeb,
               largura: TamanhosPainelServidor.enderecoWeb.largura,
               altura: TamanhosPainelServidor.enderecoWeb.altura,
-              desabilitado: !livre || !_ativarPainelWeb,
+              desabilitado: !livre || !portaWeb,
               aoMudar: _editarEnderecoWeb,
             ),
             CampoTexto(
@@ -2516,7 +2828,20 @@ class _PainelServidorState extends State<PainelServidor> {
               controle: _portaWeb,
               largura: TamanhosPainelServidor.porta.largura,
               altura: TamanhosPainelServidor.porta.altura,
-              desabilitado: !livre || !_ativarPainelWeb,
+              maximo: 5,
+              ocultarContador: true,
+              mascara: (s) => s.replaceAll(RegExp(r'[^0-9]'), ''),
+              desabilitado: !livre || !portaWeb,
+              aoMudar: _editarEnderecoWeb,
+            ),
+            CampoTexto(
+              idLayout: 'Campo.painel_servidor.caminhoPainel',
+              rotulo: 'Caminho do painel',
+              controle: _caminhoPainel,
+              largura: TamanhosPainelServidor.caminhoWeb.largura,
+              altura: TamanhosPainelServidor.caminhoWeb.altura,
+              // Pelo navegador, mudar o caminho do painel tiraria a própria página do ar.
+              desabilitado: !livre || !_ativarPainelWeb || kIsWeb,
               aoMudar: _editarEnderecoWeb,
             ),
           ],
@@ -2524,12 +2849,17 @@ class _PainelServidorState extends State<PainelServidor> {
           idLayout: 'Grupo.painel_servidor.lin.enderecoWeb',
         ),
         _apoio(
-          'O painel escuta no endereço e na porta informados. Vazio ou localhost: só este computador. Um IPv4 deste computador: só esse endereço. Outro IPv4 (como o IP público de uma VPS) ou um domínio: todas as redes deste computador. Para um domínio, aponte o DNS para o servidor e configure um certificado HTTPS para esse nome.',
+          'Abre este painel no navegador. Ele escuta no IP e na porta informados: vazio ou localhost, só este computador; um IPv4 deste computador, só esse endereço; outro IPv4 (como o IP público de uma VPS) ou um domínio, todas as redes deste computador. Para um domínio, aponte o DNS para o servidor e configure um certificado HTTPS para esse nome. O IP, a porta e o certificado valem também para o Baiacu Cliente WEB. O caminho é o que vem depois do endereço, como /admin/: só letras minúsculas, números e hífen, ou / para a raiz.',
           'explicacaoPainelWeb',
         ),
+        if (kIsWeb)
+          _apoio(
+            'O caminho do painel muda pelo painel do servidor no Windows ou pelo terminal do servidor.',
+            'caminhoPainelSoLocal',
+          ),
         if (_painelWebAtivo) _apoio(url, 'urlPainelWeb'),
         // O que o serviço informou: onde escuta de verdade, ou por que não conseguiu.
-        if (_painelWebAtivo && _escutaWeb.isNotEmpty)
+        if ((_painelWebAtivo || _baiacuWebAtivo) && _escutaWeb.isNotEmpty)
           Tx(
             _escutaWeb,
             tam: Letra.apoio,
@@ -2541,13 +2871,74 @@ class _PainelServidorState extends State<PainelServidor> {
         // Do tamanho do texto, como os outros botões das abas.
         lin([
           Botao.contorno(
-            'Salvar Painel WEB',
+            'Salvar Painel Servidor',
             icone: Icons.save_outlined,
             idLayout: 'Botao.painel_servidor.salvarPainelWeb',
             desabilitado: !livre || !_painelWebAlterado,
             aoClicar: _salvarPainelWeb,
           ),
         ], idLayout: 'Grupo.painel_servidor.lin.salvarPainelWeb'),
+      ]),
+      _secao('Baiacu Cliente WEB', 'baiacuWeb', [
+        Marcar(
+          valor: _ativarBaiacuWeb,
+          rotulo: 'Ativar Baiacu Cliente WEB',
+          desabilitado: !livre,
+          aoMudar: (valor) {
+            _ativarBaiacuWeb = valor == true;
+            _editarBaiacuWeb = _baiacuWebAlterado;
+            _redesenhar();
+          },
+          idLayout: 'Marcar.painel_servidor.baiacuWeb',
+        ),
+        lin(
+          [
+            CampoTexto(
+              idLayout: 'Campo.painel_servidor.caminhoBaiacuWeb',
+              rotulo: 'Caminho do Baiacu',
+              controle: _caminhoWeb,
+              largura: TamanhosPainelServidor.caminhoWeb.largura,
+              altura: TamanhosPainelServidor.caminhoWeb.altura,
+              desabilitado: !livre || !_ativarBaiacuWeb,
+              aoMudar: _editarCamposBaiacuWeb,
+            ),
+            CampoTexto(
+              idLayout: 'Campo.painel_servidor.limiteWeb',
+              rotulo: 'Máximo de conexões',
+              controle: _limiteWeb,
+              largura: TamanhosPainelServidor.limiteWeb.largura,
+              altura: TamanhosPainelServidor.limiteWeb.altura,
+              maximo: 3,
+              ocultarContador: true,
+              mascara: (s) => s.replaceAll(RegExp(r'[^0-9]'), ''),
+              desabilitado: !livre || !_ativarBaiacuWeb,
+              aoMudar: _editarCamposBaiacuWeb,
+            ),
+          ],
+          quebra: true,
+          idLayout: 'Grupo.painel_servidor.lin.baiacuWeb',
+        ),
+        _apoio(
+          'Abre o Baiacu no navegador, sem instalar nada no computador. Cada navegador é uma conexão e entra como mais um computador: aparece em Computadores, passa pela aprovação de acesso quando ela está ligada e entra com o usuário e a senha do Baiacu. Usa o IP, a porta e o certificado HTTPS do Painel Servidor. Máximo de conexões: de 1 a $_limiteWebMaximo navegadores ao mesmo tempo. O caminho segue a mesma regra do caminho do painel e precisa ser diferente dele.',
+          'explicacaoBaiacuWeb',
+        ),
+        if (_baiacuWebAtivo) _apoio(urlBaiacu, 'urlBaiacuWeb'),
+        if (_baiacuWebAtivo && !_baiacuWebInstalado)
+          Tx(
+            'O Baiacu Cliente WEB não está instalado neste servidor. Atualize o Baiacu NFS-e Server.',
+            tam: Letra.apoio,
+            cor: Theme.of(context).colorScheme.error,
+            idLayout: 'Texto.painel_servidor.baiacuWebAusente',
+          ),
+        lin([
+          Botao.contorno(
+            'Salvar Baiacu Cliente WEB',
+            icone: Icons.save_outlined,
+            idLayout: 'Botao.painel_servidor.salvarBaiacuWeb',
+            desabilitado: !livre || !_baiacuWebAlterado,
+            aoClicar: _salvarBaiacuWeb,
+          ),
+        ], idLayout: 'Grupo.painel_servidor.lin.salvarBaiacuWeb'),
       ]),
     ];
   }
@@ -2945,6 +3336,47 @@ class _PainelServidorState extends State<PainelServidor> {
             tam: Letra.apoio,
             cor: cores.onSurfaceVariant,
             idLayout: 'Texto.painel_servidor.explicacaoPorta',
+          ),
+          lin(
+            [
+              CampoTexto(
+                idLayout: 'Campo.painel_servidor.toleranciaQueda',
+                rotulo: 'Tolerância a quedas',
+                controle: _campoTolerancia,
+                largura: TamanhosPainelServidor.campoTolerancia.largura,
+                altura: TamanhosPainelServidor.campoTolerancia.altura,
+                maximo: 6,
+                ocultarContador: true,
+                mascara: (s) => s.replaceAll(RegExp(r'[^0-9,.]'), ''),
+                desabilitado: !_regrasLivres,
+                aoMudar: _editarTolerancia,
+                aoEnviar: (_) => _salvarTolerancia(),
+              ),
+              ListaSuspensa(
+                estado: _unidadeTolerancia,
+                rotulo: 'Unidade',
+                largura: TamanhosPainelServidor.listaUnidadeTolerancia.largura!,
+                altura: TamanhosPainelServidor.listaUnidadeTolerancia.altura,
+                buscar: false,
+                desabilitado: !_regrasLivres,
+                idLayout: 'Lista.painel_servidor.unidadeTolerancia',
+                aoSelecionar: _trocarUnidadeTolerancia,
+              ),
+              Botao.contorno(
+                'Salvar tolerância',
+                idLayout: 'Botao.painel_servidor.salvarTolerancia',
+                desabilitado: !_regrasLivres || !_toleranciaEditada,
+                aoClicar: _salvarTolerancia,
+              ),
+            ],
+            quebra: true,
+            idLayout: 'Grupo.painel_servidor.lin.tolerancia',
+          ),
+          Tx(
+            'Vale de ${rotuloTolerancia(_toleranciaMinima)} a ${rotuloTolerancia(_toleranciaMaxima)}. Se a conexão de um computador cair (rede instável, Wi-Fi, VPN), o Baiacu cobre a tela com um aviso e reconecta sozinho, sem perder o que estava aberto. Durante esse tempo o servidor guarda a sessão, as edições em andamento e o resultado das operações que estavam a caminho. Depois dele, o computador volta para a tela de entrada. Reiniciar, pausar ou atualizar o servidor encerra as sessões: os computadores entram de novo.',
+            tam: Letra.apoio,
+            cor: cores.onSurfaceVariant,
+            idLayout: 'Texto.painel_servidor.explicacaoTolerancia',
           ),
         ]),
         _secao('Código de acesso', 'codigo', [
@@ -3432,6 +3864,46 @@ class _PainelServidorState extends State<PainelServidor> {
 
 /// Mesmo laranja dos avisos do programa.
 final corAvisoServidor = Colors.orange.shade800;
+
+/// A faixa do aviso no topo do login do painel: ✓ na cor do tema para o que deu certo (backup
+/// restaurado, MASTER redefinido); o aviso do que aconteceu (a conexão caiu, a página recarregou)
+/// na faixa laranja das outras faixas de aviso do painel, com o ícone de informação. Cada tipo tem
+/// os seus ids: o editor de layout ajusta as cores de cada um.
+class FaixaAvisoLogin extends StatelessWidget {
+  const FaixaAvisoLogin({super.key, required this.texto, required this.feito});
+
+  final String texto;
+  final bool feito;
+
+  @override
+  Widget build(BuildContext context) {
+    final cores = Theme.of(context).colorScheme;
+    final tipo = feito ? 'feito' : 'atencao';
+    final frente = feito ? cores.onSecondaryContainer : CoresPainel.avisoTexto;
+    return Ct(
+      idLayout: 'Faixa.painel_servidor.login.aviso.$tipo',
+      largura: TamanhosPainelServidor.configuracao.largura,
+      cor: feito ? cores.secondaryContainer : CoresPainel.avisoFundo,
+      raio: BorderRadius.circular(10),
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      child: lin([
+        Ico(
+          feito ? Icons.check_circle_outline : Icons.info_outline,
+          idLayout: 'Icone.painel_servidor.login.aviso.$tipo',
+          cor: feito ? frente : CoresPainel.avisoIcone,
+          tamanho: 20,
+        ),
+        Expanded(
+          child: Tx(
+            texto,
+            cor: frente,
+            idLayout: 'Texto.painel_servidor.login.aviso.$tipo',
+          ),
+        ),
+      ], idLayout: 'Grupo.painel_servidor.lin.avisoLogin.$tipo'),
+    );
+  }
+}
 
 /// Cores do painel sobre fundo claro (as do mapa, em CoresMapa, são para o fundo escuro).
 abstract final class CoresPainel {

@@ -2,6 +2,8 @@
 /// sem fechar/reabrir a janela.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../acesso/acesso.dart' show loginMax, mascaraLogin, nomeMax;
@@ -15,25 +17,43 @@ import 'permissoes_nivel.dart';
 const _porPagina = 25;
 const _nomesNivel = {1: 'Nível 1', 2: 'Nível 2', 3: 'Nível 3', 4: 'Nível 4'};
 
-List<Usuario> _listar() => [
-  for (final u in jaLista('usuarios.listar')) Usuario.deJson(u),
-];
+/// Na hora no modo normal; no Modo Cliente, um Future (a lista vem do servidor).
+FutureOr<List<Usuario>> _listar() => emSeguida(
+  agoraLista('usuarios.listar'),
+  (List<Map<String, dynamic>> l) => [for (final u in l) Usuario.deJson(u)],
+);
 
-void abrirUsuarios(App app) {
+Future<void> abrirUsuarios(App app) async {
   if (!app.temPermissao('usuarios.listar')) {
     app.exigirPermissao('usuarios.listar', () => abrirUsuarios(app));
     return;
   }
+  final lido = await app.lerParaAbrir('a lista de usuários', _listar);
+  if (lido == null) return;
   late final Dialogo d;
-  var lista = _listar();
+  var lista = lido.$1;
   var pagina = 0;
+  var leitura = 0;
+  // Usuários com uma ação a caminho do servidor: outro clique neles espera a resposta.
+  final emAndamento = <int>{};
 
   void recarregar() {
-    lista = _listar();
-    d.atualizar();
+    final minha = ++leitura;
+    unawaited(() async {
+      try {
+        final nova = await _listar();
+        if (minha != leitura || !d.aberto) return;
+        lista = nova;
+        d.atualizar();
+      } catch (e) {
+        if (d.aberto) {
+          app.toast('Não foi possível atualizar a lista de usuários: $e', erro: true);
+        }
+      }
+    }());
   }
 
-  void acao(String metodo, String nome, Map<String, Object?> args) {
+  Future<void> acao(String metodo, String nome, Map<String, Object?> args) async {
     final chave = metodo == 'usuarios.definir_ativo'
         ? 'usuarios.ativar'
         : metodo;
@@ -42,11 +62,15 @@ void abrirUsuarios(App app) {
       app.exigirPermissao(chave, () => acao(metodo, nome, args));
       return;
     }
+    final id = args['usuario_id'] as int;
+    if (!emAndamento.add(id)) return;
     try {
-      ja<Object?>(metodo, {...args, 'por': por.paraJson()});
+      await agora<Object?>(metodo, {...args, 'por': por.paraJson()});
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      emAndamento.remove(id);
     }
     registrar('Usuários: $nome executada');
     recarregar();
@@ -337,7 +361,7 @@ void abrirUsuarios(App app) {
   app.mostrarDialogo(d);
 }
 
-void _novoUsuario(App app, VoidCallback recarregar) {
+Future<void> _novoUsuario(App app, VoidCallback recarregar) async {
   final por = app.autorizadorDaAcao('usuarios.adicionar');
   if (por == null) {
     app.exigirPermissao(
@@ -355,24 +379,36 @@ void _novoUsuario(App app, VoidCallback recarregar) {
     app.toast('Você não pode cadastrar usuários desse nível.', erro: true);
     return;
   }
+  // Multi-seleção dos prestadores que o novo usuário poderá operar.
+  final podeVincular = app.temPermissao('usuarios.prestadores');
+  final lidos = await app.lerParaAbrir(
+    'a janela de novo usuário',
+    () => podeVincular
+        ? agoraLista('cadastro.list_prestadores_para_vincular')
+        : <Map<String, dynamic>>[],
+  );
+  if (lidos == null) return;
+  final prestadores = lidos.$1;
   late final Dialogo d;
   late final TextEditingController login, nome, senha, conf;
   late final Suspensa nivel;
   late final ConferenciaCodigo codigo;
-  // Multi-seleção dos prestadores que o novo usuário poderá operar.
-  final podeVincular = app.temPermissao('usuarios.prestadores');
-  final prestadores = podeVincular
-      ? jaLista('cadastro.list_prestadores_para_vincular')
-      : <Map<String, dynamic>>[];
   final escolhidos = <String>{};
 
   Future<void> criar() async {
-    final msg = ja<String?>('usuarios.validar_credenciais_novas', {
-      'login': login.text,
-      'senha': senha.text,
-      'confirma': conf.text,
-      'nome': nome.text,
-    });
+    final String? msg;
+    try {
+      msg = await agora<String?>('usuarios.validar_credenciais_novas', {
+        'login': login.text,
+        'senha': senha.text,
+        'confirma': conf.text,
+        'nome': nome.text,
+      });
+    } catch (e) {
+      app.toast('$e', erro: true);
+      return;
+    }
+    if (!d.aberto) return;
     if (msg != null && msg.isNotEmpty) {
       app.toast(msg, erro: true);
       return;
@@ -597,7 +633,7 @@ void _novoUsuario(App app, VoidCallback recarregar) {
 }
 
 /// Ver/adicionar/remover os prestadores que o usuário pode operar, no lugar.
-void gerirPrestadores(App app, Usuario alvo) {
+Future<void> gerirPrestadores(App app, Usuario alvo) async {
   final por = app.autorizadorDaAcao('usuarios.prestadores');
   if (por == null) {
     app.exigirPermissao(
@@ -610,22 +646,38 @@ void gerirPrestadores(App app, Usuario alvo) {
     app.toast('O master já opera todos os prestadores.', erro: true);
     return;
   }
+  Future<(List<Map<String, dynamic>>, List<String>, Set<String>)> ler(
+    FutureOr<List<Map<String, dynamic>>> todos,
+  ) async {
+    final lista = await todos;
+    final vinc = (await agora<List>('usuarios.prestadores_vinculados', {
+      'usuario_id': alvo.id,
+    })).cast<String>().toList()..sort();
+    final perm = (await agora<List>('usuarios.prestadores_permitidos', {
+      'usuario': alvo.paraJson(),
+    })).cast<String>().toSet();
+    return (lista, vinc, perm);
+  }
+
+  final lido = await app.lerParaAbrir(
+    "os prestadores de '${alvo.login.toUpperCase()}'",
+    () => ler(agoraLista('cadastro.list_prestadores_para_vincular')),
+  );
+  if (lido == null) return;
   late final Dialogo d;
-  final todos = jaLista('cadastro.list_prestadores_para_vincular');
+  final todos = lido.$1.$1;
   final nomes = {
     for (final p in todos) p['documento'] as String: p['display'] as String,
   };
   late final Suspensa ddAdd;
   var vinculados = <String>[];
   var permitidos = <String>{};
+  var leitura = 0;
+  var gravando = false;
 
-  void refazer() {
-    vinculados = ja<List>('usuarios.prestadores_vinculados', {
-      'usuario_id': alvo.id,
-    }).cast<String>().toList()..sort();
-    permitidos = ja<List>('usuarios.prestadores_permitidos', {
-      'usuario': alvo.paraJson(),
-    }).cast<String>().toSet();
+  void mostrar(List<String> vinc, Set<String> perm) {
+    vinculados = vinc;
+    permitidos = perm;
     ddAdd.opcoes = [
       for (final p in todos)
         if (!permitidos.contains(p['documento']))
@@ -636,9 +688,25 @@ void gerirPrestadores(App app, Usuario alvo) {
     ddAdd.avisar();
   }
 
-  void vincular(String doc, bool ligar) {
+  Future<void> refazer() async {
+    final minha = ++leitura;
     try {
-      ja<Object?>(
+      final (_, vinc, perm) = await ler(todos);
+      if (minha != leitura || !d.aberto) return;
+      mostrar(vinc, perm);
+    } catch (e) {
+      if (d.aberto) {
+        app.toast('Não foi possível atualizar os prestadores do usuário: $e', erro: true);
+      }
+    }
+  }
+
+  Future<void> vincular(String doc, bool ligar) async {
+    // Um pedido por vez: a lista mostrada vem da resposta do anterior.
+    if (gravando) return;
+    gravando = true;
+    try {
+      await agora<Object?>(
         ligar
             ? 'usuarios.vincular_prestador'
             : 'usuarios.desvincular_prestador',
@@ -647,17 +715,22 @@ void gerirPrestadores(App app, Usuario alvo) {
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      gravando = false;
     }
     registrar(
       'Prestador ${formatarDocumento(doc)} '
       '${ligar ? 'liberado para o' : 'removido do'} usuário #${alvo.id} ${alvo.login}',
     );
-    refazer();
-    if (alvo.id == app.usuario.id) {
-      app.recarregarPrestadores();
-      if (ligar && app.prestador.isEmpty) app.trocarPrestador(doc);
-      if (!ligar && app.prestador == doc) {
-        app.trocarPrestador(app.ddPrestador.opcoes.firstOrNull?.chave ?? '');
+    await refazer();
+    if (alvo.id == app.usuario.id && app.viva) {
+      if (!await app.recarregarPrestadores()) return;
+      if (ligar && app.prestador.isEmpty) {
+        await app.trocarPrestador(doc);
+      } else if (!ligar && app.prestador == doc) {
+        await app.trocarPrestador(
+          app.ddPrestador.opcoes.firstOrNull?.chave ?? '',
+        );
       }
     }
   }
@@ -771,7 +844,7 @@ void gerirPrestadores(App app, Usuario alvo) {
   );
   ddAdd = d.suspensa();
   app.mostrarDialogo(d);
-  refazer();
+  mostrar(lido.$1.$2, lido.$1.$3);
 }
 
 /// Confirma e EXCLUI (apaga) o usuário — não apenas desativa.
@@ -784,15 +857,20 @@ void _confirmarExclusao(App app, Usuario alvo, VoidCallback recarregar) {
     );
     return;
   }
-  void remover() {
+  var excluindo = false;
+  Future<void> remover() async {
+    if (excluindo) return;
+    excluindo = true;
     try {
-      ja<Object?>('usuarios.excluir', {
+      await agora<Object?>('usuarios.excluir', {
         'usuario_id': alvo.id,
         'por': por.paraJson(),
       });
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      excluindo = false;
     }
     registrar(
       'Usuário #${alvo.id} ${alvo.login} EXCLUÍDO (por nível ${por.nivel})',

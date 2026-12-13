@@ -121,16 +121,6 @@ pub(crate) fn com_acesso_interno<T>(metodo: &str, executar: impl FnOnce() -> Res
     executar()
 }
 
-pub(crate) fn envelope(resultado: Res<Value>) -> Value {
-    match resultado {
-        Ok(v) => json!({ "ok": v }),
-        Err(e) => match e.dados {
-            Some(d) => json!({ "erro": { "tipo": e.tipo, "msg": e.msg, "dados": d } }),
-            None => json!({ "erro": { "tipo": e.tipo, "msg": e.msg } }),
-        },
-    }
-}
-
 // ---- cancelamento ------------------------------------------------------------------ //
 // Quem começa uma operação demorada manda uma FICHA (um texto qualquer, único); para cancelar,
 // a tela chama `nucleo.cancelar` com a mesma ficha.
@@ -161,25 +151,7 @@ pub(crate) fn esquecer_cliente(pid: u32) {
 }
 
 // ---- leitura de argumentos --------------------------------------------------------- //
-pub(crate) fn texto<'a>(a: &'a Value, nome: &str) -> Res<&'a str> {
-    a.get(nome)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Erro::valor(format!("argumento '{nome}' ausente")))
-}
-
-pub(crate) fn texto_ou<'a>(a: &'a Value, nome: &str, padrao: &'a str) -> &'a str {
-    a.get(nome).and_then(Value::as_str).unwrap_or(padrao)
-}
-
-pub(crate) fn inteiro(a: &Value, nome: &str) -> Res<i64> {
-    a.get(nome)
-        .and_then(Value::as_i64)
-        .ok_or_else(|| Erro::valor(format!("argumento '{nome}' ausente")))
-}
-
-pub(crate) fn logico(a: &Value, nome: &str) -> bool {
-    a.get(nome).and_then(Value::as_bool).unwrap_or(false)
-}
+pub(crate) use crate::argumentos::{envelope, inteiro, js, lista_de_textos, logico, texto, texto_ou};
 
 pub(crate) fn usuario(a: &Value, nome: &str) -> Res<Usuario> {
     let v = a
@@ -195,17 +167,6 @@ fn autorizador(a: &Value, nome: &str, chave: &str) -> Res<Usuario> {
     crate::permissoes::validar_actor(chave, serde_json::from_value(valor.clone())?)
 }
 
-pub(crate) fn lista_de_textos(a: &Value, nome: &str) -> Vec<String> {
-    a.get(nome)
-        .and_then(Value::as_array)
-        .map(|v| {
-            v.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 pub(crate) fn bytes_b64(a: &Value, nome: &str) -> Res<Option<Vec<u8>>> {
     match a.get(nome) {
         None | Some(Value::Null) => Ok(None),
@@ -218,10 +179,6 @@ pub(crate) fn bytes_b64(a: &Value, nome: &str) -> Res<Option<Vec<u8>>> {
             })?))
         }
     }
-}
-
-pub(crate) fn js<T: serde::Serialize>(v: T) -> Res<Value> {
-    Ok(serde_json::to_value(v)?)
 }
 
 fn chave_preferencia(a: &Value, gravar: bool) -> Res<String> {
@@ -246,6 +203,9 @@ fn executar(metodo: &str, a: &Value, avisar: Avisar) -> Res<Value> {
     crate::permissoes::checar_escopo(metodo, a)?;
     crate::permissoes::checar_metodo(metodo, a)?;
     if metodo.starts_with("lotes.") { return crate::lotes::executar(metodo,a); }
+    if let Some(r) = crate::despacho_local::despachar(metodo, a) {
+        return r;
+    }
     match metodo {
         "nucleo.cancelar" => {
             cancelar(texto(a, "ficha")?);

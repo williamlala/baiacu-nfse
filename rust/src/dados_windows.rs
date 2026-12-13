@@ -545,10 +545,16 @@ impl Drop for Tarefa {
     }
 }
 
+/// Quem pode abrir o canal de dados. Os usuários autenticados recebem 0x100083 = SYNCHRONIZE |
+/// FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA, sem FILE_CREATE_PIPE_INSTANCE. O
+/// CreateFileW do Windows sempre pede FILE_READ_ATTRIBUTES junto: com 0x100003 (até a 1.1.1.1),
+/// só o administrador com o token completo abria o canal; o usuário comum e o administrador
+/// com o UAC ligado recebiam "acesso negado" em toda chamada.
+const SDDL_PIPE: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;SU)(A;;0x100083;;;AU)";
+
 fn criar_pipe(nome: &str, primeiro: bool) -> io::Result<File> {
     let mut descritor: *mut c_void = null_mut();
-    // 0x100003 = SYNCHRONIZE | FILE_READ_DATA | FILE_WRITE_DATA, sem FILE_CREATE_PIPE_INSTANCE.
-    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;SU)(A;;0x100003;;;AU)");
+    let sddl = wide(SDDL_PIPE);
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -726,6 +732,22 @@ fn servico_main(_: Vec<OsString>) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    /// O usuário comum (e o administrador com o UAC ligado) só entra pela regra dos usuários
+    /// autenticados. O CreateFileW pede FILE_READ_ATTRIBUTES e SYNCHRONIZE além do que o
+    /// Baiacu pede; criar outra instância do canal continua proibido.
+    #[test]
+    fn usuario_comum_abre_o_canal_mas_nao_cria_instancia() {
+        let mascara = SDDL_PIPE
+            .split(')')
+            .find_map(|ace| ace.strip_prefix("(A;;0x").and_then(|r| r.strip_suffix(";;;AU")))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .expect("regra dos usuários autenticados");
+        let pedido_pelo_windows = FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE | 0x80;
+        assert_eq!(mascara & pedido_pelo_windows, pedido_pelo_windows);
+        // FILE_CREATE_PIPE_INSTANCE (0x4): só o serviço cria instâncias do canal.
+        assert_eq!(mascara & 0x4, 0);
+    }
 
     #[test]
     fn pipe_impersona_o_cliente_e_transporta_resposta_maior_que_o_buffer() -> io::Result<()> {

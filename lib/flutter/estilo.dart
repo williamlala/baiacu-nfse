@@ -390,6 +390,27 @@ abstract final class TamanhosDadosCliente {
     altura: 40,
     id: 'TamanhosDadosCliente.botaoBuscarCEP',
   );
+
+  /// "O endereço do cliente está sem número…" (janela Endereço sem número)
+  static const rotuloEnderecoSemNumero = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosDadosCliente.rotuloEnderecoSemNumero',
+  );
+
+  /// Voltar (janela Endereço sem número)
+  static const botaoVoltarSemNumero = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosDadosCliente.botaoVoltarSemNumero',
+  );
+
+  /// Salvar sem número (S/N)
+  static const botaoSalvarSemNumero = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosDadosCliente.botaoSalvarSemNumero',
+  );
 }
 
 /// Serviços e tributos - cadastro do cliente.
@@ -776,6 +797,13 @@ abstract final class TamanhosServicosTributos {
     largura: 250,
     altura: null,
     id: 'TamanhosServicosTributos.campoRetencaoDoISSQN',
+  );
+
+  /// Operações 99 (locação, cessão de bens e condomínio) não têm ISSQN…
+  static const rotuloOperacao99SemIssqn = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosServicosTributos.rotuloOperacao99SemIssqn',
   );
 
   /// Destinatário é o próprio adquirente?
@@ -2261,23 +2289,23 @@ abstract final class TamanhosConsultar {
     id: 'TamanhosConsultar.rotuloMensagem',
   );
 
-  /// null
-  static const botaoNull = Tamanho(
-    largura: null,
-    altura: 28,
-    id: 'TamanhosConsultar.botaoNull',
-  );
-
-  /// Resposta da Sefin
-  static const rotuloRespostaDaSefin = Tamanho(
+  /// Estorno: o resto da mensagem, abaixo da manchete (aviso, orientação)
+  static const rotuloDetalheDoEstorno = Tamanho(
     largura: null,
     altura: null,
-    id: 'TamanhosConsultar.rotuloRespostaDaSefin',
+    id: 'TamanhosConsultar.rotuloDetalheDoEstorno',
   );
 
-  /// OK
+  /// Resposta da Sefin (botão de texto ao lado do OK do estorno)
+  static const botaoRespostaDaSefin = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConsultar.botaoRespostaDaSefin',
+  );
+
+  /// OK (automático, como o OK do "Emissão concluída")
   static const botaoOK = Tamanho(
-    largura: 140,
+    largura: null,
     altura: null,
     id: 'TamanhosConsultar.botaoOK',
   );
@@ -2910,6 +2938,13 @@ abstract final class TamanhosTributosEmissao {
     largura: 250,
     altura: null,
     id: 'TamanhosTributosEmissao.campoRetencaoDoISSQN',
+  );
+
+  /// Operações 99 (locação, cessão de bens e condomínio) não têm ISSQN…
+  static const rotuloOperacao99SemIssqn = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosTributosEmissao.rotuloOperacao99SemIssqn',
   );
 
   /// Destinatário é o próprio adquirente?
@@ -4340,6 +4375,11 @@ abstract final class TamanhosPainelServidor {
   static const listaAmbientes = Tamanho(largura: 260, altura: null);
   static const listaCurta = Tamanho(largura: 170, altura: null);
 
+  /// Tolerância a quedas da conexão (aba Servidor): o número, com o rótulo "Tolerância a
+  /// quedas", e a unidade ("Segundos", "Minutos").
+  static const campoTolerancia = Tamanho(largura: 180, altura: null);
+  static const listaUnidadeTolerancia = Tamanho(largura: 150, altura: null);
+
   /// Nível do log: cabe "Debug + trilha da tela".
   static const listaNivelLog = Tamanho(largura: 240, altura: null);
 
@@ -4367,6 +4407,10 @@ abstract final class TamanhosPainelServidor {
   /// Campo da porta nas configurações.
   static const porta = Tamanho(largura: 120, altura: null);
   static const enderecoWeb = Tamanho(largura: 300, altura: null);
+
+  /// Caminhos do endereço web (/baiacu/, /admin/) e o limite de navegadores.
+  static const caminhoWeb = Tamanho(largura: 180, altura: null);
+  static const limiteWeb = Tamanho(largura: 230, altura: null);
   static const codigo = Tamanho(largura: 520);
 
   /// Botão "Gerenciar dispositivos" do cabeçalho.

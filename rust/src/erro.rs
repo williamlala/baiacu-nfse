@@ -83,6 +83,7 @@ impl std::error::Error for Erro {}
 
 /// Erro do SQLite em que o arquivo pode estar perfeito (ocupado, sem permissão, disco) — o
 /// contrário de "não é um banco" / "estragado".
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sqlite_operacional(e: &rusqlite::Error) -> bool {
     use rusqlite::ErrorCode as C;
     match e {
@@ -104,6 +105,7 @@ pub fn sqlite_operacional(e: &rusqlite::Error) -> bool {
 }
 
 /// A mensagem do SQLite, sem enfeite.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn sqlite_msg(e: &rusqlite::Error) -> String {
     match e {
         rusqlite::Error::SqliteFailure(_, Some(m)) => m.clone(),
@@ -111,6 +113,7 @@ pub fn sqlite_msg(e: &rusqlite::Error) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<rusqlite::Error> for Erro {
     fn from(e: rusqlite::Error) -> Self {
         Erro::novo(
@@ -126,7 +129,10 @@ impl From<rusqlite::Error> for Erro {
 
 impl From<std::io::Error> for Erro {
     fn from(e: std::io::Error) -> Self {
-        Erro::os(baiacu_atualizador::clarear_os(&e.to_string()))
+        #[cfg(not(target_arch = "wasm32"))]
+        return Erro::os(baiacu_atualizador::clarear_os(&e.to_string()));
+        #[cfg(target_arch = "wasm32")]
+        Erro::os(e.to_string())
     }
 }
 

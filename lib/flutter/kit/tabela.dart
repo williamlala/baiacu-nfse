@@ -584,7 +584,9 @@ class MenuMais extends StatelessWidget {
         style: _botaoDaLinha.copyWith(alignment: Alignment.center),
         iconSize: Medida.iconeDaLinha,
         clipBehavior: Clip.antiAlias,
-        onSelected: (_) {},
+        // O valor de cada item é o rótulo dele. Sem esta linha, a trilha lia a tela 350 ms
+        // depois do clique, com o menu já fechado, e anotava "clique em área sem texto".
+        onSelected: (rotulo) => Trilha.acao(context, 'escolheu "$rotulo" no menu "Mais ações"'),
         onCanceled: () => Trilha.agendar(),
         onOpened: () => Trilha.acao(context, 'abriu o menu "Mais ações"'),
         itemBuilder: (context) => itens(),
@@ -666,9 +668,9 @@ class SeletorPorPagina extends StatelessWidget {
         style: _botaoDaLinha.copyWith(alignment: Alignment.center),
         iconSize: Medida.iconeDaLinha,
         clipBehavior: Clip.antiAlias,
-        onSelected: (_) {},
+        onSelected: (n) => Trilha.acao(context, 'escolheu $n itens por página'),
         onCanceled: () {},
-        onOpened: () {},
+        onOpened: () => Trilha.acao(context, 'abriu o menu "Itens por página"'),
         itemBuilder: (context) => [
           for (final n in tamanhosDePagina)
             PopupMenuItem<String>(

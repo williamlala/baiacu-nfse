@@ -22,6 +22,7 @@ pub const CLARIDADE_MIN: f64 = 0.75;
 /// Curso das BARRAS da tela: só a faixa dos tons suaves, para o arrasto não ser nervoso.
 pub const CONTROLE_INTENSIDADE_MAX: f64 = 0.25;
 pub const CONTROLE_CLARIDADE_MIN: f64 = 0.85;
+#[cfg(not(target_arch = "wasm32"))]
 const CHAVE: &str = "ui.aparencia";
 
 fn hex(r: f64, g: f64, b: f64) -> String {
@@ -184,6 +185,7 @@ pub fn superficies(fundo: &str, cartoes: &str) -> Res<Value> {
 
 /// Cores salvas (ou o padrão): (fundo, cartões). Nunca falha: aparência não pode impedir o
 /// programa de abrir.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn carregar() -> (String, String) {
     let padrao = (PADRAO.0.to_string(), PADRAO.1.to_string());
     let ler = || -> Res<(String, String)> {
@@ -207,6 +209,7 @@ pub fn carregar() -> (String, String) {
     ler().unwrap_or(padrao)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn salvar(fundo: &str, cartoes: &str) -> Res<(String, String)> {
     let cores = (validar(fundo)?, validar(cartoes)?);
     crate::preferencias_locais::definir_meta(

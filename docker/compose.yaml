@@ -3,7 +3,7 @@ services:
     image: ${BAIACU_IMAGEM:-baiacu-nfse-server:latest}
     restart: unless-stopped
     stop_grace_period: 30s
-    # Rede do próprio servidor: as portas e o endereço do Painel WEB configurados no Baiacu
+    # Rede do próprio servidor: as portas e o endereço da aba WEB configurados no Baiacu
     # são os reais, sem remapeamento. Depois da instalação o painel escuta só em 127.0.0.1;
     # a porta dos computadores (8443) é aberta quando o database é configurado.
     network_mode: host

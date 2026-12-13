@@ -93,13 +93,19 @@ impl Acesso {
         }
         let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
         tls.set_certificate_chain_file(&certificado).map_err(|_| {
-            io::Error::other("O certificado do painel web (painel-web/certificado.pem) é inválido.")
+            io::Error::other("O certificado HTTPS da aba WEB (painel-web/certificado.pem) é inválido.")
         })?;
         tls.set_private_key_file(&chave, openssl::ssl::SslFiletype::PEM).map_err(|_| {
-            io::Error::other("A chave do painel web (painel-web/chave.pem) é inválida.")
+            io::Error::other("A chave do certificado HTTPS da aba WEB (painel-web/chave.pem) é inválida.")
         })?;
         tls.check_private_key()?;
         Ok(tls.build())
+    }
+
+    /// O que a ponte do Baiacu Web usa para entrar na porta dos computadores deste servidor: o
+    /// código de acesso em vigor e o sha256 do certificado (conferido do outro lado da conexão).
+    pub(super) fn credencial_local(&self) -> (String, [u8; 32]) {
+        (self.segredos.codigo.clone(), sha256(&self.segredos.certificado))
     }
 
     pub(super) fn observar(&self) -> watch::Receiver<[u8; 32]> {

@@ -10,9 +10,11 @@ import 'app.dart';
 import 'fogos.dart';
 
 /// Depois de uma NFS-e emitida: diz se é a primeira em produção (a hora da janela, uma vez só).
-bool doacaoAposEmissao({required bool producao}) {
+/// Na hora no Windows; no navegador, o servidor guarda a contagem.
+Future<bool> doacaoAposEmissao({required bool producao}) async {
   try {
-    return ja<bool>('doacao.apos_emissao', {'producao': producao});
+    final v = agora<bool>('doacao.apos_emissao', {'producao': producao});
+    return v is Future<bool> ? await v : v;
   } catch (_) {
     return false;
   }

@@ -73,12 +73,24 @@ enum Acao {
         autorizacao: String,
     },
     Porta { porta: u16, #[serde(default)] autorizacao: String },
-    /// Liga ou desliga o painel web e define o endereço e a porta dele.
+    /// Aba WEB, cartão Painel Servidor: liga ou desliga o painel pelo navegador e define o IP,
+    /// a porta HTTPS (os mesmos do Baiacu Cliente WEB) e o caminho dele.
     PainelWeb {
         ativo: bool,
         #[serde(default)]
         endereco: String,
         porta: u16,
+        #[serde(default)]
+        caminho: Option<String>,
+        #[serde(default)]
+        autorizacao: String,
+    },
+    /// Aba WEB, cartão Baiacu Cliente WEB: liga ou desliga o Baiacu no navegador e define o
+    /// caminho e o máximo de conexões.
+    ClienteWeb {
+        ativo: bool,
+        limite: u16,
+        caminho: String,
         #[serde(default)]
         autorizacao: String,
     },
@@ -420,8 +432,8 @@ fn atender(acao: Acao, exclusiva: &Mutex<()>, progresso: &dyn Fn(&Value)) -> Res
             let _vez = exclusiva()?;
             let servico = servico()?;
             let mut configuracao = Config::ler()?;
-            if configuracao.painel_web().ativo && configuracao.painel_web().porta == porta {
-                return Err(io::Error::other("Esta porta é a do painel web. Escolha outra.").into());
+            if configuracao.porta_web_aberta() && configuracao.painel_web().porta == porta {
+                return Err(io::Error::other("Esta porta é a porta HTTPS da aba WEB. Escolha outra.").into());
             }
             windows::parar(&servico)?;
             configuracao.porta = porta;
@@ -430,16 +442,34 @@ fn atender(acao: Acao, exclusiva: &Mutex<()>, progresso: &dyn Fn(&Value)) -> Res
             windows::iniciar(&servico)?;
             Ok(Value::Null)
         }
-        Acao::PainelWeb { ativo, endereco, porta, autorizacao } => {
+        Acao::PainelWeb { ativo, endereco, porta, caminho, autorizacao } => {
             let quem = confirmado(&autorizacao)?;
             let _vez = exclusiva()?;
-            let valor = painel_web(ativo, &endereco, porta)?;
+            let mut configuracao = Config::ler()?;
+            // A porta WEB roda no serviço: ele reinicia para valer. O Firewall do Windows já libera
+            // o servidor (a regra do instalador é do programa, não da porta).
+            configuracao.definir_painel_web(ativo, &endereco, porta, caminho.as_deref())?;
             registrar(&quem, &format!(
-                "painel_web={} endereco={} porta={porta}",
-                if ativo { "ligado" } else { "desligado" },
-                endereco.trim()
+                "painel_servidor_alterado ativo={} endereco={} porta={porta} caminho={}",
+                if ativo { "sim" } else { "nao" },
+                endereco.trim(),
+                configuracao.painel_web().caminho,
             ));
-            Ok(valor)
+            let aviso = reiniciar_servico();
+            com_aviso(json!({"painel_web": configuracao.painel_web()}), aviso)
+        }
+        Acao::ClienteWeb { ativo, limite, caminho, autorizacao } => {
+            let quem = confirmado(&autorizacao)?;
+            let _vez = exclusiva()?;
+            let mut configuracao = Config::ler()?;
+            configuracao.definir_cliente_web(ativo, limite, &caminho)?;
+            registrar(&quem, &format!(
+                "cliente_web_alterado ativo={} limite={limite} caminho={}",
+                if ativo { "sim" } else { "nao" },
+                configuracao.cliente_web().caminho,
+            ));
+            let aviso = reiniciar_servico();
+            com_aviso(json!({"cliente_web": configuracao.cliente_web(), "painel_web": configuracao.painel_web()}), aviso)
         }
         Acao::SelecionarDatabase { pasta, autorizacao } => {
             let quem = confirmado_se_houver_database(&autorizacao)?;
@@ -634,6 +664,8 @@ fn estado(desde: u64) -> Resultado {
         "pasta_padrao_livre": !config::existe_database(&config::dados()?),
         "porta": configuracao.porta,
         "painel_web": configuracao.painel_web(),
+        "cliente_web": configuracao.cliente_web(),
+        "baiacu_web_instalado": config::pasta_baiacu_web().is_some_and(|p| p.join("index.html").is_file()),
         "logs": config::logs()?,
         "logs_painel": config::logs_painel()?,
         // O painel só monta a trilha da tela quando o nível do log pede.
@@ -746,11 +778,3 @@ fn criar_database(
     Ok(json!({"senha_mestra": senha_mestra, "database": raiz.join("database"), "aviso": aviso}))
 }
 
-/// Liga, desliga ou muda o painel web. O painel web roda no serviço: ele reinicia para valer.
-/// O Firewall do Windows já libera o servidor (a regra do instalador é do programa, não da porta).
-fn painel_web(ativo: bool, endereco: &str, porta: u16) -> Resultado {
-    let mut configuracao = Config::ler()?;
-    configuracao.definir_painel_web(ativo, endereco, porta)?;
-    let aviso = reiniciar_servico();
-    com_aviso(json!({"painel_web": configuracao.painel_web()}), aviso)
-}

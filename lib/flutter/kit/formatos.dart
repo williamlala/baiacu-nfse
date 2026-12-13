@@ -2,8 +2,42 @@ library;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
-import '../nucleo.dart'
-    if (dart.library.js_interop) '../acesso/nucleo_acesso_web.dart';
+import '../nucleo.dart';
+
+/// Tolerância a quedas da conexão, em segundos, como aparece para quem usa o programa: minutos
+/// inteiros ou com meio minuto ("1,5 minuto", "2,5 minutos"); o resto, em segundos. Igual a
+/// `servidor_regras::rotulo_tolerancia` do núcleo.
+String rotuloTolerancia(int segundos) => switch (segundos) {
+  60 => '1 minuto',
+  90 => '1,5 minuto',
+  < 60 => '$segundos segundos',
+  _ when segundos % 60 == 0 => '${segundos ~/ 60} minutos',
+  _ when segundos % 30 == 0 => '${segundos ~/ 60},5 minutos',
+  _ => '$segundos segundos',
+};
+
+/// Segundos da tolerância digitada (segundos inteiros, ou minutos com vírgula ou ponto, como
+/// "1,5"); minutos quebrados viram o segundo mais próximo. `null` se o texto não é um número.
+/// Igual a `servidor_regras::ler_tolerancia` do núcleo, que também confere os limites.
+int? segundosDaTolerancia(String texto, {required bool emMinutos}) {
+  final t = texto.trim().replaceAll(',', '.');
+  if (!emMinutos) return RegExp(r'^-?\d+$').hasMatch(t) ? int.tryParse(t) : null;
+  if (!RegExp(r'^(\d+\.?\d*|\.\d+)$').hasMatch(t)) return null;
+  final minutos = double.tryParse(t);
+  if (minutos == null || !minutos.isFinite || minutos > 1e6) return null;
+  return (minutos * 60).round();
+}
+
+/// A tolerância como número no campo do painel, na unidade escolhida ("90"; "1,5", "1,25").
+String textoDaTolerancia(int segundos, {required bool emMinutos}) {
+  if (!emMinutos) return '$segundos';
+  final t = (segundos / 60).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+  return t.replaceAll('.', ',');
+}
+
+/// A unidade que mostra a tolerância com um número curto: minutos para os inteiros e os de meio
+/// minuto a partir de 1 minuto; segundos para o resto.
+bool toleranciaEmMinutos(int segundos) => segundos >= 60 && segundos % 30 == 0;
 
 String brlDigitos(String s) {
   final d = s.replaceAll(RegExp(r'[^0-9]'), '');

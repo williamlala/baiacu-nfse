@@ -293,6 +293,8 @@ class _BotaoBuscaState extends State<BotaoBusca> {
           ? SystemMouseCursors.basic
           : SystemMouseCursors.click,
       aoTocar: (widget.inerte || travado(context)) ? null : widget.aoClicar,
+      // Só ícone: sem isto a trilha registrava "clique em um controle sem texto".
+      trilha: widget.texto,
       child: Ct(
         largura:
             ajusteLayout(context, widget.idLayout).largura ?? widget.largura,
@@ -630,10 +632,12 @@ void abrirNovoPrestador(App app) {
       }
     }
     if (!app.viva || !d.aberto) return;
-    app.recarregarPrestadores();
+    await app.recarregarPrestadores();
+    if (!app.viva || !d.aberto) return;
     final podeOperar = app.ddPrestador.opcoes.any((o) => o.chave == criado);
     app.fecharEsta(d);
-    if (podeOperar) app.trocarPrestador(criado);
+    if (podeOperar) await app.trocarPrestador(criado);
+    if (!app.viva) return;
     app.toast(
       podeOperar
           ? (completadoVale()

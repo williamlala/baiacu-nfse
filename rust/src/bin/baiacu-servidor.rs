@@ -144,9 +144,10 @@ fn logs(pasta: io::Result<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// O servidor no Linux (contêiner): o mesmo motor do serviço do Windows, com o painel web. Para
-/// limpo com SIGTERM (`docker stop`) ou Ctrl+C. Quando a configuração muda pelo painel web, sai
-/// com o código 3 e a política de reinício do contêiner o traz de volta.
+/// O servidor no Linux (contêiner): o mesmo motor do serviço do Windows, com a aba WEB (Painel
+/// Servidor e Baiacu Cliente WEB). Para limpo com SIGTERM (`docker stop`) ou Ctrl+C. Quando a
+/// configuração muda pelo painel (navegador ou terminal), sai com o código 3 e a política de
+/// reinício do contêiner o traz de volta.
 #[cfg(not(windows))]
 fn servir_linux() -> Result<(), Box<dyn std::error::Error>> {
     let dados = config::dados()?;
@@ -196,6 +197,84 @@ fn servir_linux() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// O texto de `--help`: todas as opções aceitas e os padrões em vigor. Mude junto com as opções,
+/// os padrões (`config.rs`, `servidor_regras.rs`) e o painel de terminal.
+fn ajuda() -> String {
+    #[cfg(windows)]
+    const SISTEMA: &str = concat!(
+        "Windows (Baiacu NFS-e Server instalado; o instalador configura o serviço e o painel):\n",
+        "  baiacu_servico.exe                    Abre o painel do servidor (pede permissão de administrador).\n",
+        "  baiacu_servico.exe --painel           O mesmo.\n",
+        "  baiacu_servico.exe --servico          Usado pelo serviço BaiacuNFSeServer.\n",
+        "  baiacu_servico.exe --instalar         Usados pelo instalador e pela desinstalação:\n",
+        "  baiacu_servico.exe --parar-servico      registram, param ou removem o serviço.\n",
+        "  baiacu_servico.exe --desinstalar\n",
+        "  Dados, configuração e logs: ProgramData\\Baiacu NFS-e Server.\n",
+    );
+    #[cfg(windows)]
+    const EXE: &str = "baiacu_servico.exe";
+    #[cfg(windows)]
+    const INTERNOS: &str = "--painel-ponte, --database";
+    #[cfg(not(windows))]
+    const SISTEMA: &str = concat!(
+        "Linux (contêiner):\n",
+        "  baiacu-servidor --servir              Inicia o servidor. Para com SIGTERM (docker stop) ou Ctrl+C;\n",
+        "                                        sai com o código 3 para reiniciar quando a configuração muda.\n",
+        "  baiacu-servidor --painel-terminal     Administração pelo terminal (o mesmo que baiacu-painel).\n",
+        "  Dados, configuração e logs: BAIACU_DADOS (padrão /dados).\n",
+    );
+    #[cfg(not(windows))]
+    const EXE: &str = "baiacu-servidor";
+    #[cfg(not(windows))]
+    const INTERNOS: &str = "--database";
+    format!(
+        concat!(
+            "Baiacu NFS-e Server {versao}\n\n",
+            "  --version                             Mostra a versão.\n",
+            "  --help, -h                            Mostra esta ajuda.\n\n",
+            "{sistema}\n",
+            "Ferramentas (Windows e Linux):\n",
+            "  {exe} <pasta de dados> <IP:porta> <certificado PEM> <chave TLS PEM>\n",
+            "                                        Servidor avulso, sem painel; exige BAIACU_CODIGO_CONEXAO.\n",
+            "  {exe} --importar-postgres <cópia SQLCipher>\n",
+            "                                        Importa a cópia para o PostgreSQL de BAIACU_POSTGRES_URL;\n",
+            "                                        a senha mestra vem pela entrada padrão.\n",
+            "  {exe} --preparar-emissao-piloto <prestador> <série> <último número>\n",
+            "                                        Prepara a série de homologação no PostgreSQL.\n",
+            "  Internos (o próprio servidor usa): {internos}.\n\n",
+            "Padrões:\n",
+            "  Porta dos clientes {porta}.\n",
+            "  WEB (painel: Configurações do servidor > WEB; terminal: Portas e WEB), porta HTTPS {porta_web}:\n",
+            "    Painel Servidor (o painel pelo navegador): {web}, no caminho {caminho_painel}.\n",
+            "    Baiacu Cliente WEB (o Baiacu pelo navegador): desativado, no caminho {caminho_baiacu}, com até {limite_web}\n",
+            "    conexões ao mesmo tempo (máximo de conexões: de 1 a {limite_web_maximo}). Usa o IP e a porta do Painel Servidor.\n",
+            "  Tolerância a quedas da conexão: {tolerancia}, de {tolerancia_minima} a {tolerancia_maxima} (painel: Servidor > Conexão; terminal: Computadores).\n\n",
+            "Variáveis de ambiente:\n",
+            "  BAIACU_DADOS           Linux: pasta de dados (padrão /dados).\n",
+            "  BAIACU_PAINEL_WEB      Pasta do painel para o navegador (padrão: painel-web ao lado do executável).\n",
+            "  BAIACU_WEB             Pasta do Baiacu para o navegador (padrão: baiacu-web ao lado do executável).\n",
+            "  BAIACU_CODIGO_CONEXAO  Código de acesso dos clientes no servidor avulso.\n",
+            "  BAIACU_POSTGRES_URL    Banco PostgreSQL do servidor avulso e das ferramentas.\n",
+            "  BAIACU_POSTGRES_CA     Certificado da autoridade que assina o TLS do PostgreSQL.\n",
+            "  BAIACU_SERVER_DEBUG    =1 grava o diagnóstico do servidor e =0 não grava, qualquer que seja o nível do log.",
+        ),
+        versao = nucleo::atualizacao::VERSAO,
+        sistema = SISTEMA,
+        exe = EXE,
+        internos = INTERNOS,
+        porta = config::PORTA_PADRAO,
+        porta_web = config::PORTA_WEB_PADRAO,
+        web = if cfg!(windows) { "desativado até ser ativado no painel" } else { "ativado" },
+        caminho_painel = config::CAMINHO_PAINEL_PADRAO,
+        caminho_baiacu = config::CAMINHO_BAIACU_WEB_PADRAO,
+        limite_web = config::LIMITE_WEB_PADRAO,
+        limite_web_maximo = config::LIMITE_WEB_MAXIMO,
+        tolerancia = nucleo::servidor_regras::rotulo_tolerancia(nucleo::servidor_regras::TOLERANCIA_PADRAO),
+        tolerancia_minima = nucleo::servidor_regras::rotulo_tolerancia(nucleo::servidor_regras::TOLERANCIA_MINIMA),
+        tolerancia_maxima = nucleo::servidor_regras::rotulo_tolerancia(nucleo::servidor_regras::TOLERANCIA_MAXIMA),
+    )
+}
+
 /// Erros saem como frase (no terminal e no `docker compose logs`), nunca no formato de depuração
 /// do Rust (`Error: Custom { kind: Other, ... }`).
 fn main() -> std::process::ExitCode {
@@ -241,17 +320,7 @@ fn executar() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         if opcao == "--help" || opcao == "-h" {
-            println!(concat!(
-                "Baiacu NFS-e Server\n",
-                "  baiacu-servidor --servir   (Linux: dados em BAIACU_DADOS, padrão /dados; painel web na porta 8444)\n",
-                "  baiacu-servidor --painel-terminal   (Linux: administração pelo terminal)\n",
-                "  baiacu-servidor <pasta de dados> <IP:porta> <certificado PEM> <chave TLS PEM>\n",
-                "  baiacu-servidor --importar-postgres <cópia SQLCipher>\n",
-                "  baiacu-servidor --preparar-emissao-piloto <prestador> <série> <último número>\n",
-                "  No Windows, instale o Baiacu NFS-e Server: o serviço e o painel são configurados pelo instalador.\n",
-                "\nConfigure BAIACU_CODIGO_CONEXAO. Para PostgreSQL, configure BAIACU_POSTGRES_URL.\n",
-                "O diagnóstico do servidor segue o nível do log (debug grava). BAIACU_SERVER_DEBUG=1 liga e =0 desliga, qualquer que seja o nível."
-            ));
+            println!("{}", ajuda());
             return Ok(());
         }
     }

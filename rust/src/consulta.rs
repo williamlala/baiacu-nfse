@@ -13,6 +13,9 @@ use serde_json::{Map, Value, json};
 use crate::erro::{Erro, Res};
 use crate::rede::{Resposta, Sessao, Tempo};
 use crate::texto::{aparar, only_digits};
+
+// Os endereços da consulta pública rodam também no navegador (consulta_puro.rs).
+pub use crate::consulta_puro::{url_consulta_nfse, url_consulta_nfse_completa};
 use crate::{caminhos, jsonpy};
 
 const TEMPO: Tempo = Tempo {
@@ -561,22 +564,3 @@ pub fn listar_municipios() -> Vec<(String, String, String)> {
     dados
 }
 
-/// Link público da consulta de NFS-e, de acordo com o ambiente da emissão. Sem ambiente válido,
-/// assume produção.
-pub fn url_consulta_nfse(ambiente: &str) -> &'static str {
-    if aparar(ambiente) == "2" {
-        "https://www.producaorestrita.nfse.gov.br/consultapublica"
-    } else {
-        "https://www.nfse.gov.br/consultapublica"
-    }
-}
-
-/// Link da consulta pública que já abre NA NOTA (chave na própria URL).
-pub fn url_consulta_nfse_completa(chave: &str, ambiente: &str) -> String {
-    let host = if aparar(ambiente) == "2" {
-        "www.producaorestrita.nfse.gov.br"
-    } else {
-        "www.nfse.gov.br"
-    };
-    format!("https://{host}/ConsultaPublica/?tpc=1&chave={chave}")
-}

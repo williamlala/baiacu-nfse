@@ -5,6 +5,8 @@
 !build/
 !build/web/
 !build/web/**
+!build/baiacu-web/
+!build/baiacu-web/**
 !rust/
 !rust/Cargo.toml
 !rust/Cargo.lock
@@ -13,6 +15,10 @@
 !rust/atualizador/Cargo.toml
 !rust/atualizador/src/
 !rust/atualizador/src/**
+!rust/pasta_instalador/
+!rust/pasta_instalador/Cargo.toml
+!rust/pasta_instalador/src/
+!rust/pasta_instalador/src/**
 !rust/recursos/
 !rust/recursos/**
 !rust/src/

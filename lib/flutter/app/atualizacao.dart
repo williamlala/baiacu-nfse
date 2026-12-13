@@ -5,6 +5,7 @@
 // e o abre com permissão de administrador; o programa fecha para ele trocar os arquivos.
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../kit/flet.dart';
@@ -25,6 +26,8 @@ Future<void> procurarAtualizacao(
   bool automatica = false,
   bool aoEntrar = false,
 }) async {
+  // No navegador não há programa para atualizar: a página vem do servidor e muda com ele.
+  if (kIsWeb) return;
   if (automatica) {
     if (!app.temPermissao('config.atualizacao.preparar', somenteLogado: true))
       return;
@@ -64,7 +67,8 @@ final _concluirOferecido = Expando<bool>();
 /// dados): falta rodar o instalador desta versão uma vez. Quem pode instalar atualizações vê o
 /// convite uma vez por sessão; ele fica também em Configurações › Avançado › Atualizações.
 void oferecerConcluirAtualizacao(App app) {
-  if (!app.viva || _concluirOferecido[app] == true) return;
+  // No navegador não há instalação para concluir.
+  if (kIsWeb || !app.viva || _concluirOferecido[app] == true) return;
   if (!app.temPermissao('config.atualizacao.instalar', somenteLogado: true)) {
     return;
   }

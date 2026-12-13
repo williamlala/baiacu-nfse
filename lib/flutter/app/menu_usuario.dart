@@ -8,6 +8,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../kit/arquivos.dart';
@@ -85,13 +86,18 @@ class MenuUsuario extends StatelessWidget {
           clipBehavior: Clip.none,
           onSelected: (_) {},
           onCanceled: () {},
-          onOpened: () {},
+          // O botão e os itens são do Material: sem estas linhas, a trilha os via como
+          // "área sem texto".
+          onOpened: () => Trilha.acao(context, 'abriu o menu do usuário'),
           itemBuilder: (context) => [
             PopupMenuItem<String>(
               value: 'menu',
               height: 48,
               mouseCursor: SystemMouseCursors.click,
-              onTap: () => abrirMenuUsuario(app),
+              onTap: () {
+                Trilha.acao(context, 'clique em "Menu"');
+                abrirMenuUsuario(app);
+              },
               child: Tx(
                 'Menu',
                 largura: TamanhosMenuUsuario.rotuloMenu.largura,
@@ -103,7 +109,10 @@ class MenuUsuario extends StatelessWidget {
               value: 'sair',
               height: 48,
               mouseCursor: SystemMouseCursors.click,
-              onTap: app.sair,
+              onTap: () {
+                Trilha.acao(context, 'clique em "Sair"');
+                app.sair();
+              },
               child: Tx(
                 'Sair',
                 largura: TamanhosMenuUsuario.rotuloSair.largura,
@@ -173,14 +182,43 @@ const _fotoMaxArqMb = 100; // tamanho máximo do ARQUIVO escolhido
 
 /// Decodifica a imagem já com a orientação correta e o maior lado limitado.
 Future<ui.Image> _abrirImagem(Uint8List dados, {int maxLado = 1600}) async {
+  if (kIsWeb) return _imagemNoNavegador(dados, maxLado);
   return _imagemDoBuffer(
     await ui.ImmutableBuffer.fromUint8List(dados),
     maxLado,
   );
 }
 
-Future<ui.Image> _abrirImagemArquivo(String caminho) async =>
-    _imagemDoBuffer(await ui.ImmutableBuffer.fromFilePath(caminho), 1600);
+Future<ui.Image> _abrirImagemDados(Uint8List dados) async => kIsWeb
+    ? _imagemNoNavegador(dados, 1600)
+    : _imagemDoBuffer(await ui.ImmutableBuffer.fromUint8List(dados), 1600);
+
+/// No navegador não existe `ImageDescriptor`: decodifica uma vez para saber o tamanho e, se o
+/// maior lado passar de [maxLado], de novo já reduzida.
+Future<ui.Image> _imagemNoNavegador(Uint8List dados, int maxLado) async {
+  final inteira = await ui.instantiateImageCodec(dados);
+  final ui.Image imagem;
+  try {
+    imagem = (await inteira.getNextFrame()).image;
+  } finally {
+    inteira.dispose();
+  }
+  final fator = math.min(1.0, maxLado / math.max(imagem.width, imagem.height));
+  if (fator >= 1) return imagem;
+  final largura = math.max(1, (imagem.width * fator).round());
+  final altura = math.max(1, (imagem.height * fator).round());
+  imagem.dispose();
+  final reduzida = await ui.instantiateImageCodec(
+    dados,
+    targetWidth: largura,
+    targetHeight: altura,
+  );
+  try {
+    return (await reduzida.getNextFrame()).image;
+  } finally {
+    reduzida.dispose();
+  }
+}
 
 Future<ui.Image> _imagemDoBuffer(ui.ImmutableBuffer buffer, int maxLado) async {
   ui.Codec? codec;
@@ -261,11 +299,9 @@ void abrirMenuUsuario(App app) {
   // Código de autorização da conta: lido em segundo plano ao abrir a janela.
   String? codigoAtual;
   var codigoLido = false;
-  try {
-    temFotoSalva =
-        ja<String?>('usuarios.get_foto', {'usuario_id': app.usuario.id}) !=
-        null;
-  } catch (_) {}
+  // A foto salva já está na memória (lida ao entrar e a cada troca): a janela abre sem esperar
+  // pelo servidor.
+  temFotoSalva = app.foto != null;
   mostrarRemover = temFotoSalva;
 
   double w() => img?.width.toDouble() ?? 0;
@@ -336,15 +372,18 @@ void abrirMenuUsuario(App app) {
     }
     if (caminho == null || caminho.isEmpty) return;
     try {
-      final arquivo = File(caminho);
-      if (await arquivo.length() > _fotoMaxArqMb * 1024 * 1024) {
-        app.toast(
-          'Imagem muito grande — o máximo é $_fotoMaxArqMb MB.',
-          erro: true,
+      final Uint8List dados;
+      try {
+        dados = await lerArquivoEscolhido(
+          caminho,
+          limite: _fotoMaxArqMb * 1024 * 1024,
+          excede: 'Imagem muito grande — o máximo é $_fotoMaxArqMb MB.',
         );
+      } on FormatException catch (e) {
+        app.toast(e.message, erro: true);
         return;
       }
-      await carregar(_abrirImagemArquivo(caminho));
+      await carregar(_abrirImagemDados(dados));
     } catch (e) {
       app.toast('$e', erro: true);
       return;
@@ -370,7 +409,7 @@ void abrirMenuUsuario(App app) {
       final imagem = img;
       if (imagem != null) {
         final rgba = await _recortar(imagem, ox, oy, zoom, v, _fotoSaida);
-        ja<Object?>('usuarios.set_foto_rgba', {
+        await agora<Object?>('usuarios.set_foto_rgba', {
           'usuario_id': app.usuario.id,
           'largura': _fotoSaida,
           'altura': _fotoSaida,
@@ -378,7 +417,7 @@ void abrirMenuUsuario(App app) {
         });
         msg = 'Foto de perfil atualizada.';
       } else if (remover) {
-        ja<Object?>('usuarios.set_foto', {
+        await agora<Object?>('usuarios.set_foto', {
           'usuario_id': app.usuario.id,
           'dados': null,
         });
@@ -390,7 +429,7 @@ void abrirMenuUsuario(App app) {
       app.toast('$e', erro: true);
       return;
     }
-    app.carregarFoto();
+    await app.carregarFoto();
     app.atualizar();
     app.fecharDialogo();
     registrar(
@@ -553,7 +592,7 @@ void abrirMenuUsuario(App app) {
       cursor: carregandoFoto
           ? SystemMouseCursors.progress
           // Windows não tem grab/grabbing nativos; click usa a mão do sistema.
-          : Platform.isWindows
+          : !kIsWeb && Platform.isWindows
           ? SystemMouseCursors.click
           : arrastando
           ? SystemMouseCursors.grabbing
@@ -598,15 +637,22 @@ void abrirMenuUsuario(App app) {
           [
             Icon(Icons.zoom_out, size: 18, color: Colors.grey.shade600),
             Expanded(
-              child: Container(
-                child: Slider(
+              // Builder: o contexto da janela, para a linha da trilha (o Slider é do
+              // Material; sem ela a trilha só via "clique em área sem texto").
+              child: Builder(
+                builder: (context) => Slider(
                   autofocus: false,
                   value: zoom.clamp(1.0, _fotoZoomMax),
                   min: 1.0,
                   max: _fotoZoomMax,
                   onChanged: comZoom ? aoZoom : null,
                   onChangeStart: comZoom ? (_) {} : null,
-                  onChangeEnd: comZoom ? (_) {} : null,
+                  onChangeEnd: comZoom
+                      ? (v) => Trilha.acao(
+                          context,
+                          'ajustou o zoom da foto para ${(v * 100).round()}%',
+                        )
+                      : null,
                 ),
               ),
             ),
@@ -834,13 +880,6 @@ void abrirMenuUsuario(App app) {
       });
 
   // Foto atual (se houver) já entra carregada para re-enquadrar.
-  if (temFotoSalva) {
-    try {
-      final b = ja<String?>('usuarios.get_foto', {
-        'usuario_id': app.usuario.id,
-      });
-      if (b != null && b.isNotEmpty)
-        carregar(_abrirImagem(base64Decode(b)), salva: true);
-    } catch (_) {}
-  }
+  final fotoSalva = app.foto;
+  if (fotoSalva != null) carregar(_abrirImagem(fotoSalva), salva: true);
 }

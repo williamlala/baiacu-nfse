@@ -28,9 +28,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::caminhos;
 use crate::erro::{Erro, Res};
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::catalogo_fontes::{atualizar_tabelas, correlacoes_do_anexo};
 
 /// As três tabelas com versão, na ordem do cartão.
@@ -68,8 +70,15 @@ fn amb_de(amb: &str) -> &'static str {
     if amb.trim() == "2" { "2" } else { "1" }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hoje() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// No navegador não há relógio no núcleo: a data vem da tela a cada chamada (`wasm.rs`).
+#[cfg(target_arch = "wasm32")]
+pub fn hoje() -> String {
+    crate::wasm::hoje()
 }
 
 /// AAAA-MM-DD válido (o resto do texto, como a hora, é ignorado).
@@ -98,8 +107,26 @@ fn tabela_de(caminho: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn tabela(arquivo: &str) -> Value {
     tabela_de(&caminhos::recurso(&["configs", arquivo]))
+}
+
+/// No navegador, as mesmas tabelas de `configs`, embutidas na compilação do núcleo.
+#[cfg(target_arch = "wasm32")]
+fn tabela(arquivo: &str) -> Value {
+    let texto = match arquivo {
+        "tabelas_receita.json" => include_str!("../../configs/tabelas_receita.json"),
+        "indic_op.json" => include_str!("../../configs/indic_op.json"),
+        "indop_anexo_vii.json" => include_str!("../../configs/indop_anexo_vii.json"),
+        "rtc_classificacoes.json" => include_str!("../../configs/rtc_classificacoes.json"),
+        "correlacao_nbs.json" => include_str!("../../configs/correlacao_nbs.json"),
+        "cod_tribut_nac.json" => include_str!("../../configs/cod_tribut_nac.json"),
+        "cod_tribut_nac_nt009.json" => include_str!("../../configs/cod_tribut_nac_nt009.json"),
+        "item_nbs.json" => include_str!("../../configs/item_nbs.json"),
+        _ => return Value::Null,
+    };
+    serde_json::from_str(texto.trim_start_matches('\u{feff}')).unwrap_or(Value::Null)
 }
 
 /// Onde ficam as tabelas baixadas e a escolha das versões.
@@ -581,6 +608,7 @@ fn carregar_estado() -> Estado {
 /// uma versão nova: a escolha é regravada a cada mudança e a pasta muda ao ganhar arquivo.
 type Marca = Option<(SystemTime, u64, Option<SystemTime>)>;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn marca_atual() -> Marca {
     let pasta = pasta_tabelas();
     let m = std::fs::metadata(pasta.join(ARQ_ESCOLHA)).ok();
@@ -588,6 +616,7 @@ fn marca_atual() -> Marca {
     Some((m.as_ref().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH), m.map_or(0, |m| m.len()), pasta_mod))
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct Cache {
     estado: Arc<Estado>,
     marca: Marca,
@@ -597,6 +626,7 @@ struct Cache {
 static CACHE: RwLock<Option<Cache>> = RwLock::new(None);
 static DO_SERVIDOR: RwLock<Option<Arc<Estado>>> = RwLock::new(None);
 /// Intervalo em que o disco não é consultado de novo (as consultas da tela são síncronas).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const RECONFERIR: Duration = Duration::from_secs(2);
 
 fn ler<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -617,6 +647,7 @@ pub fn estado() -> Arc<Estado> {
 
 /// As versões e a escolha gravadas neste computador (baixar, escolher e guardar mexem nelas,
 /// mesmo quando a tela usa as do servidor).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn estado_local() -> Arc<Estado> {
     if let Some(c) = ler(&CACHE).as_ref()
         && c.conferido.elapsed() < RECONFERIR
@@ -633,6 +664,14 @@ pub fn estado_local() -> Arc<Estado> {
     let e = Arc::new(carregar_estado());
     *escrever(&CACHE) = Some(Cache { estado: Arc::clone(&e), marca, conferido: Instant::now() });
     e
+}
+
+/// No navegador não há disco para reconferir: as tabelas que vieram com o programa, lidas uma
+/// vez (as em uso chegam do servidor por `usar_tabelas_do_servidor`).
+#[cfg(target_arch = "wasm32")]
+pub fn estado_local() -> Arc<Estado> {
+    static LOCAL: OnceLock<Arc<Estado>> = OnceLock::new();
+    Arc::clone(LOCAL.get_or_init(|| Arc::new(carregar_estado())))
 }
 
 /// Esquece as tabelas em memória: a próxima consulta relê o disco.
@@ -1145,6 +1184,7 @@ pub fn gravar_versao(v: &Versao) -> Res<()> {
     gravar_json(&format!("{}.json", v.id), &v.para_json(None), false)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn gravar_ultima(v: &Value) {
     if let Err(e) = gravar_json(ARQ_ULTIMA, v, true) {
         crate::registro::aviso("catalogo", &format!("Resultado da atualização não gravado: {}", e.msg));

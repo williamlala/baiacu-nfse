@@ -36,7 +36,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW},
     System::{
         Com::CoTaskMemFree,
-        Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
+        Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+            RRF_SUBKEY_WOW6464KEY, RegCloseKey, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW,
+        },
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
     UI::Shell::{FOLDERID_ProgramData, FOLDERID_UserProfiles, FOLDERID_Windows, SHGetKnownFolderPath},
@@ -624,6 +627,82 @@ pub fn proteger(pasta: &Path) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+// --------------------------------------------------------------------------------------------- //
+// Sugestões quando a pasta escolhida é recusada
+// --------------------------------------------------------------------------------------------- //
+/// O AppLocker está barrando programas: há regras de executáveis e elas valem (não só registram).
+/// Pelas regras padrão dele, só o que está no Windows e em Arquivos de Programas abre para quem
+/// não é administrador, como os usuários e as contas dos serviços.
+pub fn applocker_ativo() -> bool {
+    let caminho = largo(OsStr::new(r"SOFTWARE\Policies\Microsoft\Windows\SrpV2\Exe"));
+    let mut chave: HKEY = null_mut();
+    // SAFETY: caminho terminado em NUL; a chave aberta é fechada no fim.
+    unsafe {
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, caminho.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut chave) != 0 {
+            return false;
+        }
+        let mut regras = 0u32;
+        let lido = RegQueryInfoKeyW(
+            chave,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut regras,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        // EnforcementMode: 0 só registra (auditoria); 1, ou sem o valor, aplica as regras.
+        let nome = largo(OsStr::new("EnforcementMode"));
+        let (mut modo, mut bytes) = (1u32, 4u32);
+        let r = RegGetValueW(chave, null(), nome.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut modo as *mut u32).cast(), &mut bytes);
+        if r != 0 {
+            modo = 1;
+        }
+        RegCloseKey(chave);
+        lido == 0 && regras > 0 && modo != 0
+    }
+}
+
+/// O disco de um caminho como `D:\...`: `D:\`.
+pub(crate) fn disco_de(pasta: &Path) -> Option<PathBuf> {
+    let texto = pasta.to_string_lossy();
+    let b = texto.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        .then(|| PathBuf::from(format!("{}:\\", (b[0] as char).to_ascii_uppercase())))
+}
+
+/// Pastas que podem receber a instalação no lugar de `escolhida`, já conferidas por `conferir`,
+/// da mais indicada para a menos. Com o produto instalado, só a pasta dele. Senão, a padrão (em
+/// Arquivos de Programas) e a pasta com o nome do programa na raiz do disco escolhido; com o
+/// AppLocker barrando programas, só a padrão.
+pub fn sugestoes(escolhida: &Path, produto: Produto) -> Vec<PathBuf> {
+    let candidatas: Vec<PathBuf> = match instalado(produto) {
+        Some(instalada) => vec![instalada],
+        None => {
+            let mut lista: Vec<PathBuf> = padrao(produto).into_iter().collect();
+            if !applocker_ativo() {
+                lista.extend(disco_de(escolhida).map(|disco| disco.join(produto.pasta_padrao())));
+            }
+            lista
+        }
+    };
+    let mut boas: Vec<PathBuf> = Vec::new();
+    for candidata in candidatas {
+        if mesma(&candidata, escolhida) || boas.iter().any(|b| mesma(b, &candidata)) {
+            continue;
+        }
+        if conferir(&candidata, produto).is_ok() {
+            boas.push(candidata);
+        }
+    }
+    boas
 }
 
 #[cfg(all(test, feature = "testes-locais"))]

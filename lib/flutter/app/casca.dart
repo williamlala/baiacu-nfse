@@ -266,8 +266,10 @@ class _CascaState extends State<Casca> {
             [
               ListenableBuilder(
                 listenable: app.tiqueCasca,
-                builder: (_, _) =>
-                    IndicadorConexaoCliente(canal: Nucleo.servidor),
+                builder: (_, _) => IndicadorConexaoCliente(
+                  canal: Nucleo.servidor,
+                  situacao: Nucleo.servidor?.situacao,
+                ),
               ),
               BotaoNoticias(app: app),
               BotaoRegistros(app: app),
@@ -543,9 +545,9 @@ Widget _linhaCertificado(BuildContext context, App app, Map<String, dynamic> c) 
         dica: atual
             ? 'Abre Configurações › Certificado'
             : 'Troca o prestador ativo para $nome e abre Configurações › Certificado',
-        aoClicar: () {
+        aoClicar: () async {
           app.fecharDialogo();
-          if (!atual) app.trocarPrestador(doc);
+          if (!atual && !await app.trocarPrestador(doc)) return;
           app.abrirCertificados?.call();
         },
         largura: TamanhosAvisoCertificado.botaoAbrir.largura,
@@ -583,7 +585,7 @@ class _Telas extends StatelessWidget {
             Offstage(
               offstage: app.navAtual != i,
               child: TickerMode(
-                enabled: app.navAtual == i,
+                enabled: app.navAtual == i || app.navSaindo == i,
                 child: ExcludeFocus(
                   excluding: app.navAtual != i,
                   child: Stack(
@@ -760,7 +762,12 @@ class _TrilhoState extends State<_Trilho> {
               selectedIndex: semAtivo ? null : App.navTrilho[app.navAtual],
               onDestinationSelected: parado
                   ? null
-                  : (i) => app.irPara(App.trilhoNav[i]),
+                  : (i) {
+                      // O destino é do Material: sem isto, o clique no ícone (fora do
+                      // rótulo) entrava na trilha como "área sem texto".
+                      Trilha.acao(context, 'clique em "${destinos[i].$3}"');
+                      app.irPara(App.trilhoNav[i]);
+                    },
               destinations: [
                 for (final (icone, iconeSel, rotulo) in destinos)
                   NavigationRailDestination(

@@ -5,7 +5,6 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -139,6 +138,9 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
 
   // ---- sincronização com o ADN --------------------------------------------------------------- //
   bool _sincAtiva = false;
+
+  /// Lendo os pares prestador/ambiente antes de sincronizar: outro clique espera.
+  bool _preparandoSinc = false;
   bool _sincCancelando = false;
   String _fichaSinc = '';
   String _textoSinc = '';
@@ -438,35 +440,57 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
   /// Não mexe no texto durante uma sincronização (quem manda nele é o andamento).
   void _atualizarSituacao() {
     if (_sincAtiva) return;
-    var texto = '';
-    if (app.prestador.isNotEmpty) {
-      final amb = ambRotulos[app.ambiente] ?? app.ambiente;
-      try {
-        final r = jaMapa('cofre.resumo', {'dono': app.prestador});
-        final cur = (r['cursores'] as Map?)?[app.ambiente] as Map?;
-        final quando = (cur?['quando'] as String?) ?? '';
-        if (cur != null && quando.isNotEmpty) {
-          texto =
-              'Última consulta ao ADN ($amb): ${dataHora(quando)}'
-              '${cur['em_dia'] == true ? '' : ' — interrompida, falta o resto'}';
-        } else {
-          texto = 'Ainda não sincronizado com o ADN ($amb).';
-        }
-        final quarentena = (r['quarentena'] as num?)?.toInt() ?? 0;
-        if (quarentena > 0) {
-          texto += ' · $quarentena documento(s) ilegível(is) em quarentena';
-        }
-        if (app.autoCfg['automatica'] == true) {
-          texto +=
-              ' · automática a cada ${intervaloTexto((app.autoCfg['intervalo'] as num).toInt())}'
-              '${Nucleo.modoCliente ? ', pelo servidor' : ''}';
-        }
-      } catch (_) {
-        texto = ''; // a lista já mostra o erro do banco
-      }
+    final leitura = ++_leituraSituacao;
+    final prestador = app.prestador;
+    final ambiente = app.ambiente;
+    if (prestador.isEmpty) {
+      _textoSinc = '';
+      _redesenhar();
+      return;
     }
-    _textoSinc = texto;
-    _redesenhar();
+    unawaited(() async {
+      Map<String, dynamic>? r;
+      try {
+        // Modo normal: responde na hora e o texto sai no mesmo passo (sem espera).
+        final lido = agoraMapa('cofre.resumo', {'dono': prestador});
+        r = lido is Future<Map<String, dynamic>> ? await lido : lido;
+      } catch (_) {
+        r = null; // a lista já mostra o erro do banco
+      }
+      // Outra leitura mais nova, uma sincronização que começou ou outro prestador: esta não vale.
+      if (!mounted || leitura != _leituraSituacao || _sincAtiva ||
+          app.prestador != prestador) {
+        return;
+      }
+      _textoSinc = r == null ? '' : _textoDaSituacao(r, ambiente);
+      _redesenhar();
+    }());
+  }
+
+  int _leituraSituacao = 0;
+
+  String _textoDaSituacao(Map<String, dynamic> r, String ambiente) {
+    final amb = ambRotulos[ambiente] ?? ambiente;
+    try {
+      final cur = (r['cursores'] as Map?)?[ambiente] as Map?;
+      final quando = (cur?['quando'] as String?) ?? '';
+      var texto = cur != null && quando.isNotEmpty
+          ? 'Última consulta ao ADN ($amb): ${dataHora(quando)}'
+                '${cur['em_dia'] == true ? '' : ' — interrompida, falta o resto'}'
+          : 'Ainda não sincronizado com o ADN ($amb).';
+      final quarentena = (r['quarentena'] as num?)?.toInt() ?? 0;
+      if (quarentena > 0) {
+        texto += ' · $quarentena documento(s) ilegível(is) em quarentena';
+      }
+      if (app.autoCfg['automatica'] == true) {
+        texto +=
+            ' · automática a cada ${intervaloTexto((app.autoCfg['intervalo'] as num).toInt())}'
+            '${Nucleo.modoCliente ? ', pelo servidor' : ''}';
+      }
+      return texto;
+    } catch (_) {
+      return ''; // resposta fora do esperado: sem texto, como antes
+    }
   }
 
   void _sincUi(bool ativa, [String texto = '']) {
@@ -484,6 +508,9 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
 
   /// Clique no botão único do Cofre: parado, sincroniza; sincronizando, cancela.
   void _botao() {
+    // O botão troca de rótulo no clique: a trilha leva o nome de antes ("Sincronizar" ou
+    // "Cancelar"), não o que aparece depois.
+    Trilha.acao(context, 'clique em "${_sincAtiva ? 'Cancelar' : 'Sincronizar'}"');
     if (_sincAtiva) {
       _cancelarSinc();
     } else {
@@ -511,18 +538,29 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
   /// Busca no ADN o que há de novo para o prestador em uso — no ambiente em uso ou em
   /// produção E homologação, conforme as Configurações. Roda em segundo plano; a tela
   /// acompanha os lotes e pode cancelar.
-  void _sincronizar() {
+  Future<void> _sincronizar() async {
     if (!app.temPermissao('cofre.sincronizar')) {
       app.exigirPermissao('cofre.sincronizar', () => _sincronizar());
       return;
     }
-    if (_sincAtiva) return; // já está sincronizando
+    // já está sincronizando, ou lendo o que sincronizar (no Modo Cliente, no servidor)
+    if (_sincAtiva || _preparandoSinc) return;
     if (app.prestador.isEmpty) {
       app.toast('Selecione um prestador.', erro: true);
       return;
     }
     final prest = app.prestador;
-    final pares = app.paresCofre();
+    final List pares;
+    _preparandoSinc = true;
+    try {
+      pares = await app.paresCofre();
+    } catch (e) {
+      app.toast('Cofre: não foi possível preparar a sincronização: $e', erro: true);
+      return;
+    } finally {
+      _preparandoSinc = false;
+    }
+    if (!mounted || _sincAtiva || app.prestador != prest) return;
     if (pares.isEmpty) {
       app.toast('Nenhum prestador habilitado para sincronizar.', erro: true);
       return;
@@ -574,13 +612,18 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
         app.toast('Cofre: falha na sincronização: $e', erro: true);
       }
       // O prestador foi deletado no meio: não há resultado a anunciar.
-      if (tot != null &&
-          tot['cancelado'] == true &&
-          (app.cofreApagando.contains(prest) ||
-              !jaLista(
-                'cadastro.list_prestadores',
-              ).any((p) => p['documento'] == prest))) {
-        tot = null;
+      if (tot != null && tot['cancelado'] == true) {
+        var apagado = app.cofreApagando.contains(prest);
+        if (!apagado) {
+          try {
+            apagado = !(await agoraLista(
+              'cadastro.list_prestadores',
+            )).any((p) => p['documento'] == prest);
+          } catch (_) {
+            // sem a lista, o resultado do cancelamento é anunciado
+          }
+        }
+        if (apagado) tot = null;
       }
       if (tot != null) {
         final semRede = (tot['sem_rede'] as String?) ?? '';
@@ -801,10 +844,10 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
     if (destino == null || destino.isEmpty) return;
     if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
     final dest = destino;
-    void gravar() {
+    Future<void> gravar() async {
       try {
-        final b64 = ja<String>('cofre.xml_da_nota', {'nota_id': n['id']});
-        File(dest).writeAsBytesSync(base64Decode(b64));
+        final b64 = await agora<String>('cofre.xml_da_nota', {'nota_id': n['id']});
+        await gravarArquivoEscolhido(dest, base64Decode(b64));
         app.toast('XML da ${_rotulo(n)} salvo em: $dest');
       } catch (e) {
         if (_oferecerRebusca(e, n, gravar)) return;
@@ -812,7 +855,7 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
       }
     }
 
-    gravar();
+    await gravar();
   }
 
   /// XML guardado que não abre: oferece buscar de novo na SEFIN e, se der certo, repete a ação.
@@ -852,7 +895,7 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
           'dono': prest,
           'chave': n['chave'],
         });
-        await File(pdf).copy(dest);
+        await copiarParaEscolhido(pdf, dest);
         app.toast('DANFSe da ${_rotulo(n)} salva em: $dest');
       } catch (e) {
         registrar('Falha ao salvar a DANFSe pelo Cofre: $e', nivel: 'error');
@@ -1200,7 +1243,7 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
     final prestador = app.prestador;
     int total;
     try {
-      total = ja<int>('exportacao.contar_cofre', {
+      total = await agora<int>('exportacao.contar_cofre', {
         'prestador': prestador,
         ...filtro,
       });
@@ -1256,7 +1299,8 @@ class CofreState extends State<TelaCofre> with TelaGuardada<TelaCofre> {
               'ficha': progresso.ficha,
             },
             (a) {
-              if (a is Map && a['etapa'] != null) {
+              // O download do arquivo do servidor (Modo Cliente) vai na barra, com a etapa.
+              if (a is Map && a['etapa'] != null && a['download'] != true) {
                 progresso.etapa(
                   a['etapa'] as String,
                   indeterminada: a['indeterminada'] == true,

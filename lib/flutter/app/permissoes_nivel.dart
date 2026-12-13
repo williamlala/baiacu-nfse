@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 
@@ -68,7 +67,7 @@ final _opcoesNivel = {
     ],
 };
 
-void abrirPermissoesNivel(App app) {
+Future<void> abrirPermissoesNivel(App app) async {
   if (app.usuario.nivel != 4) {
     app.toast(
       'Somente o usuário nível 4 logado pode editar permissões.',
@@ -77,8 +76,14 @@ void abrirPermissoesNivel(App app) {
     return;
   }
 
+  // No Modo Cliente o perfil vem do servidor; um 2º clique enquanto isso não abre outra janela.
+  final lido = await app.lerParaAbrir(
+    'as permissões',
+    () => agoraMapa('permissoes.carregar'),
+  );
+  if (lido == null) return;
   try {
-    Permissoes.carregar(jaMapa('permissoes.carregar'));
+    Permissoes.carregar(lido.$1);
   } catch (e) {
     app.toast('Não foi possível carregar as permissões: $e', erro: true);
     return;
@@ -119,7 +124,7 @@ void abrirPermissoesNivel(App app) {
         );
         if (caminho == null || !d.aberto) return;
         final json = const JsonEncoder.withIndent('  ').convert(perfil());
-        await File(caminho).writeAsString(json, flush: true);
+        await gravarArquivoEscolhido(caminho, utf8.encode(json));
         app.toast('Permissões exportadas.');
       } else {
         final caminho = await escolherArquivo(
@@ -127,17 +132,20 @@ void abrirPermissoesNivel(App app) {
           extensoes: const ['json'],
         );
         if (caminho == null || !d.aberto) return;
-        final arquivo = File(caminho);
-        if (await arquivo.length() > 256 * 1024) {
-          throw const FormatException('Arquivo maior que 256 KB.');
-        }
-        final texto = await arquivo.readAsString();
+        final texto = utf8.decode(
+          await lerArquivoEscolhido(
+            caminho,
+            limite: 256 * 1024,
+            excede: 'Arquivo maior que 256 KB.',
+          ),
+        );
         if (!d.aberto) return;
-        final validado = jaMapa('permissoes.validar', {
+        final validado = await agoraMapa('permissoes.validar', {
           'perfil': jsonDecode(
             texto.startsWith('\ufeff') ? texto.substring(1) : texto,
           ),
         });
+        if (!d.aberto) return;
         valores = Map<String, int>.from(validado['niveis'] as Map);
         alterado = true;
         app.toast(
@@ -428,10 +436,13 @@ void abrirPermissoesNivel(App app) {
               'Salvar',
               desabilitado: ocupado || !alterado,
               idLayout: 'Permissoes.botaoSalvar',
-              aoClicar: () {
+              aoClicar: () async {
+                      if (ocupado) return;
+                      ocupado = true;
+                      d.atualizar();
                       try {
                         Permissoes.aplicar(
-                          jaMapa('permissoes.salvar', {'perfil': perfil()}),
+                          await agoraMapa('permissoes.salvar', {'perfil': perfil()}),
                         );
                         app.limparAutorizacoes();
                         app.fecharEsta(d);
@@ -442,6 +453,9 @@ void abrirPermissoesNivel(App app) {
                           'Não foi possível salvar as permissões: $e',
                           erro: true,
                         );
+                      } finally {
+                        ocupado = false;
+                        if (d.aberto) d.atualizar();
                       }
                     },
             ),

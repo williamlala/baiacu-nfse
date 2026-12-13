@@ -9,6 +9,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 import '../app/app.dart';
@@ -114,9 +115,13 @@ class ProgressoExportacao {
     dialogo.atualizar();
   }
 
-  /// Avisos de andamento do núcleo: {feito, total}.
+  /// Avisos de andamento do núcleo: {feito, total}. No Modo Cliente, o download do arquivo do
+  /// servidor manda também a etapa ({download: true, etapa, feito, total}).
   void aviso(Object? a) {
     if (a is! Map || a['feito'] == null) return;
+    if (a['download'] == true && a['etapa'] is String) {
+      etapaAtual = a['etapa'] as String;
+    }
     final feito = (a['feito'] as num).toInt();
     final total = (a['total'] as num).toInt();
     final agora = DateTime.now();
@@ -150,6 +155,7 @@ class ProgressoExportacao {
 }
 
 void apagarSeExistir(String caminho) {
+  if (kIsWeb) return; // no navegador o arquivo é baixado: não há o que apagar
   try {
     final f = File(caminho);
     if (f.existsSync()) f.deleteSync();
@@ -275,9 +281,11 @@ class ConsultarState extends State<TelaConsultar>
   void _aoTrocarPrestador() {
     _consultaAtual++;
     _avisoFilaAtual++;
+    _leituraTomadores++;
     _carregando = false;
     _busca.text = '';
     _empresasSel = null;
+    _tomLista = const [];
     _pagina = 0;
   }
 
@@ -390,10 +398,7 @@ class ConsultarState extends State<TelaConsultar>
     }
     final prest = app.prestador;
     final cert = app.cert;
-    final pend = prest.isEmpty
-        ? <Map<String, dynamic>>[]
-        : jaLista('emissao.list_pendentes', {'prestador': prest});
-    if (pend.isEmpty) {
+    if (prest.isEmpty) {
       _refazerAvisoFila();
       _redesenhar();
       return;
@@ -402,6 +407,29 @@ class ConsultarState extends State<TelaConsultar>
     _pendParar();
     _pendContagem.value = 'reenviando…';
     app.emSegundoPlano(() async {
+      // No Modo Cliente a fila é lida no servidor.
+      List<Map<String, dynamic>> pend;
+      try {
+        pend = await agoraLista('emissao.list_pendentes', {'prestador': prest});
+      } catch (e) {
+        _pendEnviando = false;
+        registrar(
+          'Falha ao ler a fila de envio (prestador=$prest): $e',
+          nivel: 'error',
+        );
+        if (!automatico) {
+          app.toast('Não foi possível ler a fila de envio: $e', erro: true);
+        }
+        _refazerAvisoFila();
+        _redesenhar();
+        return;
+      }
+      if (pend.isEmpty) {
+        _pendEnviando = false;
+        _refazerAvisoFila();
+        _redesenhar();
+        return;
+      }
       var certos = 0;
       var cofrePendente = 0;
       final falhas = <String>[];
@@ -659,10 +687,16 @@ class ConsultarState extends State<TelaConsultar>
   /// Salva uma cópia da DPS assinada (pendente) num local escolhido pelo usuário.
   Future<void> _baixarDps(Map<String, dynamic> p) async {
     if (!await app.autorizarAcao('consultar.xml')) return;
-    final b64 = ja<String>('emissao.pendente_xml', {
-      'prestador': app.prestador,
-      'id': p['id'],
-    });
+    final String b64;
+    try {
+      b64 = await agora<String>('emissao.pendente_xml', {
+        'prestador': app.prestador,
+        'id': p['id'],
+      });
+    } catch (e) {
+      app.toast('Não foi possível ler a DPS nº ${_ou(p['n_dps'], '?')}: $e', erro: true);
+      return;
+    }
     if (b64.isEmpty) {
       app.toast('Este envio não está mais na fila.', erro: true);
       return;
@@ -682,7 +716,7 @@ class ConsultarState extends State<TelaConsultar>
     if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
     final numero = _ou(p['n_dps'], '?');
     try {
-      File(destino).writeAsBytesSync(base64Decode(b64));
+      await gravarArquivoEscolhido(destino, base64Decode(b64));
       app.toast('DPS nº $numero (pendente) salva em: $destino');
     } catch (e) {
       app.toast('Falha ao salvar a DPS nº $numero: $e', erro: true);
@@ -695,14 +729,37 @@ class ConsultarState extends State<TelaConsultar>
     return s.isEmpty ? padrao : s;
   }
 
-  void recarregarTomadores() {
+  /// Clientes do prestador, lidos em [recarregarTomadores] (no Modo Cliente, do servidor):
+  /// o filtro de empresas usa esta cópia, sem ir ao servidor a cada clique.
+  List<Map<String, dynamic>> _tomLista = const [];
+  int _leituraTomadores = 0;
+
+  void recarregarTomadores() => unawaited(_recarregarTomadores());
+
+  Future<void> _recarregarTomadores() async {
+    final leitura = ++_leituraTomadores;
+    final p = app.prestador;
+    var lista = const <Map<String, dynamic>>[];
+    if (p.isNotEmpty) {
+      try {
+        // Modo normal: responde na hora e o filtro sai no mesmo passo (sem espera).
+        final lida = agoraLista('cadastro.list_tomadores', {'prestador': p});
+        lista = lida is Future<List<Map<String, dynamic>>> ? await lida : lida;
+      } catch (e) {
+        // Sem a lista, o filtro fica em "Todas" e as notas aparecem do mesmo jeito.
+        if (leitura == _leituraTomadores && mounted && app.prestador == p) {
+          registrar('Falha ao ler a lista de clientes: $e', nivel: 'error');
+          app.toast('Não foi possível carregar a lista de clientes: $e', erro: true);
+        }
+      }
+    }
+    if (leitura != _leituraTomadores || !mounted || app.prestador != p) return;
+    _tomLista = lista;
     _refazerEmpresas();
     _aplicarFiltro();
   }
 
-  List<Map<String, dynamic>> _tomadores() => app.prestador.isEmpty
-      ? []
-      : jaLista('cadastro.list_tomadores', {'prestador': app.prestador});
+  List<Map<String, dynamic>> _tomadores() => _tomLista;
 
   /// Lista de empresa: opções (Todas + clientes + Várias…) e o valor que retrata o filtro em
   /// uso — "Todas", a empresa (uma só) ou "N de M empresas" (combinação feita na janela).
@@ -1499,7 +1556,7 @@ class ConsultarState extends State<TelaConsultar>
     // Sem NADA no período/ambiente: avisa e nem abre a janela de salvar.
     int total;
     try {
-      total = ja<int>('consulta.count_nfse_index', base);
+      total = await agora<int>('consulta.count_nfse_index', base);
     } catch (_) {
       total = -1;
     }
@@ -1513,7 +1570,7 @@ class ConsultarState extends State<TelaConsultar>
     if (fmts.contains('pdf')) {
       int n;
       try {
-        n = ja<int>('consulta.count_nfse_index', {
+        n = await agora<int>('consulta.count_nfse_index', {
           ...base,
           'tomadores': toms,
           'termo': termo,
@@ -1545,17 +1602,21 @@ class ConsultarState extends State<TelaConsultar>
     app.emSegundoPlano(() async {
       final partes = <String>[]; // resumo para o aviso e o Registro
       var arquivos = 0;
-      final rascunho = Directory.systemTemp.createTempSync('nfse_export_');
+      // No navegador não há pasta de rascunho: a página guarda o .zip das notas e os
+      // relatórios e, no fim, baixa tudo num .zip só (baixarPacote).
+      final rascunho = kIsWeb ? null : Directory.systemTemp.createTempSync('nfse_export_');
+      final relatorios = <String>[];
       try {
         // Começa do zero: o "Salvar como" já confirmou se era para substituir.
         apagarSeExistir(dest);
+        descartarGuardados();
         if (xml || danfse || eventos) {
           progresso.etapa(
             'Exportando ${[if (xml) 'XMLs', if (danfse) 'DANFSe', if (eventos) 'eventos'].join(', ')}…',
           );
           final r = await chamar<List>('exportacao.xmls_zip', {
             ...base,
-            'destino': dest,
+            'destino': kIsWeb ? destinoGuardado(dest) : dest,
             'incluir_xml': xml,
             'incluir_danfse': danfse,
             'incluir_eventos': eventos,
@@ -1583,7 +1644,10 @@ class ConsultarState extends State<TelaConsultar>
             indeterminada: fmt == 'pdf',
           );
           if (progresso.cancelada) throw ErroNucleo('ExportCancelled', '');
-          final arq = '${rascunho.path}${Platform.pathSeparator}$nome.$ext';
+          final noZip = 'Relatorios/$nome.$ext';
+          final arq = rascunho == null
+              ? destinoGuardado(noZip)
+              : '${rascunho.path}${Platform.pathSeparator}$nome.$ext';
           final n = await chamar<int>('exportacao.$fmt', {
             ...base,
             'destino': arq,
@@ -1595,17 +1659,21 @@ class ConsultarState extends State<TelaConsultar>
           }, fmt == 'pdf' ? null : progresso.aviso);
           // terminou antes de perceber o cancelamento
           if (progresso.cancelada) throw ErroNucleo('ExportCancelled', '');
-          await chamar<Object?>('exportacao.zip_anexar', {
-            'destino': dest,
-            'arquivo': arq,
-            'nome': 'Relatorios/$nome.$ext',
-          });
+          if (rascunho != null) {
+            await chamar<Object?>('exportacao.zip_anexar', {
+              'destino': dest,
+              'arquivo': arq,
+              'nome': noZip,
+            });
+          }
+          relatorios.add(noZip);
           arquivos++;
           partes.add('relatório $rotulo com $n nota(s)');
         }
         if (progresso.cancelada) throw ErroNucleo('ExportCancelled', '');
       } on ErroNucleo catch (e) {
         apagarSeExistir(dest);
+        descartarGuardados();
         if (e.tipo == 'ExportCancelled' || progresso.cancelada) {
           // Cancelado (a janela já foi fechada pelo Cancelar): o zip não fica.
           return;
@@ -1617,18 +1685,20 @@ class ConsultarState extends State<TelaConsultar>
       } catch (e) {
         registrar('Falha ao exportar ($dest): $e', nivel: 'error');
         apagarSeExistir(dest);
+        descartarGuardados();
         progresso.fechar();
         app.toast('Falha ao exportar: $e', erro: true);
         return;
       } finally {
         try {
-          rascunho.deleteSync(recursive: true);
+          rascunho?.deleteSync(recursive: true);
         } catch (_) {}
       }
       progresso.fechar();
       if (arquivos == 0) {
         // Havia registros mas nenhum ARQUIVO existia: sem zip vazio.
         apagarSeExistir(dest);
+        descartarGuardados();
         registrar(
           'Exportação sem arquivos no filtro — zip descartado ($dest)',
           nivel: 'warning',
@@ -1639,9 +1709,29 @@ class ConsultarState extends State<TelaConsultar>
         );
         return;
       }
+      bool juntou;
+      try {
+        juntou =
+            !kIsWeb ||
+            await baixarPacote(
+              dest,
+              base: (xml || danfse || eventos) ? dest : null,
+              anexos: relatorios,
+            );
+      } catch (e) {
+        registrar('Falha ao juntar a exportação ($dest): $e', nivel: 'error');
+        app.toast('Falha ao exportar: $e', erro: true);
+        return;
+      }
+      if (!juntou) {
+        registrar(
+          'O .zip das notas não aceita anexos: os relatórios baixaram à parte ($dest)',
+          nivel: 'warning',
+        );
+      }
       registrar('Exportação concluída (${partes.join('; ')}) em $dest');
       app.toast(
-        'Exportado para .zip: ${partes.join('; ')} '
+        '${kIsWeb ? 'Exportação baixada' : 'Exportado para .zip'}: ${partes.join('; ')} '
         '(${periodoPorExtenso(ini, fim)}${amb != null ? ', ${ambRotulos[amb]}' : ''}).',
       );
     });
@@ -1668,13 +1758,14 @@ class ConsultarState extends State<TelaConsultar>
     if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
     final numero = _ou(rec['nNFSe'], '?');
     final dest = destino;
-    void gravar() {
+    final dono = app.prestador;
+    Future<void> gravar() async {
       try {
-        final b64 = ja<String>('cofre.xml_por_chave', {
-          'dono': app.prestador,
+        final b64 = await agora<String>('cofre.xml_por_chave', {
+          'dono': dono,
           'chave': rec['chave'],
         });
-        File(dest).writeAsBytesSync(base64Decode(b64));
+        await gravarArquivoEscolhido(dest, base64Decode(b64));
         app.toast(
           'XML da NFS-e nº $numero (${rec['ambiente_label']}) salvo em: $dest',
         );
@@ -1683,7 +1774,7 @@ class ConsultarState extends State<TelaConsultar>
         if (id != null) {
           oferecerRebusca(
             app,
-            dono: app.prestador,
+            dono: dono,
             notaId: id,
             rotulo: 'NFS-e nº $numero',
             aoRecuperar: gravar,
@@ -1694,11 +1785,11 @@ class ConsultarState extends State<TelaConsultar>
       }
     }
 
-    gravar();
+    await gravar();
   }
 
   // ---- estorno (cancelamento) de NFS-e --------------------------------------------------------- //
-  void _estornar(Map<String, dynamic> rec) {
+  Future<void> _estornar(Map<String, dynamic> rec) async {
     if (rec['cancelada'] == true) {
       app.toast('Esta NFS-e já está cancelada.', erro: true);
       return;
@@ -1707,7 +1798,15 @@ class ConsultarState extends State<TelaConsultar>
     final dataDaNota = RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(dh.trim())
         ? dh
         : ((rec['dCompet'] as String?) ?? '');
-    final st = ja<List>('emissao.cancelamento_status', {'data': dataDaNota});
+    final prestador = app.prestador;
+    // O prazo é conferido no servidor no Modo Cliente; um 2º clique enquanto isso não abre
+    // outra janela.
+    final lido = await app.lerParaAbrir(
+      'o cancelamento',
+      () => agora<List>('emissao.cancelamento_status', {'data': dataDaNota}),
+    );
+    if (lido == null || !mounted || app.prestador != prestador) return;
+    final st = lido.$1;
     final pode = st[0] == true;
     final limiteIso = st[1] as String?;
     final limite = limiteIso == null
@@ -1976,8 +2075,9 @@ class ConsultarState extends State<TelaConsultar>
     });
   }
 
-  /// Resultado do estorno: mensagem + botão OK no centro (Enter e Esc fecham). A resposta
-  /// da Sefin fica num mini-botão ao lado da mensagem, que abre uma janela própria.
+  /// Resultado do estorno, no mesmo desenho do "Emissão concluída" (emitir.dart): ícone +
+  /// mensagem em negrito, OK à direita (Enter e Esc fecham). A resposta da Sefin é um botão de
+  /// texto ao lado do OK, que abre uma janela própria.
   void _resultadoEstorno(bool ok, String mensagem, Map<String, dynamic>? res) {
     String? resposta;
     final corpo = res?['body'];
@@ -1986,12 +2086,16 @@ class ConsultarState extends State<TelaConsultar>
           ? corpo
           : const JsonEncoder.withIndent('  ').convert(corpo);
     }
+    // A 1ª linha é a manchete (negrito, como "NFS-e nº X emitida!"); o resto, se houver
+    // (aviso de registro local, orientação de conferir no portal), vai em texto normal.
+    final partes = mensagem.split('\n\n');
+    final manchete = partes.first;
+    final detalhe = partes.skip(1).join('\n\n').trim();
     app.mostrarDialogo(
       Dialogo(
         marcador: '_enter_fecha_',
         titulo: (_) => app.tituloComX('Estorno de NFS-e'),
-        largura: 580,
-        alinhamentoAcoes: MainAxisAlignment.center,
+        largura: 520,
         conteudo: (_) => col(
           [
             lin([
@@ -1999,46 +2103,40 @@ class ConsultarState extends State<TelaConsultar>
                 ok ? Icons.check_circle : Icons.error,
                 color: ok ? Colors.green.shade600 : Colors.red.shade600,
               ),
-              Expanded(
+              Flexible(
                 child: Tx(
-                  mensagem,
+                  manchete,
+                  tam: Letra.subtitulo,
                   peso: FontWeight.bold,
                   largura: TamanhosConsultar.rotuloMensagem.largura,
                   altura: TamanhosConsultar.rotuloMensagem.altura,
                   idLayout: 'TamanhosConsultar.rotuloMensagem',
                 ),
               ),
-              if (resposta != null)
-                Botao.contorno(
-                  null,
-                  filho: lin(
-                    [
-                      const Icon(Icons.receipt_long, size: 14),
-                      Tx(
-                        'Resposta da Sefin',
-                        tam: Letra.apoio,
-                        largura:
-                            TamanhosConsultar.rotuloRespostaDaSefin.largura,
-                        altura: TamanhosConsultar.rotuloRespostaDaSefin.altura,
-                        idLayout: 'TamanhosConsultar.rotuloRespostaDaSefin',
-                      ),
-                    ],
-                    espaco: 4,
-                    justa: true,
-                    idLayout: 'Grupo.consultar.lin.5',
-                  ),
-                  altura: TamanhosConsultar.botaoNull.altura,
-                  dica: 'Ver a resposta completa da Sefin',
-                  aoClicar: () => _abrirRespostaSefin(resposta!),
-                  largura: TamanhosConsultar.botaoNull.largura,
-                  idLayout: 'TamanhosConsultar.botaoNull',
-                ),
             ], idLayout: 'Grupo.consultar.lin.4'),
+            if (detalhe.isNotEmpty)
+              Tx(
+                detalhe,
+                selecionavel: true,
+                largura: TamanhosConsultar.rotuloDetalheDoEstorno.largura,
+                altura: TamanhosConsultar.rotuloDetalheDoEstorno.altura,
+                idLayout: 'TamanhosConsultar.rotuloDetalheDoEstorno',
+              ),
           ],
           justa: true,
           idLayout: 'Grupo.consultar.col.10',
         ),
         acoes: (_) => [
+          if (resposta != null)
+            Botao.texto(
+              'Resposta da Sefin',
+              icone: Icons.receipt_long,
+              dica: 'Ver a resposta completa da Sefin',
+              aoClicar: () => _abrirRespostaSefin(resposta!),
+              largura: TamanhosConsultar.botaoRespostaDaSefin.largura,
+              altura: TamanhosConsultar.botaoRespostaDaSefin.altura,
+              idLayout: 'TamanhosConsultar.botaoRespostaDaSefin',
+            ),
           Botao(
             'OK',
             largura: TamanhosConsultar.botaoOK.largura,
@@ -2136,7 +2234,7 @@ class ConsultarState extends State<TelaConsultar>
   PopupMenuItem<String> _itemEmail(bool habilitado, VoidCallback aoClicar) {
     if (habilitado) {
       return PopupMenuItem<String>(
-        value: 'email',
+        value: 'Enviar por e-mail', // o MenuMais leva o valor para a trilha
         height: 48,
         mouseCursor: SystemMouseCursors.click,
         onTap: aoClicar,

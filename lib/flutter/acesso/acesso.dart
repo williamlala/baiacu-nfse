@@ -24,8 +24,8 @@ import '../estilo.dart';
 import '../kit/basico.dart';
 import '../kit/campo.dart';
 import '../kit/svg_suave.dart';
-import '../kit/flet.dart' show col, lin, Ct, Ico, Rolagem, Tx, tempoCopiado;
-import '../nucleo.dart' if (dart.library.js_interop) 'nucleo_acesso_web.dart';
+import '../kit/flet.dart' show col, Rolagem, tempoCopiado;
+import '../nucleo.dart';
 import '../tema.dart';
 import '../trilha.dart' show ForaDaTrilha, SecaoNaTrilha;
 import 'acesso_servidor.dart'
@@ -943,80 +943,29 @@ class _PintorLigacao extends CustomPainter {
       antigo.fase != fase || '${antigo.linhas}' != '$linhas';
 }
 
-/// "Baiacu NFS-e", com o NFS-e em laranja ("Baiacu NFS-e Server" no painel do servidor).
-Widget _tituloMarca(BuildContext context, {bool servidor = false}) => Text.rich(
-  TextSpan(
-    children: [
-      TextSpan(
-        text: 'Baiacu ',
-        style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
-      ),
-      const TextSpan(
-        text: 'NFS-e',
-        style: TextStyle(color: _corLaranja),
-      ),
-      if (servidor)
-        TextSpan(
-          text: ' Server',
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+/// "Baiacu NFS-e", com o NFS-e em laranja: "Baiacu NFS-e Server" no painel do servidor e
+/// "Baiacu NFS-e Cliente" no Modo Cliente e no navegador, a última palavra na cor do "Baiacu".
+Widget _tituloMarca(
+  BuildContext context, {
+  bool servidor = false,
+  bool cliente = false,
+}) {
+  final cor = TextStyle(color: Theme.of(context).colorScheme.onSurface);
+  return Text.rich(
+    TextSpan(
+      children: [
+        TextSpan(text: 'Baiacu ', style: cor),
+        const TextSpan(
+          text: 'NFS-e',
+          style: TextStyle(color: _corLaranja),
         ),
-    ],
-  ),
-  style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
-);
-
-/// Selo do modo cliente no cartão de login, logo abaixo do nome: um retângulo sólido no azul
-/// do botão "Modo Cliente", sem degradê nem sombra, como os outros selos do programa. O editor
-/// de layout ajusta o fundo, o texto e o ícone.
-class SeloCliente extends StatelessWidget {
-  const SeloCliente({super.key});
-
-  static const _azul = Color(0xFF1555A0);
-
-  @override
-  Widget build(BuildContext context) {
-    const id = 'Selo.acesso.cliente';
-    return Ct(
-      idLayout: id,
-      cor: ajusteLayout(context, id).fundo ?? _azul,
-      // O espaçamento entre letras também sobra depois da última: a margem direita desconta
-      // essa sobra para o conjunto ficar no meio do selo.
-      padding: const EdgeInsets.fromLTRB(10, 5, 10 - _espaco, 5),
-      raio: BorderRadius.circular(6),
-      child: lin(
-        const [
-          Ico(
-            Icons.lan_outlined,
-            idLayout: 'Selo.acesso.cliente.icone',
-            cor: Colors.white,
-            tamanho: 15,
-          ),
-          // Semi-negrito: em letra pequena, o negrito da Selawik fica serrilhado.
-          Tx(
-            'CLIENTE',
-            cor: Colors.white,
-            tam: 13,
-            peso: FontWeight.w600,
-            tema: _espacado,
-            idLayout: 'Selo.acesso.cliente.texto',
-          ),
-        ],
-        espaco: 6,
-        justa: true,
-        cruzado: CrossAxisAlignment.center,
-        idLayout: 'Grupo.acesso.seloCliente',
-      ),
-    );
-  }
-
-  static const _espaco = 1.3;
-
-  /// Altura de linha 1 com o respiro dividido igualmente acima e abaixo: as maiúsculas ficam
-  /// no meio vertical do selo, na altura do ícone.
-  static TextStyle? _espacado(TextTheme _) => const TextStyle(
-    letterSpacing: _espaco,
-    height: 1,
-    leadingDistribution: TextLeadingDistribution.even,
+        if (servidor)
+          TextSpan(text: ' Server', style: cor)
+        else if (cliente)
+          TextSpan(text: ' Cliente', style: cor),
+      ],
+    ),
+    style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
   );
 }
 
@@ -1125,6 +1074,7 @@ class LoginBaiacu extends StatefulWidget {
     this.entrarNoServidor,
     this.entrarNoPainel,
     this.mensagem = '',
+    this.mensagemDeEspera = false,
     this.ocupado = false,
     this.coroa = false,
     this.cliente = false,
@@ -1147,12 +1097,16 @@ class LoginBaiacu extends StatefulWidget {
   final Future<VoidCallback?> Function(String login, String senha)?
   entrarNoPainel;
   final String mensagem;
+
+  /// A [mensagem] é de espera ("Conectando ao servidor…", serviço iniciando), não de erro: sai
+  /// em cinza. Os erros continuam em vermelho.
+  final bool mensagemDeEspera;
   final bool ocupado;
 
   /// Login do painel do Baiacu NFS-e Server: o baiacu de coroa e o nome do servidor.
   final bool coroa;
 
-  /// Login do modo cliente: o selo CLIENTE embaixo do nome.
+  /// Login do modo cliente: "Baiacu NFS-e Cliente" no nome.
   final bool cliente;
 
   @override
@@ -1311,9 +1265,12 @@ class _LoginState extends State<LoginBaiacu> with TickerProviderStateMixin {
           tamanho: widget.coroa ? 120 : 132,
         ),
         Builder(
-          builder: (context) => _tituloMarca(context, servidor: widget.coroa),
+          builder: (context) => _tituloMarca(
+            context,
+            servidor: widget.coroa,
+            cliente: widget.cliente,
+          ),
         ),
-        if (widget.cliente) const SeloCliente(),
         texto(
           'Entre com seu usuário e senha.',
           cor: Colors.grey[600],
@@ -1347,7 +1304,9 @@ class _LoginState extends State<LoginBaiacu> with TickerProviderStateMixin {
         ),
         texto(
           widget.mensagem.isEmpty ? _erro : widget.mensagem,
-          cor: Colors.red[600],
+          cor: widget.mensagem.isNotEmpty && widget.mensagemDeEspera
+              ? Colors.grey[600]
+              : Colors.red[600],
           idLayout: 'Acesso.texto3',
         ),
         // mais alto que o padrão (~40): botão encorpado

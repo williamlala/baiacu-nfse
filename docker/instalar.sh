@@ -80,7 +80,7 @@ $DOCKER compose up -d
 LINHAS=""
 tentativas=0
 while [ $tentativas -lt 30 ]; do
-    LINHAS=$($DOCKER compose logs --no-color baiacu 2>/dev/null | grep -E "Primeira configuração|Painel web|Configure pelo terminal" | sed 's/^[^|]*| //' || true)
+    LINHAS=$($DOCKER compose logs --no-color baiacu 2>/dev/null | grep -E "Primeira configuração|Painel Servidor:|Baiacu Cliente WEB:|Porta WEB:|Configure pelo terminal" | sed 's/^[^|]*| //' || true)
     [ -n "$LINHAS" ] && break
     tentativas=$((tentativas + 1))
     sleep 1
@@ -96,7 +96,7 @@ fi
 [ -n "$LINHAS" ] && printf '%s\n' "$LINHAS"
 echo
 echo "Painel de terminal:  $DOCKER compose exec baiacu baiacu-painel"
-echo "Painel pelo navegador de outro computador: ssh -N -L 8444:127.0.0.1:8444 usuário@este-servidor"
+echo "Painel Servidor pelo navegador de outro computador: ssh -N -L 8444:127.0.0.1:8444 usuário@este-servidor"
 if [ "$PRIMEIRA" = 1 ]; then
     echo "Na primeira configuração (pelo terminal, sem código), crie o database e a conta MASTER, e guarde a senha mestra."
 fi

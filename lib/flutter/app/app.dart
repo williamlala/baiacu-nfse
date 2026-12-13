@@ -20,9 +20,10 @@ import '../tema.dart';
 import '../permissoes.dart';
 import 'codigo_autorizacao.dart' show tamanhoCodigo;
 import 'dialogo.dart';
+import 'reconexao.dart';
 
 export '../acesso/acesso.dart' show Usuario;
-export '../nucleo.dart' show ErroNucleo, Nucleo;
+export '../nucleo.dart' show ErroNucleo, Nucleo, SemEmbrulho, desembrulhar;
 export 'dialogo.dart';
 
 const ambProducao = '1';
@@ -81,6 +82,56 @@ List<(String, String)> jaPares(
   for (final v in Nucleo.ja<List>(metodo, args))
     ((v as List)[0] as String, v[1] as String),
 ];
+
+/// Chamada que vai ao servidor no modo cliente: responde na hora no modo normal e com um
+/// Future no cliente e no navegador (ver [Nucleo.agora]).
+///
+/// Num clique, `await agora(...)` basta (no modo normal o resto roda antes do próximo
+/// quadro). No que roda ao abrir uma tela, ao trocar de prestador ou ao escolher cliente e
+/// serviço, use `final v = agora(...); final x = v is Future<T> ? await v : v;` (ou
+/// [agoraJuntas]): no modo normal nada espera, e a tela sai no mesmo passo de sempre.
+FutureOr<T> agora<T>(String metodo, [Map<String, Object?> args = const {}]) =>
+    Nucleo.agora<T>(metodo, args);
+
+/// Aplica [f] ao valor de [agora] sem criar espera no modo normal.
+FutureOr<R> _depois<T, R>(FutureOr<T> valor, R Function(T) f) =>
+    valor is Future<T> ? valor.then(f) : f(valor);
+
+/// Encadeia uma leitura em outra ([f] pode também ir ao servidor): valor pronto segue na hora,
+/// no mesmo passo; só o que vem da rede espera.
+FutureOr<R> emSeguida<T, R>(FutureOr<T> valor, FutureOr<R> Function(T) f) =>
+    valor is Future<T> ? valor.then(f) : f(valor);
+
+FutureOr<Map<String, dynamic>> agoraMapa(
+  String metodo, [
+  Map<String, Object?> args = const {},
+]) => _depois(Nucleo.agora<Map>(metodo, args), Map<String, dynamic>.from);
+
+FutureOr<List<Map<String, dynamic>>> agoraLista(
+  String metodo, [
+  Map<String, Object?> args = const {},
+]) => _depois(
+  Nucleo.agora<List>(metodo, args),
+  (lista) => [for (final v in lista) Map<String, dynamic>.from(v as Map)],
+);
+
+FutureOr<List<(String, String)>> agoraPares(
+  String metodo, [
+  Map<String, Object?> args = const {},
+]) => _depois(
+  Nucleo.agora<List>(metodo, args),
+  (lista) => [
+    for (final v in lista) ((v as List)[0] as String, v[1] as String),
+  ],
+);
+
+/// Várias leituras de [agora] juntas. Todas prontas (modo normal, operações locais): a lista
+/// sai na hora e quem chama continua no mesmo passo, sem microtarefa. Se alguma vai ao
+/// servidor: um Future com todas, que correm em paralelo.
+FutureOr<List<Object?>> agoraJuntas(List<FutureOr<Object?>> leituras) =>
+    leituras.any((l) => l is Future)
+        ? Future.wait<Object?>([for (final l in leituras) Future.value(l)])
+        : leituras;
 
 /// Chamada demorada (rede, certificado, arquivos grandes): roda fora da tela.
 Future<T> chamar<T>(
@@ -227,7 +278,7 @@ class App {
       chamar<List>('cadastro.list_prestadores'),
       chamar<String>('cadastro.ultimo_prestador', {'usuario_id': usuario.id}),
       _lerRegrasServidor(),
-    ).wait;
+    ).wait.semEmbrulho;
     app.regrasServidor = dados.$5;
     final disponiveis = dados.$3.cast<Map<String, dynamic>>();
     // A listagem do núcleo já vem filtrada pelos vínculos do operador.
@@ -240,7 +291,7 @@ class App {
       Preferencias.ler('ui.pdf_nativo', prestador: p),
       Preferencias.ler(metaMinimizarAoFechar, prestador: p),
       chamar<String?>('usuarios.get_foto', {'usuario_id': usuario.id}),
-    ).wait;
+    ).wait.semEmbrulho;
     app.cert = preferencias.$1;
     app.ambiente = p.isEmpty ? preferencias.$2 : app.ambienteDoCliente(p, preferencias.$2);
     app.pdfNativo = preferencias.$3 != '0';
@@ -255,20 +306,28 @@ class App {
   final Future<void> Function()? sairDoServidor;
 
   StreamSubscription<Map<String, dynamic>>? _eventosServidor;
+  AvisoReconexao? _avisoReconexao;
 
   void acompanharServidor() {
     final anterior = _eventosServidor;
     if (anterior != null) unawaited(anterior.cancel());
     final canal = Nucleo.servidor;
     if (canal == null || encerrada) return;
+    if (!identical(_avisoReconexao?.canal, canal)) {
+      _avisoReconexao?.descartar();
+      _avisoReconexao = AvisoReconexao(this, canal);
+    }
     _eventosServidor = canal.eventos.listen((evento) {
       if (encerrada || !identical(canal, Nucleo.servidor)) return;
+      // "reconectado": a conexão caiu e voltou; o que mudou nesse tempo não chegou como aviso.
       if (evento['evento'] == 'recarregar' ||
+          evento['evento'] == 'reconectado' ||
           evento['evento'] == 'tomador_alterado' ||
           evento['evento'] == 'tomadores_alterados') {
         clientesMudaram();
       }
-      if (evento['evento'] == 'tabelas_alteradas') {
+      if (evento['evento'] == 'tabelas_alteradas' ||
+          evento['evento'] == 'reconectado') {
         unawaited(buscarTabelasDoServidor());
       }
     });
@@ -299,6 +358,10 @@ class App {
   bool pdfNativo = true;
   bool minimizarAoFechar = false;
   int navAtual = 0;
+
+  /// A tela que acabou de sair, ainda com as animações ligadas por um instante (ver [irPara]).
+  int? navSaindo;
+  Timer? _saida;
   bool encerrada = false;
 
   /// Trabalhos em segundo plano em curso (emissão, e-mail, sincronização, exportação…).
@@ -339,8 +402,16 @@ class App {
     final mudou = '$novas' != '$regrasServidor';
     regrasServidor = novas;
     if (mudou && prestador.isNotEmpty) {
-      final doServidor = ja<String>('cadastro.get_ambiente', {'prestador': prestador});
-      ambiente = ambienteDoCliente(prestador, doServidor);
+      final prest = prestador;
+      final String doServidor;
+      try {
+        doServidor = await agora<String>('cadastro.get_ambiente', {'prestador': prest});
+      } catch (e) {
+        registrar('Não foi possível reler o ambiente do prestador: $e', nivel: 'warning');
+        return;
+      }
+      if (encerrada || prestador != prest) return;
+      ambiente = ambienteDoCliente(prest, doServidor);
       atualizar();
     }
   }
@@ -391,7 +462,7 @@ class App {
   /// Para a sincronização em curso do Cofre.
   VoidCallback? cofreCancelarSinc;
 
-  List paresCofre() => ja<List>('cofre.alvos', {
+  FutureOr<List> paresCofre() => agora<List>('cofre.alvos', {
     'prestador_em_uso': prestador,
     // No modo cliente, o servidor usa o ambiente em que este computador está.
     if (Nucleo.modoCliente) 'ambiente_em_uso': ambiente,
@@ -450,15 +521,31 @@ class App {
   /// Um certificado do prestador entrou ou saiu (o próprio ou o de um procurador): o ativo é
   /// relido e as telas que mostram quem assina conferem de novo.
   final List<VoidCallback> aoMudarCertificados = [];
-  void certificadosMudaram() {
-    cert = prestador.isEmpty
-        ? ''
-        : ja<String>('cadastro.active_cert', {'prestador': prestador});
+
+  /// Relê o certificado ativo. Devolve false (com o aviso na tela) quando não conseguiu ler; o
+  /// certificado em uso fica o de antes.
+  Future<bool> certificadosMudaram() async {
+    final prest = prestador;
+    final String novo;
+    try {
+      final lido = prest.isEmpty
+          ? ''
+          : agora<String>('cadastro.active_cert', {'prestador': prest});
+      novo = lido is Future<String> ? await lido : lido;
+    } catch (e) {
+      registrar('Falha ao reler o certificado do prestador: $e', nivel: 'error');
+      if (!encerrada) toast('Não foi possível conferir o certificado: $e', erro: true);
+      return false;
+    }
+    // Trocou de prestador enquanto lia: a troca já releu o certificado do novo.
+    if (encerrada || prestador != prest) return false;
+    cert = novo;
     for (final f in List.of(aoMudarCertificados)) {
       f();
     }
     // Certificado novo pode ter tirado (ou posto) alguém do aviso de vencimento.
     agendar(const Duration(milliseconds: 400), () => unawaited(conferirCertificados()));
+    return true;
   }
 
   // ---- certificados vencendo -------------------------------------------------------- //
@@ -714,7 +801,7 @@ class App {
         ? ambProducao
         : ja<String>('cadastro.get_ambiente', {'prestador': prestador});
     _carregarPreferenciasDoPrestador();
-    carregarFoto();
+    unawaited(carregarFoto());
     HardwareKeyboard.instance.addHandler(_tecla);
   }
 
@@ -757,17 +844,37 @@ class App {
     }
   }
 
-  void recarregarPrestadores() {
-    var lista = jaLista('cadastro.list_prestadores');
-    if (!usuario.master) {
-      final permitidos = ja<List>('usuarios.prestadores_permitidos', {
-        'usuario': usuario.paraJson(),
-      }).cast<String>().toSet();
-      lista = [
-        for (final p in lista)
-          if (permitidos.contains(p['documento'])) p,
-      ];
+  /// Pedidos de [recarregarPrestadores]: vale só a resposta do mais recente.
+  int _leituraPrestadores = 0;
+
+  /// Refaz a lista de prestadores do seletor. Devolve false (com o aviso na tela) quando não
+  /// conseguiu ler; a lista fica a de antes.
+  Future<bool> recarregarPrestadores() async {
+    final leitura = ++_leituraPrestadores;
+    List<Map<String, dynamic>> lista;
+    try {
+      final juntas = agoraJuntas([
+        agoraLista('cadastro.list_prestadores'),
+        if (!usuario.master)
+          agora<List>('usuarios.prestadores_permitidos', {
+            'usuario': usuario.paraJson(),
+          }),
+      ]);
+      final lidas = juntas is List<Object?> ? juntas : await juntas;
+      lista = lidas[0] as List<Map<String, dynamic>>;
+      if (!usuario.master) {
+        final permitidos = (lidas[1] as List).cast<String>().toSet();
+        lista = [
+          for (final p in lista)
+            if (permitidos.contains(p['documento'])) p,
+        ];
+      }
+    } catch (e) {
+      registrar('Falha ao reler a lista de prestadores: $e', nivel: 'error');
+      if (!encerrada) toast('Não foi possível atualizar a lista de prestadores: $e', erro: true);
+      return false;
     }
+    if (encerrada || leitura != _leituraPrestadores) return false;
     ddPrestadorTravado = lista.isEmpty || (!usuario.master && lista.length == 1);
     ddPrestador.opcoes = [
       for (final p in lista)
@@ -775,12 +882,14 @@ class App {
     ];
     ddPrestador.avisar();
     tiqueCasca.value++;
+    return true;
   }
 
-  void carregarFoto() {
+  Future<void> carregarFoto() async {
     try {
-      final b = ja<String?>('usuarios.get_foto', {'usuario_id': usuario.id});
-      _usarFoto(b);
+      // Pronta (modo normal): a foto entra no mesmo passo, sem um quadro sem ela.
+      final lida = agora<String?>('usuarios.get_foto', {'usuario_id': usuario.id});
+      _usarFoto(lida is Future<String?> ? await lida : lida);
     } catch (_) {
       foto = null;
     }
@@ -1007,11 +1116,15 @@ class App {
   // ---- janelas ----------------------------------------------------------------- //
   final List<Dialogo> dialogos = [];
 
+  /// Aviso de reconexão do Modo Cliente: Esc não fecha, some sozinho quando a conexão volta.
+  static const marcadorReconexao = 'reconexao';
+
   /// Marcadores de janela que só podem existir UMA vez na pilha.
   static const _unicos = {
     'confirmar_emissao',
     '_modal_obrigatorio_',
     'novo_usuario',
+    marcadorReconexao,
   };
 
   void mostrarDialogo(Dialogo d) {
@@ -1082,9 +1195,11 @@ class App {
     if (editorLayoutAtivo) return false;
     if (encerrada || e is! KeyDownEvent) return false;
     if (e.logicalKey == LogicalKeyboardKey.escape) {
-      // Decisão OBRIGATÓRIA (falha de transmissão com a DPS já assinada): Esc não fecha.
+      // Decisão OBRIGATÓRIA (falha de transmissão com a DPS já assinada) e aviso de
+      // reconexão: Esc não fecha.
       if (dialogos.isNotEmpty &&
-          dialogos.last.marcador == '_modal_obrigatorio_') {
+          (dialogos.last.marcador == '_modal_obrigatorio_' ||
+              dialogos.last.marcador == marcadorReconexao)) {
         return false;
       }
       if (rotasNativas > 0) return false;
@@ -1302,13 +1417,35 @@ class App {
     }
   }
 
+  final _janelasLendo = <String>{};
+
+  /// Lê o que uma janela precisa antes de abri-la. No Modo Cliente a leitura atravessa a
+  /// rede: um segundo clique enquanto ela corre é ignorado, e o erro vira aviso. Devolve
+  /// null quando não deve abrir (erro, leitura em andamento ou programa fechando).
+  Future<(T,)?> lerParaAbrir<T>(String janela, FutureOr<T> Function() ler) async {
+    if (!_janelasLendo.add(janela)) return null;
+    try {
+      // Pronto (modo normal): a janela abre no mesmo passo do clique, sem esperar.
+      final lido = ler();
+      final valor = lido is Future<T> ? await lido : lido;
+      return viva ? (valor,) : null;
+    } catch (e) {
+      if (viva) toast('Não foi possível abrir $janela: $e', erro: true);
+      return null;
+    } finally {
+      _janelasLendo.remove(janela);
+    }
+  }
+
   bool get ocupado => trabalhos > 0 || decisaoObrigatoria;
 
   void pararTimers({bool encerrarRede = true}) {
     pararFila?.call();
     if (encerrarRede) {
+      // Sem esperar: no Modo Cliente o pedido atravessa a rede e a saída não fica presa nele.
       try {
-        ja<Object?>('correio.encerrar_smtp');
+        final r = agora<Object?>('correio.encerrar_smtp');
+        if (r is Future<Object?>) unawaited(r.then((_) {}, onError: (_) {}));
       } catch (_) {}
     }
     for (final f in List.of(aoPararTimers)) {
@@ -1323,9 +1460,11 @@ class App {
   }
 
   bool _saindo = false;
-  Future<void> sair() async {
+  /// [forcar]: o "Sair" do aviso de reconexão, com operações ainda à espera da conexão (elas
+  /// terminam com o aviso de conexão encerrada).
+  Future<void> sair({bool forcar = false}) async {
     if (_saindo) return;
-    if (ocupado) {
+    if (ocupado && !forcar) {
       toast(
         'Conclua a operação ou a decisão de transmissão pendente antes de sair.',
         erro: true,
@@ -1470,6 +1609,8 @@ class App {
     encerrada = true;
     final eventos = _eventosServidor;
     if (eventos != null) unawaited(eventos.cancel());
+    _avisoReconexao?.descartar();
+    _avisoReconexao = null;
     limparAutorizacoes();
     HardwareKeyboard.instance.removeHandler(_tecla);
     for (final t in List.of(_timers)) {
@@ -1518,6 +1659,17 @@ class App {
     final anterior = navAtual;
     if (anterior == 3 && indice != 3) retravarConfig?.call();
     navAtual = indice;
+    // A dica aberta na tela que sai some com uma animação, e a tela guardada fica com as
+    // animações paradas (TickerMode): a dica ficava presa por cima da tela nova. Ela some agora,
+    // e a tela que sai segue com as animações ligadas até a dica terminar de sumir (75 ms).
+    if (anterior != indice && Tooltip.dismissAllToolTips()) {
+      navSaindo = anterior;
+      _saida?.cancel();
+      _saida = Timer(const Duration(milliseconds: 150), () {
+        navSaindo = null;
+        if (!encerrada) tiqueCasca.value++;
+      });
+    }
     Trilha.tela = nomesTelas[indice];
     aoEntrar[indice]?.call();
     atualizar();
@@ -1588,7 +1740,7 @@ class App {
             aoClicar: () {
               fecharDialogo();
               ddPrestador.por(novo);
-              trocarPrestador(novo);
+              unawaited(trocarPrestador(novo));
             },
             largura: TamanhosDialogos.botaoTrocar.largura,
             altura: TamanhosDialogos.botaoTrocar.altura,
@@ -1600,37 +1752,71 @@ class App {
     );
   }
 
-  void trocarPrestador(String documento) {
+  /// Trocas de prestador pedidas: vale só a mais recente (duas trocas seguidas no Modo Cliente
+  /// podem ter as respostas do servidor fora de ordem).
+  int _trocaPrestador = 0;
+
+  /// Troca o prestador em uso. O certificado e o ambiente do novo são lidos antes de a tela
+  /// mudar; se a leitura falha, o prestador continua o de antes (com o aviso). Devolve true
+  /// quando a troca valeu.
+  Future<bool> trocarPrestador(String documento) async {
+    final troca = ++_trocaPrestador;
     final novo = documento;
     if (novo.isNotEmpty && novo != prestador) {
       registrar('Prestador selecionado: ${formatarDocumento(novo)}');
     }
-    prestador = novo;
-    _carregarPreferenciasDoPrestador();
-    semPrestador = novo.isEmpty && !usuario.master;
+    var novoCert = '';
+    var novoAmbiente = ambProducao;
     if (novo.isNotEmpty) {
-      try {
-        ja<Object?>('cadastro.guardar_ultimo_prestador', {
-          'usuario_id': usuario.id,
-          'documento': novo,
-        });
-      } catch (e) {
+      // No modo normal as três respondem na hora e a troca acontece no mesmo passo do clique,
+      // sem espera; no Modo Cliente vão juntas ao servidor.
+      // Lembrar o último prestador não impede a troca: a falha só vira aviso.
+      void falhaGuardar(Object e) {
         registrar(
           'Falha ao guardar o último prestador selecionado: $e',
           nivel: 'error',
         );
-        toast('Não foi possível lembrar o prestador selecionado.', erro: true);
+        if (!encerrada) toast('Não foi possível lembrar o prestador selecionado.', erro: true);
+      }
+
+      try {
+        final guardado = agora<Object?>('cadastro.guardar_ultimo_prestador', {
+          'usuario_id': usuario.id,
+          'documento': novo,
+        });
+        if (guardado is Future<Object?>) {
+          unawaited(guardado.then<void>((_) {}, onError: falhaGuardar));
+        }
+      } catch (e) {
+        falhaGuardar(e);
+      }
+      try {
+        final juntas = agoraJuntas([
+          agora<String>('cadastro.active_cert', {'prestador': novo}),
+          agora<String>('cadastro.get_ambiente', {'prestador': novo}),
+        ]);
+        final lidas = juntas is List<Object?> ? juntas : await juntas;
+        novoCert = lidas[0] as String;
+        novoAmbiente = ambienteDoCliente(novo, lidas[1] as String);
+      } catch (e) {
+        registrar(
+          'Falha ao trocar para o prestador ${formatarDocumento(novo)}: $e',
+          nivel: 'error',
+        );
+        if (troca == _trocaPrestador && !encerrada) {
+          ddPrestador.por(prestador);
+          ddPrestador.avisar();
+          toast('Não foi possível trocar de prestador: $e', erro: true);
+        }
+        return false;
       }
     }
-    cert = prestador.isEmpty
-        ? ''
-        : ja<String>('cadastro.active_cert', {'prestador': prestador});
-    ambiente = prestador.isEmpty
-        ? ambProducao
-        : ambienteDoCliente(
-            prestador,
-            ja<String>('cadastro.get_ambiente', {'prestador': prestador}),
-          );
+    if (troca != _trocaPrestador || encerrada) return false;
+    prestador = novo;
+    _carregarPreferenciasDoPrestador();
+    semPrestador = novo.isEmpty && !usuario.master;
+    cert = novoCert;
+    ambiente = novoAmbiente;
     lotesPendentes = 0;
     unawaited(atualizarLotesPendentes());
     // Zera TODO estado preso ao prestador anterior.
@@ -1649,6 +1835,7 @@ class App {
     // Re-renderiza a ABA ATUAL já com os dados do novo prestador (ficou sem prestador: vai
     // para as Configurações, a única tela que funciona assim).
     irPara(prestador.isEmpty ? 3 : navAtual);
+    return true;
   }
 
   // ---- aparência ------------------------------------------------------------------ //

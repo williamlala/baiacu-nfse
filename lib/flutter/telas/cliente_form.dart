@@ -79,14 +79,14 @@ String _cima(String? s) => (s ?? '').trim().toUpperCase();
 
 /// [aba]/[slug]: aba e serviço com que a janela abre (usados ao REABRIR o cadastro quando o
 /// Esc cancela uma edição — o usuário volta para onde estava).
-void abrirCliente(
+Future<void> abrirCliente(
   App app,
   String? tomador, {
   int aba = 0,
   String? slug,
   Map<String, dynamic>? servicoDoLote,
   FutureOr<bool> Function(Map<String, dynamic>)? aoConfirmarLote,
-}) {
+}) async {
   final emLote = aoConfirmarLote != null;
   final chave = emLote
       ? 'lotes.editar'
@@ -114,33 +114,38 @@ void abrirCliente(
   }
   final editando = tomador != null;
   final p = app.prestador;
-  final prestador = jaMapa('cadastro.get_prestador_form', {'prestador': p});
+  // No Modo Cliente as leituras vão ao servidor: a janela abre quando todas chegarem (um
+  // 2º clique enquanto isso não abre outra). No modo normal saem prontas, no mesmo passo.
+  final lido = await app.lerParaAbrir(
+    'o cadastro do cliente',
+    () => agoraJuntas([
+      agoraMapa('cadastro.get_prestador_form', {'prestador': p}),
+      editando
+          ? agoraMapa('cadastro.get_tomador_form', {
+              'prestador': p,
+              'tomador': tomador,
+            })
+          : <String, dynamic>{'tipo_doc': 'CNPJ'},
+      agora<List>('cadastro.list_grupos', {'prestador': p}),
+      editando
+          ? agora<String>('cadastro.get_tomador_grupo', {
+              'prestador': p,
+              'tomador': tomador,
+            })
+          : '',
+      agoraPares('cadastro.read_tributos', {'prestador': p}),
+    ]),
+  );
+  if (lido == null || app.prestador != p) return;
+  final leituras = lido.$1;
+  final prestador = leituras[0] as Map<String, dynamic>;
   final municipioPrestador = (prestador['cLocEmi'] as String? ?? '').trim();
-  final form = editando
-      ? jaMapa('cadastro.get_tomador_form', {
-          'prestador': p,
-          'tomador': tomador,
-        })
-      : <String, dynamic>{'tipo_doc': 'CNPJ'};
+  final form = leituras[1] as Map<String, dynamic>;
   String fs(String k) => (form[k] as String?) ?? '';
 
-  final gruposDisp = p.isEmpty
-      ? <String>[]
-      : ja<List>('cadastro.list_grupos', {'prestador': p}).cast<String>();
-  var grupoAtual = editando
-      ? ja<String>('cadastro.get_tomador_grupo', {
-          'prestador': p,
-          'tomador': fs('documento'),
-        })
-      : '';
-  final trib = p.isEmpty
-      ? <String, String>{}
-      : {
-          for (final (k, v) in jaPares('cadastro.read_tributos', {
-            'prestador': p,
-          }))
-            k: v,
-        };
+  final gruposDisp = (leituras[2] as List).cast<String>();
+  var grupoAtual = leituras[3] as String;
+  final trib = {for (final (k, v) in leituras[4] as List<(String, String)>) k: v};
 
   // Serviços do cliente em memória (slug -> serviço + ordem).
   final servicos = <String, Map<String, dynamic>>{};
@@ -182,7 +187,8 @@ void abrirCliente(
     titulo: (_) => app.tituloComX(
       emLote
           ? 'Serviço do lote · ${fs('xNome')}'
-          : editando
+          // jaSalvo, não `editando`: o 1º Salvar não fecha a janela e o cliente já existe.
+          : jaSalvo
           ? 'Editar cliente'
           : 'Novo cliente',
     ),
@@ -418,6 +424,22 @@ void abrirCliente(
   final fNro = d.texto(_cima(fs('nro')));
   final fCpl = d.texto(_cima(fs('xCpl')));
   final fBairro = d.texto(_cima(fs('xBairro')));
+  // Endereço sem número: o campo Número mostra "S/N" e fica travado. "sn", "s/n", "sem
+  // número"… digitados viram "S/N" (texto.numero_endereco, a mesma regra do núcleo ao gravar).
+  bool ehSemNumero(String v) =>
+      v.trim().isNotEmpty &&
+      ja<String>('texto.numero_endereco', {'valor': v}) == 'S/N';
+  var semNumero = ehSemNumero(fNro.text);
+  if (semNumero) fNro.text = 'S/N';
+  void marcarSemNumero(bool v) {
+    semNumero = v;
+    if (v) {
+      fNro.text = 'S/N';
+    } else if (ehSemNumero(fNro.text)) {
+      fNro.text = '';
+    }
+  }
+
   var sugestoes = <(String, String, String)>[]; // (código, nome, UF)
 
   // ---- campos do serviço (carregados/lidos por carregarServico/coletarServico) ------------ //
@@ -501,6 +523,22 @@ void abrirCliente(
   final cobrancas = <_Cobranca>[];
   final descontosCond = <_DescontoCond>[];
   bool eCondominio() => (fTribNac.dd.valor ?? '').startsWith('9905');
+  // Operações 99.xx (locação, cessão, condomínio) não têm ISSQN: a SEFIN só aceita
+  // "4 - Não Incidência" sem retenção (E0532/E0580). A tela escolhe e trava os dois campos.
+  bool semIssqn() => (fTribNac.dd.valor ?? '').startsWith('99');
+  var issDaOperacao99 = false;
+  void acertarIssqnDoCodigo() {
+    if (semIssqn()) {
+      ddIss.por('4');
+      ddRetIss.por('1');
+      issDaOperacao99 = true;
+    } else if (issDaOperacao99) {
+      // Saiu de um 99.xx: volta ao padrão em vez de deixar "Não Incidência" escolhido sozinho.
+      ddIss.por(issOpcoes.first.$1);
+      ddRetIss.por(retIssOpcoes.first.$1);
+      issDaOperacao99 = false;
+    }
+  }
 
   // Estado de edição: o cadastro abre TRAVADO; "Editar" libera os campos e dá lugar ao
   // "Salvar". São DUAS edições independentes. Cliente novo abre com os dados liberados;
@@ -802,6 +840,10 @@ void abrirCliente(
     ddRet.por(s('tpRetPisCofins'));
     ddIss.por(s('tribISSQN'));
     ddRetIss.por(s('tpRetISSQN'));
+    issDaOperacao99 = false;
+    // Serviço 99.xx salvo com outro ISSQN (antes desta regra na tela): mostra o único válido,
+    // que vai para o cadastro no próximo "Salvar".
+    if (semIssqn()) acertarIssqnDoCodigo();
     plataformaDigital = sf['rtc_plataforma_digital'] == true;
     ddRtcDest.por(s('rtc_indDest'));
     rtcSalvos = (indop: s('rtc_cIndOp'), cst: s('rtc_CST'), classe: s('rtc_cClassTrib'));
@@ -1184,6 +1226,7 @@ void abrirCliente(
     for (final (chave, campo) in campos) {
       if (t(chave).isNotEmpty) campo.text = _cima(t(chave));
     }
+    if (cnpj) marcarSemNumero(ehSemNumero(fNro.text));
     if (cnpj) {
       if (t('CEP').isNotEmpty) fCep.text = t('CEP');
       if (t('fone').isNotEmpty)
@@ -1235,6 +1278,55 @@ void abrirCliente(
 
   // ---- salvar --------------------------------------------------------------------------------- //
   var salvandoLote = false;
+  var salvando = false;
+  /// Salvar com endereço e sem número: confirma e grava "S/N" (a NFS-e exige o número).
+  Future<bool> confirmarSemNumero() {
+    final resposta = Completer<bool>();
+    late final Dialogo c;
+    void responder(bool v) {
+      if (!resposta.isCompleted) resposta.complete(v);
+    }
+
+    c = Dialogo(
+      titulo: (_) => LinhaTitulo([
+        Icon(Icons.warning_amber, color: corAviso),
+        textoTitulo('Endereço sem número'),
+      ], espaco: 10),
+      largura: 420,
+      conteudo: (_) => Tx(
+        'O endereço do cliente está sem número. A NFS-e pede o número sempre que há '
+        'endereço; para um endereço sem número, o Baiacu grava S/N.',
+        largura: TamanhosDadosCliente.rotuloEnderecoSemNumero.largura,
+        altura: TamanhosDadosCliente.rotuloEnderecoSemNumero.altura,
+        idLayout: 'TamanhosDadosCliente.rotuloEnderecoSemNumero',
+      ),
+      acoes: (_) => [
+        Botao.texto(
+          'Voltar',
+          aoClicar: () => app.fecharEsta(c),
+          largura: TamanhosDadosCliente.botaoVoltarSemNumero.largura,
+          altura: TamanhosDadosCliente.botaoVoltarSemNumero.altura,
+          idLayout: 'TamanhosDadosCliente.botaoVoltarSemNumero',
+        ),
+        Botao(
+          'Salvar sem número (S/N)',
+          icone: Icons.save,
+          aoClicar: () {
+            responder(true);
+            app.fecharEsta(c);
+          },
+          largura: TamanhosDadosCliente.botaoSalvarSemNumero.largura,
+          altura: TamanhosDadosCliente.botaoSalvarSemNumero.altura,
+          idLayout: 'TamanhosDadosCliente.botaoSalvarSemNumero',
+        ),
+      ],
+      aoFechar: () => responder(false),
+      idLayout: 'Janela.cliente_form.semNumero',
+    );
+    app.mostrarDialogo(c);
+    return resposta.future;
+  }
+
   Future<void> salvar() async {
     // Cliente já salvo: grava só o que a aba em edição cobre (dados OU serviços). Cliente
     // ainda não salvo: grava tudo de uma vez.
@@ -1248,17 +1340,24 @@ void abrirCliente(
         return;
       }
       final form = coletarServico();
-      final erros = ja<List>('cadastro.servico_validate', {
-        'form': form,
-        'prestador': p,
-        'require_rtc': false,
-      });
-      if (erros.isNotEmpty) {
-        app.toast('Corrija: ${erros.join('; ')}', erro: true);
-        return;
-      }
       salvandoLote = true;
       try {
+        final List erros;
+        try {
+          erros = await agora<List>('cadastro.servico_validate', {
+            'form': form,
+            'prestador': p,
+            'require_rtc': false,
+          });
+        } catch (e) {
+          app.toast('Não foi possível conferir o serviço: $e', erro: true);
+          return;
+        }
+        if (!d.aberto) return;
+        if (erros.isNotEmpty) {
+          app.toast('Corrija: ${erros.join('; ')}', erro: true);
+          return;
+        }
         if (await aoConfirmarLote(Map<String, dynamic>.from(form)) &&
             d.aberto) {
           app.fecharEsta(d);
@@ -1268,6 +1367,7 @@ void abrirCliente(
       }
       return;
     }
+    if (salvando) return;
     final tudo = !jaSalvo;
     final comDados = tudo || abaAtual == 0;
     final comServ = tudo || abaAtual == 1;
@@ -1287,6 +1387,17 @@ void abrirCliente(
     if (mudarGrupo && !app.temPermissao('clientes.grupos')) {
       app.exigirPermissao('clientes.grupos', salvar);
       return;
+    }
+    // A NFS-e pede o número sempre que o endereço vai na nota: sem número, pergunta aqui e
+    // grava "S/N", em vez de a emissão parar depois.
+    if (comDados &&
+        !semNumero &&
+        fLgr.text.trim().isNotEmpty &&
+        fNro.text.trim().isEmpty) {
+      if (!await confirmarSemNumero()) return;
+      if (salvando || !d.aberto) return;
+      marcarSemNumero(true);
+      d.atualizar();
     }
     final erros = <String>[];
     Map<String, dynamic>? novo;
@@ -1347,9 +1458,13 @@ void abrirCliente(
         'xCidade': _cima(fCidade.text),
         'UF': _cima(fUf.text),
       };
+      // Conferência do núcleo: na hora no Windows; no navegador, pelo servidor.
+      final conferido = agora<List>('cadastro.tomador_validate', {'form': novo});
       erros.addAll(
-        ja<List>('cadastro.tomador_validate', {'form': novo}).cast<String>(),
+        (conferido is Future<List> ? await conferido : conferido).cast<String>(),
       );
+      // Enquanto o servidor conferia (navegador), outro clique pode ter começado a gravar.
+      if (salvando || !d.aberto) return;
     }
     if (comServ) {
       if (temServico()) servicos[slugAtual] = coletarServico();
@@ -1359,34 +1474,38 @@ void abrirCliente(
       app.toast('Corrija: ${erros.join('; ')}', erro: true);
       return;
     }
-    if (mudarGrupo && novo != null) {
-      // Documento já cadastrado? NÃO substitui em silêncio — manda editar o existente.
-      final docNovo = soDoc(novo['documento'] as String);
-      final existe = ja<bool>('cadastro.tomador_cadastrado', {
-        'prestador': p,
-        'tomador': docNovo,
-      });
-      if (existe && (!jaSalvo || docSalvo != docNovo)) {
-        final x =
-            (jaMapa('cadastro.get_tomador_form', {
-                  'prestador': p,
-                  'tomador': docNovo,
-                })['xNome']
-                as String?) ??
-            '';
-        app.toast(
-          'Este ${novo['tipo_doc']} já está cadastrado (${x.isEmpty ? docNovo : x}). '
-          'Edite o cliente existente na lista.',
-          erro: true,
-        );
-        return;
-      }
-    }
+    // Daqui até a resposta (no Modo Cliente, do servidor) os campos ficam travados: o que
+    // aparece na tela é o que foi gravado.
+    salvando = true;
+    d.atualizar();
     var doc = docSalvo;
     final eraCadastroNovo = !jaSalvo;
     try {
+      if (mudarGrupo && novo != null) {
+        // Documento já cadastrado? NÃO substitui em silêncio — manda editar o existente.
+        final docNovo = soDoc(novo['documento'] as String);
+        final existe = await agora<bool>('cadastro.tomador_cadastrado', {
+          'prestador': p,
+          'tomador': docNovo,
+        });
+        if (existe && (!jaSalvo || docSalvo != docNovo)) {
+          final x =
+              ((await agoraMapa('cadastro.get_tomador_form', {
+                        'prestador': p,
+                        'tomador': docNovo,
+                      }))['xNome']
+                      as String?) ??
+                  '';
+          app.toast(
+            'Este ${novo['tipo_doc']} já está cadastrado (${x.isEmpty ? docNovo : x}). '
+            'Edite o cliente existente na lista.',
+            erro: true,
+          );
+          return;
+        }
+      }
       if (novo != null) {
-        revisaoTomador = ja<String>('cadastro.save_tomador_form', {
+        revisaoTomador = await agora<String>('cadastro.save_tomador_form', {
           'prestador': p,
           'form': novo,
           'revisao': revisaoTomador,
@@ -1399,15 +1518,15 @@ void abrirCliente(
         grupoAtual = grupo;
       }
       if (comServ) {
-        for (final s in removidos) {
-          ja<Object?>('cadastro.delete_servico', {
+        for (final s in [...removidos]) {
+          await agora<Object?>('cadastro.delete_servico', {
             'prestador': p,
             'tomador': doc,
             'servico': s,
           });
         }
-        for (final s in ordem) {
-          ja<Object?>('cadastro.save_servico', {
+        for (final s in [...ordem]) {
+          await agora<Object?>('cadastro.save_servico', {
             'prestador': p,
             'tomador': doc,
             'servico': s,
@@ -1419,12 +1538,26 @@ void abrirCliente(
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      salvando = false;
+      if (d.aberto) d.atualizar();
     }
     final nomeCli = novo != null ? novo['xNome'] as String : _cima(fNome.text);
     registrar(
       'Cliente ${eraCadastroNovo ? 'criado' : 'editado'}: $nomeCli ($doc) prestador=$p — '
       '${[if (comDados) 'dados', if (comServ) '${ordem.length} serviço(s)'].join(' + ')}',
     );
+    // A janela pode ter fechado durante a gravação (troca de prestador): o cadastro mudou
+    // do mesmo jeito.
+    if (!d.aberto) {
+      app.toast(
+        comDados ? 'Cliente $nomeCli salvo.' : 'Serviços de $nomeCli salvos.',
+      );
+      if (comDados) app.clientesMudaram();
+      if (app.prestador == p) EmitirState.atual?.clienteSalvo(doc);
+      app.atualizar();
+      return;
+    }
     // NÃO fecha a janela: mantém a tela/serviço atual, apenas re-trava o que foi salvo.
     jaSalvo = true;
     docSalvo = doc;
@@ -1524,7 +1657,7 @@ void abrirCliente(
       Ct(padding: const EdgeInsets.fromLTRB(4, 18, 4, 0), child: conteudo);
 
   Widget abaDados() {
-    final t = !editaDados;
+    final t = !editaDados || salvando;
     final ehCpf = (fTipo.valor ?? 'CNPJ') == 'CPF';
     return col(
       [
@@ -1620,6 +1753,20 @@ void abrirCliente(
               altura: TamanhosDadosCliente.botaoBuscarCEP.altura,
               idLayout: 'TamanhosDadosCliente.botaoBuscarCEP',
             ),
+            Marcar(
+              valor: semNumero,
+              rotulo: 'Endereço sem número (S/N)',
+              desabilitado: t,
+              compacto: true,
+              rente: false, // no meio da linha (depois do CEP e da busca), não no começo
+              aoMudar: t
+                  ? null
+                  : (v) {
+                      marcarSemNumero(v == true);
+                      d.atualizar();
+                    },
+              idLayout: 'Cliente.endereco.semNumero',
+            ),
           ],
           quebra: true,
           idLayout: 'Grupo.cliente_form.lin.4',
@@ -1637,8 +1784,14 @@ void abrirCliente(
               fNro,
               'Número',
               TamanhosDadosCliente.campoNumero,
-              travado: t,
+              travado: t || semNumero,
               mascara: maiusculas,
+              aoMudar: (v) {
+                if (ehSemNumero(v)) {
+                  marcarSemNumero(true);
+                  d.atualizar();
+                }
+              },
             ),
             campo(
               fCpl,
@@ -2016,7 +2169,7 @@ void abrirCliente(
         ),
       );
     }
-    final t = !editaServ || !temServico();
+    final t = !editaServ || !temServico() || salvando;
     final semCalc = (ddCst.valor ?? '01') == '00';
     final naoRetido = (ddRet.valor ?? '0') == '0';
     Widget catalogo(Catalogo c, String rotulo) => lista(
@@ -2029,10 +2182,20 @@ void abrirCliente(
       aoSelecionar: (v) {
         c.por(v ?? '');
         c.dd.avisar();
-        if (identical(c, fTribNac) &&
-            eImovel() &&
-            fLocMun.text.trim().isNotEmpty) {
-          fLocPrest.text = fLocMun.text.trim();
+        if (identical(c, fTribNac)) {
+          acertarIssqnDoCodigo();
+          if (eImovel() || eCondominio()) {
+            // O município do imóvel e o local da operação são o mesmo: o que já estiver
+            // preenchido completa o outro.
+            if (fLocMun.text.trim().isNotEmpty) {
+              fLocPrest.text = fLocMun.text.trim();
+            } else {
+              fLocMun.text = fLocPrest.text.trim();
+            }
+          }
+          if (eImovel() && fLocCoprop.text.trim().isEmpty) {
+            fLocCoprop.text = '100,00'; // um único locador, o caso comum
+          }
         }
         atualizarCompatibilidade();
         filtrarTributos(ddRtcClasse.valor);
@@ -2051,10 +2214,10 @@ void abrirCliente(
       negrito(locacao ? 'Locação de imóvel' : 'Condomínio'),
       Tx(
         locacao
-            ? 'Leiaute novo da NFS-e (NT 009). O valor total do aluguel sai do valor da nota e do '
-                  'percentual de copropriedade (100% quando há um só locador).'
-            : 'Leiaute novo da NFS-e (NT 009). O valor da nota é a soma das cobranças abaixo; os '
-                  'descontos da nota, a soma dos descontos abaixo.',
+            ? 'O valor total do aluguel sai do valor da nota e do percentual de copropriedade '
+                  '(100% quando há um só locador).'
+            : 'O valor da nota é a soma das cobranças abaixo; os descontos da nota, a soma dos '
+                  'descontos abaixo.',
         tam: Letra.apoio,
         cor: cinza,
         largura: TamanhosServicosTributos
@@ -2074,7 +2237,9 @@ void abrirCliente(
             travado: t,
             mascara: soNumeros(7),
             aoMudar: (_) {
-              if (eImovel()) fLocPrest.text = fLocMun.text.trim();
+              if (eImovel() || eCondominio()) {
+                fLocPrest.text = fLocMun.text.trim();
+              }
             },
           ),
           if (locacao)
@@ -2268,16 +2433,16 @@ void abrirCliente(
                   travado: t,
                   mascara: pctVirgula,
                 ),
-                Botao.texto(
-                  'Remover',
-                  icone: Icons.delete_outline,
+                // Só o ícone: com o texto, o botão não cabia na linha e ia sozinho para a de
+                // baixo, onde parecia remover a unidade inteira.
+                BotaoIcone(
+                  Icons.delete_outline,
+                  dica: 'Remover parcela',
                   desabilitado: t,
                   aoClicar: () {
                     u.ajustes.removeAt(j);
                     d.atualizar();
                   },
-                  largura: TamanhosServicosTributos.botaoRemover.largura,
-                  altura: TamanhosServicosTributos.botaoRemover.altura,
                   idLayout: 'TamanhosServicosTributos.botaoRemover',
                 ),
               ],
@@ -2672,6 +2837,11 @@ void abrirCliente(
               mascara: soNumeros(7),
               dicaMouse:
                   'Município onde a operação acontece. A cidade do prestador é só uma sugestão; na locação, use a cidade do imóvel.',
+              aoMudar: (_) {
+                if (eImovel() || eCondominio()) {
+                  fLocMun.text = fLocPrest.text.trim();
+                }
+              },
             ),
             catalogo(fTribNac, 'Código de Tributação Nacional'),
             campo(
@@ -2807,18 +2977,28 @@ void abrirCliente(
               ddIss,
               'Tributação do ISSQN',
               TamanhosServicosTributos.campoTributacaoDoISSQN,
-              travado: t,
+              travado: t || semIssqn(),
             ),
             lista(
               ddRetIss,
               'Retenção do ISSQN',
               TamanhosServicosTributos.campoRetencaoDoISSQN,
-              travado: t,
+              travado: t || semIssqn(),
             ),
           ],
           quebra: true,
           idLayout: 'Grupo.cliente_form.lin.20',
         ),
+        if (semIssqn())
+          Tx(
+            'Operações 99 (locação, cessão de bens e condomínio) não têm ISSQN: a nota sai com '
+            '"4 - Não Incidência", sem retenção.',
+            tam: Letra.apoio,
+            cor: cinza,
+            largura: TamanhosServicosTributos.rotuloOperacao99SemIssqn.largura,
+            altura: TamanhosServicosTributos.rotuloOperacao99SemIssqn.altura,
+            idLayout: TamanhosServicosTributos.rotuloOperacao99SemIssqn.id,
+          ),
         divisor(),
         negrito('IBS/CBS'),
         Marcar(
@@ -3080,6 +3260,7 @@ void abrirCliente(
                     'clientes.excluir',
                     () => _confirmarExcluirCliente(
                       app,
+                      d,
                       docSalvo,
                       _cima(fNome.text),
                       revisaoTomador,
@@ -3144,6 +3325,7 @@ void abrirCliente(
                 Botao(
                   'Salvar',
                   icone: Icons.save,
+                  desabilitado: salvando,
                   aoClicar: salvar,
                   largura: TamanhosServicosTributos.botaoSalvar.largura,
                   altura: TamanhosServicosTributos.botaoSalvar.altura,
@@ -3178,14 +3360,21 @@ void abrirCliente(
 
 /// Exclui o CADASTRO do cliente (mantém as notas emitidas). Pede confirmação digitando o
 /// documento.
-void _confirmarExcluirCliente(App app, String doc, String nome, String? revisao) {
+void _confirmarExcluirCliente(
+  App app,
+  Dialogo cadastro,
+  String doc,
+  String nome,
+  String? revisao,
+) {
   final prestador = app.prestador;
   late final Dialogo d;
   late final TextEditingController campo;
   late final FocusNode focoDoCampo;
+  var excluindo = false;
 
-  void excluir() {
-    if (app.prestador != prestador) return;
+  Future<void> excluir() async {
+    if (excluindo || app.prestador != prestador) return;
     if (soDoc(campo.text) != soDoc(doc)) {
       app.toast(
         'Documento não confere. Digite exatamente para confirmar.',
@@ -3194,21 +3383,25 @@ void _confirmarExcluirCliente(App app, String doc, String nome, String? revisao)
       focoDoCampo.requestFocus();
       return;
     }
+    excluindo = true;
+    d.atualizar();
     try {
-      ja<Object?>('cadastro.delete_tomador', {
+      await agora<Object?>('cadastro.delete_tomador', {
         'prestador': prestador,
         'tomador': doc,
         if (revisao != null) 'revisao': revisao,
       });
     } catch (e) {
+      excluindo = false;
+      if (d.aberto) d.atualizar();
       app.toast('$e', erro: true);
       return;
     }
     registrar(
-      'Cliente (cadastro) EXCLUÍDO: $nome ($doc) prestador=${app.prestador}',
+      'Cliente (cadastro) EXCLUÍDO: $nome ($doc) prestador=$prestador',
     );
-    app.fecharDialogo(); // fecha a confirmação
-    app.fecharDialogo(); // fecha o cadastro
+    app.fecharEsta(d); // fecha a confirmação
+    app.fecharEsta(cadastro); // fecha o cadastro
     app.toast(
       'Cadastro de $nome excluído. As NFS-e já emitidas foram mantidas.',
     );
@@ -3282,6 +3475,7 @@ void _confirmarExcluirCliente(App app, String doc, String nome, String? revisao)
         icone: Icons.delete_forever,
         cor: Colors.white,
         fundo: Colors.red.shade700,
+        desabilitado: excluindo,
         aoClicar: excluir,
         largura: TamanhosServicosTributos.botaoExcluir.largura,
         altura: TamanhosServicosTributos.botaoExcluir.altura,

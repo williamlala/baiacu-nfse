@@ -94,7 +94,7 @@ abstract final class VigiaDoDesenho {
     armazenamento.setItem(_chaveRecargas, [...anteriores, agora].join(','));
     armazenamento.setItem(_chaveAviso, '1');
     web.console.warn(
-      'Painel web: o desenho da tela parou; recarregando a página.'.toJS,
+      'Baiacu (WEB): o desenho da tela parou; recarregando a página.'.toJS,
     );
     web.window.location.reload();
   }

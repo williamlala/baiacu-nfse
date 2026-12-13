@@ -26,8 +26,6 @@ use crate::{validacao, xml};
 pub enum Leiaute {
     EmVigor,
     Novo,
-    /// NT 009 completa, ainda provisória: somente prévia de funcionalidades futuras.
-    Futuro,
 }
 
 /// Locação, cessão onerosa ou arrendamento de bem imóvel (subitem 99.03).
@@ -77,20 +75,11 @@ pub fn versao_dps_do_novo() -> String {
     opcao("versao_dps_nt009")
 }
 
-pub fn versao_do_futuro() -> Res<String> {
-    let v = opcao("versao_nt009_futuro");
-    if v.is_empty() {
-        return Err(Erro::valor(
-            "Falta [schemas] versao_nt009_futuro para a prévia da NT 009 completa.",
-        ));
-    }
-    Ok(v)
-}
 
-/// Liberados 99.02 a 99.04. O XSD de 24/11/2026 já traz o grupo de condomínios, mas a montagem
-/// do 99.05 ainda é a prévia da especificação provisória: segue sem transmissão.
-pub fn transmissao_liberada(ctribnac: &str, ambiente: &str) -> bool {
-    !e_condominio(ctribnac) && aceito_pela_sefin(ambiente)
+/// Liberados 99.02 a 99.05 (releases 1, 2 e 3 da NT 009, em produção desde 08/12/2026): o
+/// condomínio sai no XSD oficial 1.02, como os demais. Vale o que a SEFIN aceita no ambiente.
+pub fn transmissao_liberada(ambiente: &str) -> bool {
+    aceito_pela_sefin(ambiente)
 }
 
 /// A SEFIN já aceita o leiaute novo neste ambiente ("1" produção, "2" homologação)? Vale o que a
@@ -222,29 +211,20 @@ pub fn recusa(ambiente: &str) -> String {
 /// O leiaute em que a nota desta config final é montada.
 pub fn da_config(cfg: &Ini) -> Leiaute {
     let codigo = cfg.val("serv.cServ", "cTribNac", "");
-    if e_condominio(&codigo) {
-        Leiaute::Futuro
-    } else if so_no_novo(&codigo) || aceito_pela_sefin(&cfg.val("dps", "tpAmb", "")) {
+    if so_no_novo(&codigo) || aceito_pela_sefin(&cfg.val("dps", "tpAmb", "")) {
         Leiaute::Novo
     } else {
         Leiaute::EmVigor
     }
 }
 
-/// Distingue o leiaute em vigor, o novo oficial e a prévia da NT 009 completa: a prévia é a do
-/// condomínio (99.05); o novo tem finNFSe em <infDPS>.
+/// Distingue o leiaute em vigor e o novo oficial: o novo tem finNFSe em <infDPS>.
 pub fn do_xml(xml_bytes: &[u8]) -> Leiaute {
     xml::ler(xml_bytes)
         .ok()
         .and_then(|raiz| {
             raiz.achar("infDPS").map(|inf| {
-                let codigo = inf
-                    .achar_caminho(&["serv", "cServ", "cTribNac"])
-                    .map(|c| c.texto_inicial())
-                    .unwrap_or_default();
-                if e_condominio(&codigo) {
-                    Leiaute::Futuro
-                } else if inf.achar("finNFSe").is_some() {
+                if inf.achar("finNFSe").is_some() {
                     Leiaute::Novo
                 } else {
                     Leiaute::EmVigor
@@ -262,32 +242,6 @@ pub fn dps_no_novo(xml_bytes: &[u8]) -> Option<bool> {
     Some(inf.achar("finNFSe").is_some() || inf.achar("indDest").is_some())
 }
 
-/// Adaptação à especificação completa ainda não implantada, somente para prévia.
-pub fn para_o_futuro(cfg: &Ini) -> Ini {
-    let mut novo = Ini::novo();
-    for secao in cfg.secoes() {
-        let destino = match secao.strip_prefix("IBSCBS.dest") {
-            Some(resto) if resto.is_empty() || resto.starts_with('.') => format!("dest{resto}"),
-            _ => secao.to_string(),
-        };
-        novo.garantir_secao(&destino);
-        for (opcao, valor) in cfg.itens(secao) {
-            let onde = match (secao, opcao) {
-                ("IBSCBS", "finNFSe" | "indDest") => "dps",
-                ("IBSCBS.valores.trib.gIBSCBS", "CST" | "cClassTrib") => "IBSCBS.valores.trib",
-                _ => destino.as_str(),
-            };
-            novo.por(onde, opcao, valor);
-        }
-    }
-    // Obrigatórios em <infDPS> no leiaute novo, com ou sem o grupo IBS/CBS.
-    for (opcao, padrao) in [("finNFSe", "0"), ("indDest", "0")] {
-        if novo.val("dps", opcao, "").trim().is_empty() {
-            novo.por("dps", opcao, padrao);
-        }
-    }
-    novo
-}
 
 /// Adaptação ao XSD oficial PRODREST de 24/11/2026, sem alterar o cadastro armazenado.
 pub fn para_o_novo(cfg: &Ini) -> Res<Ini> {

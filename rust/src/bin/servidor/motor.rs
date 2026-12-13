@@ -93,6 +93,13 @@ impl Motor {
         self.despachar(&pedido.to_string())
     }
 
+    /// Para a ponte do Baiacu Web: o código de acesso, o sha256 do certificado da porta dos
+    /// computadores e a porta. Lidos a cada conexão (o código pode ter sido trocado no painel).
+    pub(super) fn credencial_da_ponte(&self) -> (String, [u8; 32], u16) {
+        let (codigo, certificado) = self.acesso.lock().unwrap_or_else(PoisonError::into_inner).credencial_local();
+        (codigo, certificado, self.porta)
+    }
+
     /// Encerra o motor pedindo reinício, um instante depois (a resposta de quem pediu sai antes).
     pub(super) fn reiniciar(&self) {
         let reinicio = self.reinicio.clone();
@@ -131,7 +138,9 @@ pub(super) fn rodar(
     let acesso = Acesso::abrir(dados.join("acesso.json"), configuracao.porta)?;
     let tls = acesso.tls()?;
     let web = configuracao.painel_web();
-    let tls_web = web.ativo.then(|| acesso.tls_web(&dados));
+    let cliente_web = configuracao.cliente_web();
+    // A porta WEB abre para o Painel Servidor, para o Baiacu Cliente WEB ou para os dois.
+    let tls_web = configuracao.porta_web_aberta().then(|| acesso.tls_web(&dados));
     let rotacao = acesso.observar();
     let painel = Painel(Arc::new(Mutex::new(Situacao {
         fase: "iniciando",
@@ -158,6 +167,8 @@ pub(super) fn rodar(
             if let Some(raiz) = &configuracao.raiz {
                 nucleo::caminhos::definir_raiz(raiz);
             }
+            // Os arquivos que os computadores, os navegadores e o painel buscam por ficha.
+            nucleo::servidor_transferencias::definir_pasta(dados.join("transferencias"));
             #[cfg(target_os = "linux")]
             if let Err(e) = super::terminal::iniciar_escuta(&dados, Arc::clone(&motor)) {
                 nucleo::registro::erro("servidor", &format!("painel_terminal=falhou {e}"));
@@ -167,15 +178,15 @@ pub(super) fn rodar(
                 Some(Ok(tls_web)) => {
                     let motor = Arc::clone(&motor);
                     tokio::spawn(async move {
-                        if let Err(erro) = super::web::servir(motor, web, tls_web).await {
+                        if let Err(erro) = super::web::servir(motor, web, cliente_web, tls_web).await {
                             nucleo::registro::erro("servidor", &format!("painel_web=falhou {erro}"));
                         }
                     });
                 }
                 Some(Err(erro)) => {
                     nucleo::registro::erro("servidor", &format!("painel_web=falhou {erro}"));
-                    // Os painéis mostram que o painel web não subiu, e por quê.
-                    super::web::anotar_escuta(Some(Err(format!("O painel web não foi iniciado: {erro}"))));
+                    // Os painéis mostram que a porta WEB não subiu, e por quê.
+                    super::web::anotar_escuta(Some(Err(format!("A porta WEB não foi iniciada: {erro}"))));
                 }
                 None => {}
             }
@@ -355,6 +366,12 @@ fn mudancas_de_regras(
             "desativou a sincronização do Cofre pelos computadores"
         }.to_owned());
     }
+    if antes.tolerancia_queda != depois.tolerancia_queda {
+        frases.push(format!(
+            "mudou a tolerância a quedas da conexão para {}",
+            nucleo::servidor_regras::rotulo_tolerancia(depois.tolerancia_queda)
+        ));
+    }
     frases
 }
 
@@ -477,9 +494,20 @@ fn despachar(
             let resultado = nucleo::servidor_painel::restaurar_backup(
                 &login, &senha, &arquivo, &senha_mestra, &partes,
             );
-            if resultado.is_ok() {
-                nucleo::servidor_painel::esquecer_confirmacoes();
-                painel_fez(&login, "restaurou um backup do database".to_owned());
+            match &resultado {
+                Ok(_) => {
+                    nucleo::servidor_painel::esquecer_confirmacoes();
+                    painel_fez(&login, "restaurou um backup do database".to_owned());
+                }
+                // O backup enviado pelo navegador continua no servidor para tentar de novo.
+                Err(erro) => nucleo::registro::aviso(
+                    "servidor",
+                    &format!(
+                        "painel usuario={} acao=restaurar_backup resultado=recusado motivo={}",
+                        login.trim().to_uppercase(),
+                        erro.msg
+                    ),
+                ),
             }
             return resposta(resultado);
         }

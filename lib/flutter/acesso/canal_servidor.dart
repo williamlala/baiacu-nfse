@@ -4,12 +4,11 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
 
-import 'package:crypto/crypto.dart';
-
 import '../canal_nucleo.dart';
 import '../diagnostico.dart';
+import '../trilha.dart';
+import 'canal_socket.dart';
 import 'credenciais_wts.dart';
-import 'perfil_servidor.dart';
 
 /// Código gerado pelo Baiacu NFS-e Server. Ele leva a chave e a impressão digital do
 /// certificado; o endereço do servidor vem da rota de cada computador (rede local, VPN,
@@ -49,32 +48,6 @@ class CodigoAcesso {
       'Cole o código de acesso gerado pelo Baiacu NFS-e Server.',
     );
   }
-}
-
-String? _versao;
-
-/// Versão do pacote instalado (release-version.txt, ao lado do executável). Vazia em
-/// desenvolvimento.
-Future<String> _versaoDoPrograma() async {
-  if (_versao case final String versao) return versao;
-  try {
-    final arquivo = File(
-      '${File(Platform.resolvedExecutable).parent.path}${Platform.pathSeparator}release-version.txt',
-    );
-    _versao = _textoDeCabecalho(await arquivo.readAsString());
-  } on FileSystemException {
-    _versao = '';
-  }
-  return _versao!;
-}
-
-/// Cabeçalhos HTTP aceitam só texto ASCII visível.
-String _textoDeCabecalho(String texto) {
-  final limpo = texto
-      .replaceAll(RegExp(r'[^\x20-\x7E]'), '')
-      .replaceAll('"', '')
-      .trim();
-  return limpo.length > 120 ? limpo.substring(0, 120) : limpo;
 }
 
 Uri destinoRemoto(String texto) {
@@ -208,6 +181,22 @@ Future<void> _limparConfiguracaoWts(Directory pasta) async {
   }
 }
 
+/// O que o canal usa de um WebSocket. No programa, o do dart:io (canal_socket_nativo.dart: código
+/// de conexão, certificado fixado, ping); no navegador, o da página, que fala com a ponte do
+/// próprio servidor (canal_socket_web.dart).
+abstract interface class SocketCanal {
+  void add(String quadro);
+
+  /// Uma vez por socket. Depois de [aoFalhar] ou [aoFechar], nada mais chega.
+  void ouvir({
+    required void Function(Object? mensagem) aoReceber,
+    required void Function(Object erro) aoFalhar,
+    required void Function() aoFechar,
+  });
+
+  Future<void> close();
+}
+
 abstract interface class ConexaoServidor {
   Stream<Map<String, dynamic>> get eventos;
   Future<void> get fim;
@@ -215,28 +204,139 @@ abstract interface class ConexaoServidor {
   void fechar();
 }
 
-class CanalServidor implements ConexaoServidor {
-  CanalServidor._(this._socket) {
-    _socket.pingInterval = const Duration(seconds: 5);
-    _socket.listen(
-      _receber,
-      onError: (Object erro) => _encerrar(erro.runtimeType.toString()),
-      onDone: () => _encerrar('socket_encerrado'),
-    );
-  }
+/// Fase da conexão com o servidor, para o aviso que cobre a tela durante uma queda.
+enum FaseConexao { conectada, reconectando, encerrada }
 
-  final WebSocket _socket;
+/// O que a tela mostra sobre a conexão. Sai do isolate da conexão para o da tela em [json].
+class SituacaoConexao {
+  const SituacaoConexao(
+    this.fase, {
+    this.tentativa = 0,
+    this.limiteSegundos = 0,
+    this.decorridoMs = 0,
+    this.mensagem = '',
+  });
+
+  const SituacaoConexao.conectada() : this(FaseConexao.conectada);
+
+  factory SituacaoConexao.deJson(Map<String, dynamic> json) => SituacaoConexao(
+    FaseConexao.values.byName(json['fase'] as String),
+    tentativa: json['tentativa'] as int? ?? 0,
+    limiteSegundos: json['limite'] as int? ?? 0,
+    decorridoMs: json['decorrido'] as int? ?? 0,
+    mensagem: json['mensagem'] as String? ?? '',
+  );
+
+  final FaseConexao fase;
+
+  /// Número da tentativa em andamento (começa em 1).
+  final int tentativa;
+
+  /// Quanto o servidor guarda a sessão depois da queda (a regra do painel do servidor).
+  final int limiteSegundos;
+
+  /// Tempo desde a queda.
+  final int decorridoMs;
+
+  /// Por que a conexão terminou, para a tela de entrada.
+  final String mensagem;
+
+  bool get reconectando => fase == FaseConexao.reconectando;
+
+  Map<String, Object?> json() => {
+    'fase': fase.name,
+    'tentativa': tentativa,
+    'limite': limiteSegundos,
+    'decorrido': decorridoMs,
+    'mensagem': mensagem,
+  };
+}
+
+class _Pedido {
+  _Pedido(this.metodo, this.quadro, {this.log = false});
+  final String metodo;
+  final String quadro;
+
+  /// Linha(s) de log (`registro.registrar`, direto ou dentro de `aplicativo`).
+  final bool log;
+  final tempo = Stopwatch()..start();
+
+  /// Hora do pedido: a linha de log que espera a conexão voltar sai com ela no texto.
+  final criado = DateTime.now();
+
+  /// Já saiu por uma conexão (a da geração [geracao]).
+  bool enviado = false;
+  int geracao = 0;
+
+  /// O servidor disse "em andamento" depois de uma queda: a resposta é buscada com
+  /// `resultados` até ficar pronta.
+  bool noServidor = false;
+
+  /// O prazo já venceu uma vez (a conexão foi refeita para conferir).
+  bool expirou = false;
+  Timer? prazo;
+}
+
+/// Conexão do Modo Cliente com o Baiacu NFS-e Server.
+///
+/// Depois do login, uma queda da conexão não encerra a sessão: o canal reconecta sozinho na
+/// mesma rota, retoma a sessão com o token do login e pergunta ao servidor o que aconteceu com
+/// os pedidos que estavam a caminho (`resultados`, servidores depois da 1.1.1.1). A resposta
+/// guardada é entregue como se tivesse chegado; o pedido que o servidor nunca recebeu é
+/// reenviado; o que ainda está em andamento é acompanhado até terminar. Nada é repetido às
+/// cegas. Passado o tempo que o servidor guarda a sessão (`tolerancia_queda`), ou se ele
+/// recusar a retomada, a conexão termina como antes.
+class CanalServidor implements ConexaoServidor {
+  CanalServidor._(this._endereco, this._codigo, this._identificador);
+
+  final String _endereco;
+  final String _codigo;
+  final String _identificador;
+  SocketCanal? _socket;
+  int _geracao = 0;
   final _respostas = CanalNucleo();
-  final _pendentes = <int, (String, Stopwatch)>{};
+  final _pendentes = <int, _Pedido>{};
+
+  /// Pedidos do próprio canal (identidade, retomar, resultados) durante a retomada.
+  final _internos = <int>{};
   final _eventos = StreamController<Map<String, dynamic>>.broadcast();
+  final _situacao = StreamController<SituacaoConexao>.broadcast();
   final _fim = Completer<void>();
   int _id = 0;
   int? _conexao;
+
+  String? _retomada;
+  String? _base;
+  bool _resultados = false;
+  Duration _tolerancia = const Duration(seconds: 90);
+  (String, Map<String, Object?>)? _acompanhamento;
+  bool _reconectando = false;
+  Completer<void>? _tentarAgora;
+  Timer? _andamento;
+  bool _conferindo = false;
+
+  /// Quanto um pedido espera a resposta antes de o canal conferir com o servidor. Os testes
+  /// encurtam.
+  static Duration prazoAplicativo = const Duration(seconds: 180);
+  static Duration prazoOutros = const Duration(seconds: 15);
+  static Duration prazoInterno = const Duration(seconds: 8);
+
+  static const _fatais = {
+    'CodigoConexaoInvalido',
+    'ComputadorBloqueado',
+    'ComputadorPendente',
+    'BaseDiferente',
+    'SessaoExpirada',
+    'OperacaoIndisponivel',
+  };
 
   @override
   Stream<Map<String, dynamic>> get eventos => _eventos.stream;
   @override
   Future<void> get fim => _fim.future;
+
+  /// Mudanças da fase da conexão (queda, tentativas, volta, fim).
+  Stream<SituacaoConexao> get situacao => _situacao.stream;
 
   static String gerarIdentificador() {
     final fonte = Random.secure();
@@ -251,94 +351,351 @@ class CanalServidor implements ConexaoServidor {
     String codigo,
     String identificador,
   ) async {
-    final convite = codigo.startsWith(CodigoAcesso.prefixo)
-        ? CodigoAcesso.ler(codigo)
-        : null;
-    if (endereco.isEmpty) {
+    final canal = CanalServidor._(endereco, codigo, identificador);
+    canal._ligar(await abrirSocketCanal(endereco, codigo, identificador));
+    return canal;
+  }
+
+  void _ligar(SocketCanal socket) {
+    final geracao = ++_geracao;
+    _socket = socket;
+    socket.ouvir(
+      aoReceber: (mensagem) {
+        if (geracao == _geracao) _receber(mensagem);
+      },
+      aoFalhar: (Object erro) {
+        if (geracao != _geracao) return;
+        _caiu(
+          erro.runtimeType.toString(),
+          recusa: erro is ErroNucleo ? erro : null,
+        );
+      },
+      aoFechar: () {
+        if (geracao == _geracao) _caiu('socket_encerrado');
+      },
+    );
+  }
+
+  /// A conexão atual não serve mais: a próxima chega por [_reconectar].
+  void _soltarSocket() {
+    final socket = _socket;
+    _socket = null;
+    _geracao++;
+    if (socket != null) {
+      unawaited(socket.close().catchError((Object _) => null));
+    }
+    for (final id in _internos.toList(growable: false)) {
+      _respostas.falhar(id, _desconectado(), StackTrace.current);
+    }
+    _internos.clear();
+  }
+
+  /// [recusa]: o servidor fechou a conexão dizendo por quê (no navegador, a ponte recusa assim:
+  /// aguardando aprovação, bloqueado, limite). Antes do login ou quando não adianta insistir, a
+  /// conexão termina com esse motivo.
+  void _caiu(String motivo, {ErroNucleo? recusa}) {
+    if (_fim.isCompleted) return;
+    if (recusa != null && (_retomada == null || _fatais.contains(recusa.tipo))) {
+      _encerrar(recusa.tipo, mensagem: recusa.msg, erro: recusa);
+      return;
+    }
+    _soltarSocket();
+    if (_reconectando) return;
+    // Antes do login (ou depois de sair) não há sessão para retomar.
+    if (_retomada == null) {
+      _encerrar(motivo);
+      return;
+    }
+    unawaited(_reconectar(motivo));
+  }
+
+  /// Antecipa a próxima tentativa (botão "Tentar agora").
+  void tentarAgora() {
+    final agora = _tentarAgora;
+    if (agora != null && !agora.isCompleted) agora.complete();
+  }
+
+  Future<void> _reconectar(String motivo) async {
+    _reconectando = true;
+    _andamento?.cancel();
+    for (final pedido in _pendentes.values) {
+      pedido.prazo?.cancel();
+    }
+    final queda = Stopwatch()..start();
+    Diagnostico.registrar(
+      'servidor',
+      'conexao',
+      'caiu',
+      conexao: _conexao,
+      resultado: motivo,
+    );
+    var tentativa = 0;
+    while (!_fim.isCompleted) {
+      tentativa++;
+      _situacao.add(
+        SituacaoConexao(
+          FaseConexao.reconectando,
+          tentativa: tentativa,
+          limiteSegundos: _tolerancia.inSeconds,
+          decorridoMs: queda.elapsedMilliseconds,
+        ),
+      );
+      try {
+        await _retomar();
+        await _recuperar();
+        if (_fim.isCompleted) return;
+        _reconectando = false;
+        for (final MapEntry(key: id, value: pedido) in [..._pendentes.entries]) {
+          if (!pedido.enviado) _enviar(id, pedido);
+        }
+        for (final MapEntry(key: id, value: pedido) in _pendentes.entries) {
+          _armar(id, pedido);
+        }
+        _acompanharAndamento();
+        Diagnostico.registrar(
+          'servidor',
+          'conexao',
+          'retomada',
+          conexao: _conexao,
+          tempoUs: queda.elapsedMicroseconds,
+          resultado: 'tentativas_$tentativa',
+        );
+        // A volta leva a tentativa e o tempo da queda, para o aviso e o log.
+        _situacao.add(
+          SituacaoConexao(
+            FaseConexao.conectada,
+            tentativa: tentativa,
+            limiteSegundos: _tolerancia.inSeconds,
+            decorridoMs: queda.elapsedMilliseconds,
+          ),
+        );
+        // As telas recarregam o que pode ter mudado durante a queda.
+        _eventos.add({
+          'evento': 'reconectado',
+          'segundos': queda.elapsed.inSeconds,
+          'tentativas': tentativa,
+        });
+        return;
+      } on ErroNucleo catch (erro) {
+        if (_fatais.contains(erro.tipo)) {
+          _encerrar(erro.tipo, mensagem: _mensagemDeFim(erro));
+          return;
+        }
+        Diagnostico.registrar(
+          'servidor',
+          'conexao',
+          'tentativa',
+          resultado: erro.tipo,
+        );
+      } catch (erro) {
+        Diagnostico.registrar(
+          'servidor',
+          'conexao',
+          'tentativa',
+          resultado: erro.runtimeType.toString(),
+        );
+      }
+      if (_fim.isCompleted) return;
+      _soltarSocket();
+      final resta = _tolerancia - queda.elapsed;
+      if (resta <= Duration.zero) {
+        _encerrar(
+          'reconexao_esgotada',
+          mensagem:
+              'A conexão com o servidor não voltou a tempo. Entre novamente para continuar.',
+        );
+        return;
+      }
+      // 0,5 s, 1 s, 2 s e depois a cada 3 s.
+      final espera = Duration(
+        milliseconds: min(switch (tentativa) {
+          1 => 500,
+          2 => 1000,
+          3 => 2000,
+          _ => 3000,
+        }, resta.inMilliseconds),
+      );
+      final agora = _tentarAgora = Completer<void>();
+      await Future.any([Future<void>.delayed(espera), agora.future]);
+      _tentarAgora = null;
+    }
+  }
+
+  String _mensagemDeFim(ErroNucleo erro) => switch (erro.tipo) {
+    'SessaoExpirada' =>
+      'A sessão terminou no servidor (ele pode ter reiniciado). Entre novamente para continuar.',
+    'BaseDiferente' =>
+      'O endereço do servidor passou a apontar para outra base. Entre novamente.',
+    _ => erro.msg,
+  };
+
+  /// Nova conexão na mesma rota: mesma base e a sessão do login.
+  Future<void> _retomar() async {
+    final socket = await abrirSocketCanal(_endereco, _codigo, _identificador);
+    if (_fim.isCompleted) {
+      unawaited(socket.close().catchError((Object _) => null));
+      return;
+    }
+    _ligar(socket);
+    final identidade = await _interno<Map<String, dynamic>>('identidade');
+    if (identidade['base'] != _base) {
       throw ErroNucleo(
-        'EnderecoInvalido',
-        'Informe o endereço do servidor na rota de conexão.',
+        'BaseDiferente',
+        'O endereço aponta para outra base ou versão do servidor.',
       );
     }
-    final uri = destinoHttps(endereco);
-    final ca = Platform.environment['BAIACU_CLIENTE_CA_PEM'];
-    SecurityContext? seguranca;
-    if (convite != null) {
-      seguranca = SecurityContext(withTrustedRoots: false);
-    } else if (ca != null && ca.isNotEmpty) {
-      try {
-        seguranca = SecurityContext(withTrustedRoots: true)
-          ..setTrustedCertificatesBytes(await File(ca).readAsBytes());
-      } on Exception {
-        throw ErroNucleo(
-          'CertificadoInvalido',
-          'Não foi possível carregar a autoridade certificadora do cliente.',
-        );
-      }
-    }
-    final http = HttpClient(context: seguranca)
-      ..connectionTimeout = const Duration(seconds: 4);
-    if (convite != null) {
-      http.findProxy = (_) => 'DIRECT';
-      http.badCertificateCallback = (cert, host, port) {
-        final agora = DateTime.now();
-        return host == uri.host &&
-            port == uri.port &&
-            !agora.isBefore(cert.startValidity) &&
-            agora.isBefore(cert.endValidity) &&
-            sha256.convert(cert.der).toString() == convite.certificado;
-      };
-    }
-    try {
-      final socket =
-          await WebSocket.connect(
-            uri.replace(scheme: 'wss', path: '/v1/baiacu').toString(),
-            customClient: http,
-            headers: {
-              HttpHeaders.authorizationHeader:
-                  'Bearer ${convite?.chave ?? codigo}',
-              'x-baiacu-cliente': identificador,
-              'x-baiacu-dispositivo': await PerfilServidor.dispositivo,
-              'x-baiacu-nome-pc': Platform.localHostname.replaceAll(
-                RegExp(r'[^a-zA-Z0-9._-]'),
-                '_',
-              ),
-              // Para a lista de dispositivos do painel do servidor.
-              'x-baiacu-versao': await _versaoDoPrograma(),
-              'x-baiacu-sistema': _textoDeCabecalho(
-                Platform.operatingSystemVersion,
-              ),
-            },
-          ).timeout(
-            const Duration(seconds: 6),
-            onTimeout: () {
-              http.close(force: true);
-              throw TimeoutException('O servidor não respondeu.');
-            },
+    _lerIdentidade(identidade);
+    final acesso = await _interno<Map<String, dynamic>>('retomar', {
+      'token': _retomada,
+    });
+    if (acesso['retomada'] case final String token) _retomada = token;
+  }
+
+  /// O que aconteceu com os pedidos que tinham saído pela conexão que caiu.
+  Future<void> _recuperar() async {
+    final perdidos = [
+      for (final MapEntry(key: id, value: pedido) in _pendentes.entries)
+        if (pedido.enviado && pedido.geracao != _geracao) id,
+    ];
+    if (perdidos.isNotEmpty) {
+      if (_resultados) {
+        await _conferir(perdidos);
+      } else {
+        // Servidor até a 1.1.1.1: não guarda as respostas.
+        for (final id in perdidos) {
+          _falhar(
+            id,
+            'ResultadoIncerto',
+            'A conexão caiu durante a operação. Confira o resultado antes de repetir.',
           );
-      return CanalServidor._(socket);
-    } on WebSocketException catch (erro) {
-      if (erro.httpStatusCode == 401) {
-        throw ErroNucleo(
-          'CodigoConexaoInvalido',
-          'O servidor recusou o código de conexão.',
-        );
+        }
       }
-      if (erro.httpStatusCode == 428) {
-        throw ErroNucleo(
-          'ComputadorPendente',
-          'Este computador aguarda aprovação no painel do servidor.',
-        );
+    }
+    // O servidor esqueceu o que esta tela acompanhava (é da conexão).
+    if (_acompanhamento case (final metodo, final args)) {
+      await _interno<Object?>(metodo, args);
+    }
+  }
+
+  /// [mesmaConexao]: a pergunta é sobre pedidos que saíram pela conexão de agora, que continua
+  /// de pé. Ali "não recebido" quer dizer que o pedido ainda espera a vez na fila do servidor
+  /// (atrás de outras operações longas): ele não sai de novo, só continua esperando.
+  Future<void> _conferir(List<int> ids, {bool mesmaConexao = false}) async {
+    final resultado = await _interno<Map<String, dynamic>>('resultados', {
+      'pedidos': ids,
+    });
+    for (final id in ids) {
+      final pedido = _pendentes[id];
+      if (pedido == null) continue;
+      final item = resultado['$id'];
+      switch (item is Map ? item['situacao'] : null) {
+        case 'pronta':
+          _entregar(id, (item as Map)['resposta'] as Map<String, dynamic>);
+        case 'em_andamento':
+          pedido.noServidor = true;
+        case 'nao_recebido' when mesmaConexao && !pedido.noServidor:
+          _armar(id, pedido);
+        case 'nao_recebido' when pedido.noServidor:
+          // Já estava em andamento e o servidor perdeu o rastro dele: repetir às cegas poderia
+          // repetir o efeito.
+          _falhar(
+            id,
+            'ResultadoIncerto',
+            'O servidor não tem mais o resultado desta operação. Confira antes de repetir.',
+          );
+        case 'nao_recebido':
+          // O servidor nunca recebeu: sai de novo, como se fosse a primeira vez.
+          pedido.enviado = false;
+          pedido.noServidor = false;
+        default:
+          _falhar(
+            id,
+            'ResultadoIncerto',
+            'A operação terminou no servidor durante a queda da conexão, mas o resultado não ficou guardado. Confira antes de repetir.',
+          );
       }
-      if (erro.httpStatusCode == 403) {
-        throw ErroNucleo(
-          'ComputadorBloqueado',
-          'Este computador está impedido de acessar o servidor.',
-        );
+    }
+  }
+
+  /// Busca, a cada segundo, a resposta das operações que continuaram no servidor.
+  void _acompanharAndamento() {
+    _andamento?.cancel();
+    if (!_pendentes.values.any((p) => p.noServidor)) return;
+    _andamento = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final ids = [
+        for (final MapEntry(key: id, value: pedido) in _pendentes.entries)
+          if (pedido.noServidor) id,
+      ];
+      if (ids.isEmpty) {
+        _andamento?.cancel();
+        return;
       }
+      if (_reconectando || _conferindo) return;
+      _conferindo = true;
+      try {
+        await _conferir(ids);
+        // "Não recebido" (o servidor esqueceu o pedido, por exemplo depois de vencer o
+        // tempo de guarda) sai de novo agora.
+        for (final id in ids) {
+          final pedido = _pendentes[id];
+          if (pedido != null && !pedido.enviado) _enviar(id, pedido);
+        }
+      } on TimeoutException {
+        // Nem a pergunta teve resposta: a conexão está morta sem ter avisado. A retomada
+        // confere de novo.
+        if (!_reconectando && !_fim.isCompleted) _caiu('tempo_excedido');
+      } catch (_) {
+        // A conexão caiu de novo: a retomada confere outra vez.
+      } finally {
+        _conferindo = false;
+      }
+    });
+  }
+
+  Future<T> _interno<T>(
+    String metodo, [
+    Map<String, Object?> args = const {},
+  ]) async {
+    final socket = _socket;
+    if (socket == null) throw _desconectado();
+    final id = ++_id;
+    _internos.add(id);
+    final resposta = _respostas.preparar<T>(id);
+    try {
+      socket.add(jsonEncode({'id': id, 'metodo': metodo, 'args': args}));
+      return await resposta.timeout(
+        prazoInterno,
+        onTimeout: () {
+          _respostas.falhar(id, _desconectado(), StackTrace.current);
+          throw TimeoutException('O servidor não respondeu.');
+        },
+      );
+    } catch (erro, pilha) {
+      _respostas.falhar(id, erro, pilha);
       rethrow;
     } finally {
-      http.close();
+      _internos.remove(id);
+    }
+  }
+
+  void _lerIdentidade(Map<String, dynamic> identidade) {
+    _resultados = identidade['resultados'] == true;
+    if (identidade['tolerancia_queda'] case final int segundos
+        when segundos > 0) {
+      _tolerancia = Duration(seconds: segundos);
+    }
+  }
+
+  /// O que a retomada precisa saber passa pelo próprio canal.
+  void _observar(String metodo, Object? valor) {
+    switch (metodo) {
+      case 'identidade' when valor is Map<String, dynamic>:
+        _base ??= valor['base'] as String?;
+        _lerIdentidade(valor);
+      case 'entrar' when valor is Map<String, dynamic>:
+        _retomada = valor['retomada'] as String?;
+      case 'sair':
+        _retomada = null;
     }
   }
 
@@ -352,10 +709,24 @@ class CanalServidor implements ConexaoServidor {
     void Function(Object?)? aoAvisar,
   }) async {
     if (_fim.isCompleted) throw _desconectado();
+    if (metodo == 'sair' && _reconectando) {
+      // Quem sai durante a queda não espera a volta: a sessão vence sozinha no servidor.
+      _retomada = null;
+      _encerrar('saiu_durante_queda');
+      throw _desconectado();
+    }
+    if (metodo == 'acompanhar' || metodo == 'parar') {
+      _acompanhamento = (metodo, args);
+    }
     final id = ++_id;
-    final pedido = jsonEncode({'id': id, 'metodo': metodo, 'args': args});
     final resposta = _respostas.preparar<T>(id, aoAvisar: aoAvisar);
-    _pendentes[id] = (metodo, Stopwatch()..start());
+    final pedido = _Pedido(
+      metodo,
+      jsonEncode({'id': id, 'metodo': metodo, 'args': args}),
+      log: metodo == 'registro.registrar' ||
+          (metodo == 'aplicativo' && args['metodo'] == 'registro.registrar'),
+    );
+    _pendentes[id] = pedido;
     Diagnostico.registrar(
       'servidor',
       metodo,
@@ -363,22 +734,124 @@ class CanalServidor implements ConexaoServidor {
       pedido: id,
       conexao: _conexao,
     );
-    try {
-      _socket.add(pedido);
-    } catch (erro, pilha) {
-      _registrarFim(id, 'falha_envio');
-      _respostas.falhar(id, erro, pilha);
+    // Durante a queda o pedido espera a volta da conexão.
+    if (!_reconectando) {
+      _enviar(id, pedido);
+      _armar(id, pedido);
     }
-    // O servidor pode ter gravado mesmo quando a resposta se perdeu.
-    return resposta.timeout(
-      Duration(seconds: metodo == 'aplicativo' ? 180 : 15),
-      onTimeout: () {
-        _registrarFim(id, 'tempo_excedido');
-        _respostas.falhar(id, _desconectado(), StackTrace.current);
-        _encerrar('tempo_excedido');
-        throw _desconectado();
-      },
+    final valor = await resposta;
+    _observar(metodo, valor);
+    return valor;
+  }
+
+  void _enviar(int id, _Pedido pedido) {
+    final socket = _socket;
+    if (socket == null) return;
+    pedido.enviado = true;
+    pedido.geracao = _geracao;
+    try {
+      socket.add(_quadroNaHora(pedido));
+    } catch (_) {
+      _caiu('falha_envio');
+    }
+  }
+
+  /// O log do servidor grava a hora da chegada. A linha de log que esperou a conexão voltar
+  /// (ou saiu de novo depois dela) leva no texto a hora em que foi escrita, para a ordem do log
+  /// continuar se entendendo. Os outros pedidos saem como foram montados.
+  String _quadroNaHora(_Pedido pedido) {
+    if (!pedido.log || DateTime.now().difference(pedido.criado) < Trilha.atrasoAnotado) {
+      return pedido.quadro;
+    }
+    final quadro = jsonDecode(pedido.quadro);
+    var args = quadro is Map ? quadro['args'] : null;
+    // O Modo Cliente manda as chamadas do programa dentro de `aplicativo`.
+    if (pedido.metodo == 'aplicativo' && args is Map) args = args['parametros'];
+    if (args is! Map) return pedido.quadro;
+    void anotar(Map linha) {
+      if (linha['msg'] case final String msg) {
+        linha['msg'] = Trilha.comHoraDoAtraso(msg, pedido.criado);
+      }
+    }
+
+    if (args['linhas'] case final List linhas) {
+      for (final linha in linhas) {
+        if (linha is Map) anotar(linha);
+      }
+    } else {
+      anotar(args);
+    }
+    return jsonEncode(quadro);
+  }
+
+  /// O prazo de cada pedido corre só com a conexão de pé.
+  void _armar(int id, _Pedido pedido) {
+    pedido.prazo?.cancel();
+    pedido.prazo = Timer(
+      pedido.metodo == 'aplicativo' ? prazoAplicativo : prazoOutros,
+      () => _expirou(id),
     );
+  }
+
+  void _expirou(int id) {
+    final pedido = _pendentes[id];
+    if (pedido == null || _reconectando || _fim.isCompleted) return;
+    final aplicativo = pedido.metodo == 'aplicativo';
+    // O servidor confirmou que a operação continua: o acompanhamento busca a resposta, sem
+    // prazo, como no modo normal (um pacote de vários GB pode levar muitos minutos).
+    if (aplicativo && pedido.noServidor) return;
+    if (aplicativo && _resultados && _retomada != null) {
+      // Pergunta pela própria conexão em vez de derrubá-la: uma operação longa não é queda.
+      unawaited(_perguntar(id));
+      return;
+    }
+    if (!pedido.noServidor && !pedido.expirou) {
+      // Sem resposta: a conexão pode estar morta sem ter avisado. Refaz e confere com o
+      // servidor em vez de dar o pedido como perdido.
+      pedido.expirou = true;
+      _caiu('tempo_excedido');
+      return;
+    }
+    _falhar(
+      id,
+      'ResultadoIncerto',
+      'O servidor não respondeu a tempo. Confira o resultado antes de repetir a operação.',
+    );
+  }
+
+  /// O prazo de uma operação do aplicativo venceu com a conexão de pé: o servidor diz se ela
+  /// ainda está em andamento, se já terminou ou se ainda espera a vez. Sem resposta nem a esta
+  /// pergunta, a conexão é refeita e a retomada confere de novo.
+  Future<void> _perguntar(int id) async {
+    try {
+      await _conferir([id], mesmaConexao: true);
+    } catch (_) {
+      if (!_reconectando && !_fim.isCompleted) _caiu('tempo_excedido');
+      return;
+    }
+    final pedido = _pendentes[id];
+    Diagnostico.registrar(
+      'servidor',
+      'aplicativo',
+      'prazo',
+      pedido: id,
+      conexao: _conexao,
+      tempoUs: pedido?.tempo.elapsedMicroseconds,
+      resultado: pedido == null
+          ? 'pronta'
+          : pedido.noServidor
+              ? 'em_andamento'
+              : 'na_fila',
+    );
+    if (pedido != null && pedido.noServidor) _acompanharAndamento();
+  }
+
+  void _falhar(int id, String tipo, String mensagem) {
+    final pedido = _pendentes.remove(id);
+    if (pedido == null) return;
+    pedido.prazo?.cancel();
+    _registrarFim(id, pedido, tipo);
+    _respostas.falhar(id, ErroNucleo(tipo, mensagem), StackTrace.current);
   }
 
   void _receber(dynamic mensagem) {
@@ -390,15 +863,13 @@ class CanalServidor implements ConexaoServidor {
           _conexao = conexao;
         }
         if (resposta.containsKey('aviso')) {
+          // A operação deu notícia (andamento): o prazo dela recomeça.
+          final pedido = _pendentes[id];
+          if (pedido != null && !pedido.noServidor) _armar(id, pedido);
           _respostas.responder(id, resposta);
           return;
         }
-        final erro = resposta['erro'];
-        _registrarFim(
-          id,
-          erro is Map ? erro['tipo'] as String? ?? 'erro' : 'ok',
-        );
-        _respostas.responder(id, resposta);
+        _entregar(id, resposta);
       } else if (quadro['evento'] is String && !_fim.isCompleted) {
         _eventos.add(quadro);
       }
@@ -407,27 +878,43 @@ class CanalServidor implements ConexaoServidor {
     }
   }
 
+  void _entregar(int id, Map<String, dynamic> resposta) {
+    final pedido = _pendentes.remove(id);
+    if (pedido != null) {
+      pedido.prazo?.cancel();
+      final erro = resposta['erro'];
+      _registrarFim(
+        id,
+        pedido,
+        erro is Map ? erro['tipo'] as String? ?? 'erro' : 'ok',
+      );
+    }
+    _respostas.responder(id, resposta);
+  }
+
   ErroNucleo _desconectado() => ErroNucleo(
     'ServidorDesconectado',
     'A conexão caiu. Confira os dados do servidor antes de repetir uma gravação.',
   );
 
-  void _registrarFim(int id, String resultado) {
-    final pedido = _pendentes.remove(id);
-    if (pedido == null) return;
+  void _registrarFim(int id, _Pedido pedido, String resultado) {
     Diagnostico.registrar(
       'servidor',
-      pedido.$1,
+      pedido.metodo,
       'resposta',
       pedido: id,
       conexao: _conexao,
-      tempoUs: pedido.$2.elapsedMicroseconds,
+      tempoUs: pedido.tempo.elapsedMicroseconds,
       resultado: resultado,
     );
   }
 
-  void _encerrar(String motivo) {
+  void _encerrar(String motivo, {String mensagem = '', ErroNucleo? erro}) {
     if (_fim.isCompleted) return;
+    _reconectando = false;
+    _andamento?.cancel();
+    tentarAgora();
+    _situacao.add(SituacaoConexao(FaseConexao.encerrada, mensagem: mensagem));
     _fim.complete();
     Diagnostico.registrar(
       'servidor',
@@ -436,15 +923,20 @@ class CanalServidor implements ConexaoServidor {
       conexao: _conexao,
       resultado: motivo,
     );
-    for (final id in _pendentes.keys.toList(growable: false)) {
-      _registrarFim(id, motivo);
-      _respostas.falhar(id, _desconectado(), StackTrace.current);
+    for (final MapEntry(key: id, value: pedido) in _pendentes.entries) {
+      pedido.prazo?.cancel();
+      _registrarFim(id, pedido, motivo);
+      _respostas.falhar(id, erro ?? _desconectado(), StackTrace.current);
     }
     _pendentes.clear();
+    _soltarSocket();
     unawaited(_eventos.close());
-    unawaited(_socket.close());
+    unawaited(_situacao.close());
   }
 
   @override
-  void fechar() => _encerrar('encerrada_pelo_cliente');
+  void fechar() {
+    _retomada = null;
+    _encerrar('encerrada_pelo_cliente');
+  }
 }

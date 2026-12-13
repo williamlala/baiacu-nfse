@@ -2,6 +2,8 @@
 /// pequenas janelas de adicionar, renomear e remover.
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../app/app.dart';
@@ -10,10 +12,16 @@ import '../kit/flet.dart';
 
 const grupoMax = 20; // comprimento máximo do nome de um grupo
 
+/// Na hora no modo normal; no Modo Cliente, um Future (a lista vem do servidor).
+FutureOr<List<String>> _listarGrupos(String prestador) => emSeguida(
+  agora<List>('cadastro.list_grupos', {'prestador': prestador}),
+  (List l) => l.cast<String>(),
+);
+
 /// A LISTA ocupa a janela inteira; no rodapé ficam "Adicionar grupo" (esquerda) e "Editar"
 /// (direita). Fora do modo de edição tudo fica apagado — só o "Editar" (senha nível 2)
 /// destrava; ele some depois de liberar.
-void abrirGrupos(App app) {
+Future<void> abrirGrupos(App app) async {
   if (!app.temPermissao('clientes.grupos')) {
     app.exigirPermissao('clientes.grupos', () => abrirGrupos(app));
     return;
@@ -22,18 +30,39 @@ void abrirGrupos(App app) {
     app.toast('Selecione um prestador.', erro: true);
     return;
   }
+  final p = app.prestador;
+  // A lista é lida ao abrir e depois de cada mudança (no Modo Cliente, no servidor), nunca
+  // durante o desenho da janela.
+  final lido = await app.lerParaAbrir(
+    'os grupos de clientes',
+    () => _listarGrupos(p),
+  );
+  if (lido == null || app.prestador != p) return;
+  var grupos = lido.$1;
   late final Dialogo d;
   var editavel = false;
+  var leitura = 0;
+
+  Future<void> reler() async {
+    final n = ++leitura;
+    try {
+      final lista = await _listarGrupos(p);
+      if (n != leitura || !d.aberto) return;
+      grupos = lista;
+    } catch (e) {
+      if (n == leitura && d.aberto) {
+        app.toast('Não foi possível atualizar a lista de grupos: $e', erro: true);
+      }
+    }
+    if (d.aberto) d.atualizar();
+  }
 
   void refazer() {
     app.gruposMudaram();
-    d.atualizar();
+    unawaited(reler());
   }
 
   List<Widget> linhas() {
-    final grupos = ja<List>('cadastro.list_grupos', {
-      'prestador': app.prestador,
-    }).cast<String>();
     final cor = editavel
         ? null
         : Colors.grey.shade500; // fora do modo Editar: apagado
@@ -57,7 +86,7 @@ void abrirGrupos(App app) {
               dica: 'Renomear',
               desabilitado: !editavel,
               cursorTravado: true,
-              aoClicar: () => _renomear(app, g, refazer),
+              aoClicar: () => _renomear(app, p, g, refazer),
               largura: TamanhosGrupos.botaoRenomear.largura,
               altura: TamanhosGrupos.botaoRenomear.altura,
               idLayout: 'TamanhosGrupos.botaoRenomear',
@@ -68,7 +97,7 @@ void abrirGrupos(App app) {
               dica: 'Remover',
               desabilitado: !editavel,
               cursorTravado: true,
-              aoClicar: () => _remover(app, g, refazer),
+              aoClicar: () => _remover(app, p, g, refazer),
               largura: TamanhosGrupos.botaoRemover2.largura,
               altura: TamanhosGrupos.botaoRemover2.altura,
               idLayout: 'TamanhosGrupos.botaoRemover2',
@@ -129,21 +158,18 @@ void abrirGrupos(App app) {
       Botao(
         'Adicionar grupo',
         icone: Icons.add,
-        aoClicar: () => _adicionar(app, refazer),
+        aoClicar: () => _adicionar(app, p, refazer),
         largura: TamanhosGrupos.botaoAdicionarGrupo.largura,
         altura: TamanhosGrupos.botaoAdicionarGrupo.altura,
         idLayout: 'TamanhosGrupos.botaoAdicionarGrupo',
       ),
-      if (!editavel &&
-          ja<List>('cadastro.list_grupos', {
-            'prestador': app.prestador,
-          }).isNotEmpty)
+      if (!editavel && grupos.isNotEmpty)
         Botao.contorno(
           'Editar',
           icone: Icons.edit,
           aoClicar: () => app.exigirPermissao('clientes.grupos', () {
             editavel = true;
-            refazer();
+            d.atualizar();
           }),
           largura: TamanhosGrupos.botaoEditar.largura,
           altura: TamanhosGrupos.botaoEditar.altura,
@@ -157,32 +183,37 @@ void abrirGrupos(App app) {
   d.escCancelaEdicao = () {
     if (!editavel) return false;
     editavel = false;
-    refazer();
+    d.atualizar();
     return true;
   };
   app.mostrarDialogo(d);
 }
 
 /// Só o nome e pronto (Enter também salva).
-void _adicionar(App app, VoidCallback refazer) {
+void _adicionar(App app, String prestador, VoidCallback refazer) {
   late final Dialogo d;
   late final TextEditingController nome;
+  var gravando = false;
 
-  void salvar() {
+  Future<void> salvar() async {
+    if (gravando) return;
     if (nome.text.trim().isEmpty) {
       app.toast('Informe o nome do grupo.', erro: true);
       return;
     }
+    gravando = true;
     try {
-      ja<Object?>('cadastro.add_grupo', {
-        'prestador': app.prestador,
+      await agora<Object?>('cadastro.add_grupo', {
+        'prestador': prestador,
         'nome': nome.text,
       });
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      gravando = false;
     }
-    app.fecharDialogo();
+    app.fecharEsta(d);
     refazer();
     app.toast('Grupo adicionado.');
   }
@@ -229,9 +260,10 @@ void _adicionar(App app, VoidCallback refazer) {
   app.mostrarDialogo(d);
 }
 
-void _renomear(App app, String atual, VoidCallback refazer) {
+void _renomear(App app, String prestador, String atual, VoidCallback refazer) {
   late final Dialogo d;
   late final TextEditingController nome;
+  var gravando = false;
   d = Dialogo(
     titulo: (_) => textoTitulo('Renomear grupo'),
     conteudo: (_) => CampoTexto(
@@ -252,18 +284,22 @@ void _renomear(App app, String atual, VoidCallback refazer) {
       ),
       Botao(
         'Salvar',
-        aoClicar: () {
+        aoClicar: () async {
+          if (gravando) return;
+          gravando = true;
           try {
-            ja<Object?>('cadastro.rename_grupo', {
-              'prestador': app.prestador,
+            await agora<Object?>('cadastro.rename_grupo', {
+              'prestador': prestador,
               'antigo': atual,
               'novo': nome.text,
             });
           } catch (e) {
             app.toast('$e', erro: true);
             return;
+          } finally {
+            gravando = false;
           }
-          app.fecharDialogo();
+          app.fecharEsta(d);
           refazer();
         },
         largura: TamanhosGrupos.botaoSalvar.largura,
@@ -277,9 +313,11 @@ void _renomear(App app, String atual, VoidCallback refazer) {
   app.mostrarDialogo(d);
 }
 
-void _remover(App app, String nome, VoidCallback refazer) {
+void _remover(App app, String prestador, String nome, VoidCallback refazer) {
+  late final Dialogo d;
+  var removendo = false;
   app.mostrarDialogo(
-    Dialogo(
+    d = Dialogo(
       titulo: (_) => textoTitulo('Remover grupo'),
       conteudo: (_) => Tx(
         'Remover o grupo "$nome"? Os clientes desse grupo ficarão sem grupo.',
@@ -299,17 +337,21 @@ void _remover(App app, String nome, VoidCallback refazer) {
         ),
         Botao(
           'Remover',
-          aoClicar: () {
+          aoClicar: () async {
+            if (removendo) return;
+            removendo = true;
             try {
-              ja<Object?>('cadastro.remove_grupo', {
-                'prestador': app.prestador,
+              await agora<Object?>('cadastro.remove_grupo', {
+                'prestador': prestador,
                 'nome': nome,
               });
             } catch (e) {
               app.toast('$e', erro: true);
               return;
+            } finally {
+              removendo = false;
             }
-            app.fecharDialogo();
+            app.fecharEsta(d);
             refazer();
           },
           largura: TamanhosGrupos.botaoRemover.largura,

@@ -15,7 +15,15 @@ import 'credenciais_wts.dart';
 /// - Versão portátil: tudo fica na pasta do programa e vai junto com ela para outro computador.
 ///   Os perfis ficam num arquivo comum da pasta: quem tem a pasta tem acesso a eles.
 abstract final class PerfilServidor {
-  static final Future<String> dispositivo = _identificar();
+  static Future<String>? _dispositivo;
+
+  /// Identificação deste computador para o servidor, lida uma vez por processo.
+  static Future<String> get dispositivo => _dispositivo ??= _identificar();
+
+  /// O isolate da conexão usa a identificação que a tela já leu: sem reler o arquivo a cada
+  /// conexão e com a mesma identificação mesmo se a instalação mudar com o programa aberto
+  /// (antes, desinstalar com o Modo Cliente aberto cadastrava um computador a cada teste).
+  static void usarDispositivo(String id) => _dispositivo = Future.value(id);
 
   /// Portátil: os perfis não são cifrados para a conta do Windows (precisam abrir em outro
   /// computador).

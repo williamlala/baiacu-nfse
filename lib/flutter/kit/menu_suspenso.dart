@@ -262,9 +262,27 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
       return entries;
     }
     final String consulta = termos.join();
-    return entries
-        .where((ItemSuspenso entry) => entry.casa(consulta, termos))
-        .toList();
+    // Os que casam, do mais parecido com o que foi digitado para o menos: o código exato, o
+    // código que começa por ele, o texto que começa por ele, o texto que o traz emendado e, por
+    // fim, os que só trazem as palavras soltas ("17.01.01" vem antes de "01.17.01"). Dentro de
+    // cada grupo, a ordem da lista.
+    final List<List<ItemSuspenso>> grupos = List<List<ItemSuspenso>>.generate(5, (_) => <ItemSuspenso>[]);
+    for (final ItemSuspenso entry in entries) {
+      if (!entry.casa(consulta, termos)) {
+        continue;
+      }
+      final int grupo = entry.codigo == consulta
+          ? 0
+          : entry.codigo.startsWith(consulta)
+          ? 1
+          : entry.busca.junto.startsWith(consulta)
+          ? 2
+          : entry.busca.junto.contains(consulta) || entry.codigo.contains(consulta)
+          ? 3
+          : 4;
+      grupos[grupo].add(entry);
+    }
+    return <ItemSuspenso>[for (final List<ItemSuspenso> g in grupos) ...g];
   }
 
   bool _shouldUpdateCurrentHighlight(List<ItemSuspenso> entries) {

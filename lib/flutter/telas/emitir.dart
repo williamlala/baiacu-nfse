@@ -348,8 +348,28 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   // reter é sobre o montante a pagar) ou, desmarcado, do valor cheio do serviço.
   bool cbRetAbate = true;
   String? _dicaContrib;
+
+  /// Retenção que deu R$ 0,00: ela não vai na nota (a SEFIN recusa retenção zerada, E0700).
+  String? _avisoRetencaoZerada;
   bool _tribTravado = true;
   bool _tribAberto = false;
+
+  /// Número da seleção de cliente e serviço em uso: cada troca (cliente, serviço, prestador,
+  /// limpar) ganha um novo, e a resposta de uma leitura antiga é jogada fora.
+  int _selecao = 0;
+
+  /// Leituras do cliente ou do serviço a caminho (no Modo Cliente vão ao servidor). Com uma
+  /// delas pendente, os campos ainda podem ser os do cliente ou serviço anterior: Emitir,
+  /// Pré-visualizar e Salvar dados esperam.
+  int _lendo = 0;
+  int _leituraTomadores = 0;
+  Future<void>? _ultimaLeituraTomadores;
+  bool _salvandoTrib = false;
+  bool _previsualizando = false;
+
+  /// Conferência de quem assina, disparada quando os certificados do prestador mudam (o
+  /// Emitir espera por ela). Resolve null quando a leitura falhou.
+  Future<bool?>? _conferencia;
   // CST=00 zera a EXIBIÇÃO dos percentuais de PIS/COFINS e desmarca o checkbox de
   // contribuições; os valores reais ficam guardados aqui.
   bool _pctZero = false;
@@ -369,9 +389,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     atual = this;
     app.aoEntrar[0] = () {
       if (_tomCarregadoPrest != app.prestador) recarregarTomadores();
-      _conferirCertificados();
+      _aoMudarCertificados();
     };
-    app.aoMudarCertificados.add(_conferirCertificados);
+    app.aoMudarCertificados.add(_aoMudarCertificados);
     app.aoTrocarPrestador.add(_aoTrocarPrestador);
     app.recarregarTelas.add(recarregarTomadores);
     app.escDaTela[0] = cancelarTributos;
@@ -379,7 +399,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     // (sem perder a descrição e o valor já digitados).
     app.tributosDoPrestadorMudaram = () {
       if (servico != null && (slug ?? '').isNotEmpty && _tribTravado)
-        _descartarTributos();
+        unawaited(_descartarTributos());
     };
     app.aoAtualizar(_redesenhar);
     app.aoMudarGrupos.add(_aoMudarGrupos);
@@ -407,13 +427,42 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// O cadastro do cliente [doc] foi salvo: se é o cliente em uso aqui, recarrega a lista
   /// de serviços e o serviço carregado — senão a emissão gravaria o formulário antigo por
   /// cima do cadastro.
-  void clienteSalvo(String doc) {
+  Future<void> clienteSalvo(String doc) async {
     final t = tomador;
     if (t == null || t.isEmpty || soDoc(t) != doc) return;
-    final infos = jaLista('cadastro.list_servicos', {
-      'prestador': app.prestador,
-      'tomador': doc,
-    });
+    final selecao = ++_selecao;
+    final prestador = app.prestador;
+    List<Map<String, dynamic>> infos;
+    try {
+      final v = agoraLista('cadastro.list_servicos', {
+        'prestador': prestador,
+        'tomador': doc,
+      });
+      if (v is Future<List<Map<String, dynamic>>>) {
+        // Só a leitura que vai ao servidor segura Emitir/Prévia; a do modo normal já veio.
+        _lendo++;
+        _atualizar();
+        try {
+          infos = await v;
+        } finally {
+          _lendo--;
+          _atualizar();
+        }
+      } else {
+        infos = v;
+      }
+    } catch (e) {
+      if (selecao == _selecao && mounted) {
+        // Sem a lista nova, o serviço na tela é o de antes da gravação: a emissão não o usa.
+        servico = null;
+        registrar('Falha ao reler os serviços do cliente: $e', nivel: 'error');
+        app.toast('Não foi possível atualizar os serviços do cliente: $e', erro: true);
+      }
+      return;
+    }
+    if (selecao != _selecao || !mounted || tomador != t || app.prestador != prestador) {
+      return;
+    }
     ddServico.opcoes = [
       for (final i in infos)
         Opcao(i['slug'] as String, _ou(i['nome'], i['slug'] as String)),
@@ -423,7 +472,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         : (infos.isEmpty ? null : infos.first['slug'] as String);
     ddServico.por(atualSlug);
     ddServico.avisar();
-    carregarServico(atualSlug);
+    await carregarServico(atualSlug);
   }
 
   void _aoTrocarPrestador() {
@@ -443,7 +492,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     app.semAtualizar(_redesenhar);
     app.aoMudarTabelas.remove(_atualizarTabelasRtc);
     dataCompetencia.removeListener(_atualizarTabelasRtc);
-    app.aoMudarCertificados.remove(_conferirCertificados);
+    app.aoMudarCertificados.remove(_aoMudarCertificados);
     app.aoTrocarPrestador.remove(_aoTrocarPrestador);
     app.recarregarTelas.remove(recarregarTomadores);
     app.aoMudarGrupos.remove(_aoMudarGrupos);
@@ -483,7 +532,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     // Recarrega o serviço do cadastro: desfaz os campos imutáveis da nota antiga que a
     // substituição havia forçado na tela (e re-trava a expansão).
     if ((tomador ?? '').isNotEmpty && (slug ?? '').isNotEmpty)
-      carregarServico(slug);
+      unawaited(carregarServico(slug));
     app.atualizar();
     app.toast('Substituição cancelada — a próxima emissão volta a ser normal.');
   }
@@ -639,26 +688,27 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     app.mostrarDialogo(d);
   }
 
-  void _iniciarSubstituicao(
+  Future<void> _iniciarSubstituicao(
     Map<String, dynamic> rec,
     String cMotivo,
     String xMotivo,
-  ) {
+  ) async {
     // E0060: a SEFIN rejeita a substituta se dCompet/cTribNac/cTribMun/cLocPrestacao
     // mudarem em relação à nota original — os valores são lidos do XML dela e FORÇADOS na
     // emissão, independentemente do que estiver no cadastro.
     final chave = rec['chave'] as String;
+    final prestador = app.prestador;
     var imut = <List<String>>[];
     try {
-      final xml = ja<String>('cofre.xml_por_chave', {
+      final xml = await agora<String>('cofre.xml_por_chave', {
         'origem': 'substituir',
-        'dono': app.prestador,
+        'dono': prestador,
         'chave': chave,
       });
+      // Local: responde na hora (no navegador, pelo servidor).
+      final campos = agora<List>('emissao.subst_campos_imutaveis', {'xml': xml});
       imut = [
-        for (final p in ja<List>('emissao.subst_campos_imutaveis', {
-          'xml': xml,
-        }))
+        for (final p in campos is Future<List> ? await campos : campos)
           [(p as List)[0] as String, p[1] as String],
       ];
     } catch (e) {
@@ -681,6 +731,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       }
       imut = [];
     }
+    if (!mounted || app.prestador != prestador) return;
     final doc = soDoc((rec['tomador'] as String?) ?? '');
     subst = {
       'chave': chave,
@@ -694,14 +745,22 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       'Substituição iniciada: NFS-e nº ${rec['nNFSe']} chave $chave '
       'motivo=$cMotivo (prestador=${app.prestador})',
     );
-    gruposSel = null; // filtro de grupos não pode esconder o cliente da nota
-    app.irPara(0); // vai para a Emitir (recarrega tomadores)
+    // Filtro de grupos não pode esconder o cliente da nota: com ele ligado, a lista é relida
+    // sem ele (a ida para a Emitir só relê com outro prestador).
+    final tinhaFiltro = gruposSel != null;
+    gruposSel = null;
+    app.irPara(0); // vai para a Emitir
+    if (tinhaFiltro) recarregarTomadores();
+    if (_ultimaLeituraTomadores != null) await _esperarTomadores();
+    bool aindaVale() => mounted && app.prestador == prestador && subst?['chave'] == chave;
+    if (!aindaVale()) return;
     final nasOpcoes = _tomTodos.any((t) => t.$1 == doc);
     if (doc.isNotEmpty && nasOpcoes) {
       ddTomador.porValorCru(doc);
       _aplicarFiltro(''); // puxa a opção selecionada para a janela
       ddTomador.por(doc);
-      _aoSelecionarTomador(doc);
+      // Os campos da nota antiga entram DEPOIS do serviço carregado (senão ele os apagaria).
+      if (!await _aoSelecionarTomador(doc) || !aindaVale()) return;
       // Pré-preenche o VALOR com o da nota antiga (o resto vem do serviço cadastrado).
       final v = (rec['vServ'] as String?) ?? '';
       if (v.isNotEmpty) vServ.text = decimalBrl(v);
@@ -743,22 +802,56 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   static const _maxOpcoes = 200;
 
   void recarregarTomadores() {
-    _refazerGrupos();
+    final leitura = _recarregarTomadores();
+    _ultimaLeituraTomadores = leitura;
+    unawaited(leitura);
+  }
+
+  /// Espera a leitura mais nova da lista de clientes.
+  Future<void> _esperarTomadores() async {
+    while (true) {
+      final leitura = _ultimaLeituraTomadores;
+      if (leitura == null) return;
+      await leitura;
+      if (identical(leitura, _ultimaLeituraTomadores)) return;
+    }
+  }
+
+  Future<void> _recarregarTomadores() async {
+    final leitura = ++_leituraTomadores;
     final p = app.prestador;
-    var lista = p.isEmpty
-        ? <Map<String, dynamic>>[]
-        : jaLista('cadastro.list_tomadores', {'prestador': p});
-    final grupos = p.isEmpty
-        ? <String>[]
-        : ja<List>('cadastro.list_grupos', {'prestador': p}).cast<String>();
+    final selAntes = gruposSel;
+    var lista = <Map<String, dynamic>>[];
+    var grupos = <String>[];
+    var gmap = <String, String>{};
+    if (p.isNotEmpty) {
+      try {
+        // Modo normal: tudo responde na hora e a lista sai no mesmo passo (sem espera).
+        final juntas = agoraJuntas([
+          agoraLista('cadastro.list_tomadores', {'prestador': p}),
+          agora<List>('cadastro.list_grupos', {'prestador': p}),
+          if (selAntes != null)
+            agoraPares('cadastro.tomadores_grupos', {'prestador': p}),
+        ]);
+        final lidos = juntas is List<Object?> ? juntas : await juntas;
+        lista = lidos[0] as List<Map<String, dynamic>>;
+        grupos = (lidos[1] as List).cast<String>();
+        if (selAntes != null) {
+          gmap = {for (final (d, g) in lidos[2] as List<(String, String)>) d: g};
+        }
+      } catch (e) {
+        if (leitura == _leituraTomadores && mounted) {
+          registrar('Falha ao ler a lista de clientes: $e', nivel: 'error');
+          app.toast('Não foi possível carregar a lista de clientes: $e', erro: true);
+        }
+        return;
+      }
+    }
+    // Outra leitura mais nova (troca de grupo ou de prestador) manda na lista.
+    if (leitura != _leituraTomadores || !mounted || app.prestador != p) return;
+    _refazerGrupos(grupos);
     final sel = gruposSel;
     if (sel != null) {
-      final gmap = {
-        for (final (d, g) in jaPares('cadastro.tomadores_grupos', {
-          'prestador': p,
-        }))
-          d: g,
-      };
       lista = [
         for (final t in lista)
           if (sel.contains(() {
@@ -844,11 +937,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     ddTomador.avisar();
   }
 
-  void _refazerGrupos() {
-    final p = app.prestador;
-    final grupos = p.isEmpty
-        ? <String>[]
-        : ja<List>('cadastro.list_grupos', {'prestador': p}).cast<String>();
+  void _refazerGrupos(List<String> grupos) {
     final todas = [...grupos, semGrupo];
     var sel = gruposSel;
     if (sel != null) {
@@ -875,25 +964,70 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     recarregarTomadores();
   }
 
-  void _aoSelecionarTomador(String? doc) {
+  /// Devolve true quando o cliente e o 1º serviço dele ficaram na tela (false: a leitura
+  /// falhou ou outra seleção tomou o lugar).
+  Future<bool> _aoSelecionarTomador(String? doc) async {
     _cancelarTimer(); // seleção feita: aborta a restauração agendada na saída do campo
     if (doc == null || doc.isEmpty) {
       limparFormulario();
-      return;
+      return true;
     }
     _tomAnterior = doc; // nova seleção vira o "restaurável" do próximo ciclo
+    final selecao = ++_selecao;
+    final prestador = app.prestador;
     tomador = soDoc(doc);
-    xnome =
-        (jaMapa('cadastro.get_tomador_form', {
-              'prestador': app.prestador,
-              'tomador': doc,
-            })['xNome']
-            as String?) ??
-        '';
-    final infos = jaLista('cadastro.list_servicos', {
-      'prestador': app.prestador,
-      'tomador': doc,
-    });
+    void semServico() {
+      servico = null;
+      slug = null;
+      _tribTravado = true;
+      ddServico.opcoes = const [];
+      ddServico.por(null);
+      ddServico.avisar();
+    }
+
+    Map<String, dynamic> form;
+    List<Map<String, dynamic>> infos;
+    try {
+      final juntas = agoraJuntas([
+        agoraMapa('cadastro.get_tomador_form', {
+          'prestador': prestador,
+          'tomador': doc,
+        }),
+        agoraLista('cadastro.list_servicos', {
+          'prestador': prestador,
+          'tomador': doc,
+        }),
+      ]);
+      final List<Object?> lidos;
+      if (juntas is List<Object?>) {
+        lidos = juntas; // modo normal: segue no mesmo passo, como sempre
+      } else {
+        // Até a resposta chegar (Modo Cliente), nada do cliente anterior vale: o serviço sai
+        // e a expansão trava.
+        semServico();
+        _lendo++;
+        _atualizar();
+        try {
+          lidos = await juntas;
+        } finally {
+          _lendo--;
+          _atualizar();
+        }
+      }
+      form = lidos[0] as Map<String, dynamic>;
+      infos = lidos[1] as List<Map<String, dynamic>>;
+    } catch (e) {
+      if (selecao == _selecao && mounted) {
+        // O serviço na tela é do cliente anterior: não pode ir para a nota deste.
+        semServico();
+        _atualizar();
+        registrar('Falha ao carregar o cliente ${formatarDocumento(doc)}: $e', nivel: 'error');
+        app.toast('Não foi possível carregar o cliente: $e', erro: true);
+      }
+      return false;
+    }
+    if (selecao != _selecao || !mounted || app.prestador != prestador) return false;
+    xnome = (form['xNome'] as String?) ?? '';
     ddServico.opcoes = [
       for (final i in infos)
         Opcao(i['slug'] as String, _ou(i['nome'], i['slug'] as String)),
@@ -902,8 +1036,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final primeiro = infos.isEmpty ? null : infos.first['slug'] as String;
     ddServico.por(primeiro);
     ddServico.avisar();
-    carregarServico(primeiro);
+    final carregou = await carregarServico(primeiro);
     _atualizar();
+    return carregou;
   }
 
   void _cancelarTimer() {
@@ -962,6 +1097,11 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       app.exigirPermissao('emitir.tributos', () => alternarTributos());
       return;
     }
+    if (_salvandoTrib) return;
+    if (_lendo > 0) {
+      app.toast('Aguarde: os dados do cliente e do serviço ainda estão carregando.', erro: true);
+      return;
+    }
     if (_tribTravado) {
       if ((tomador ?? '').isEmpty || (slug ?? '').isEmpty) {
         app.toast(
@@ -974,7 +1114,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       _recalcular();
       return;
     }
-    _salvarTributos();
+    unawaited(_salvarTributos());
   }
 
   String? get _competencia =>
@@ -992,60 +1132,81 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     );
   }
 
-  List<String> _validar(Map<String, dynamic> form) {
-    final exigeRtc = ja<bool>('cadastro.rtc_required', {
-      'prestador': app.prestador,
+  Future<List<String>> _validar(Map<String, dynamic> form) async {
+    final prestador = app.prestador;
+    final exigeRtc = await agora<bool>('cadastro.rtc_required', {
+      'prestador': prestador,
       'form': form,
       'ambiente': app.ambiente,
       'competencia': _competencia ?? '',
     });
-    return ja<List>('cadastro.servico_validate', {
+    return (await agora<List>('cadastro.servico_validate', {
       'form': form,
-      'prestador': app.prestador,
+      'prestador': prestador,
       'require_rtc': exigeRtc,
-    }).cast<String>();
+    })).cast<String>();
   }
 
-  void _salvarTributos() {
+  Future<void> _salvarTributos() async {
+    if (_salvandoTrib) return;
+    final selecao = _selecao;
+    final prestador = app.prestador;
+    final tom = tomador;
+    final serv = slug;
     Map<String, dynamic> form;
     try {
       form = coletar();
-      final erros = _validar(form);
-      if (erros.isNotEmpty) {
-        app.toast('Corrija: ${erros.join('; ')}', erro: true);
-        return;
-      }
-      ja<Object?>('cadastro.save_servico', {
-        'origem': 'emitir',
-        'prestador': app.prestador,
-        'tomador': tomador,
-        'servico': slug,
-        'form': form,
-      });
     } catch (e) {
       app.toast('Não foi possível salvar os dados: $e', erro: true);
       return;
     }
-    servico = form;
+    // Os campos travam enquanto a gravação anda: o que for gravado é o que está na tela.
+    _salvandoTrib = true;
     _tribTravado = true;
     _recalcular();
+    var salvou = false;
+    try {
+      final erros = await _validar(form);
+      if (erros.isNotEmpty) {
+        app.toast('Corrija: ${erros.join('; ')}', erro: true);
+        return;
+      }
+      await agora<Object?>('cadastro.save_servico', {
+        'origem': 'emitir',
+        'prestador': prestador,
+        'tomador': tom,
+        'servico': serv,
+        'form': form,
+      });
+      salvou = true;
+    } catch (e) {
+      app.toast('Não foi possível salvar os dados: $e', erro: true);
+      return;
+    } finally {
+      _salvandoTrib = false;
+      // Sem gravar, a edição continua aberta com o que foi digitado.
+      if (!salvou && mounted && selecao == _selecao) _tribTravado = false;
+      if (mounted) _recalcular();
+    }
     app.toast('Dados salvos no serviço.');
+    if (!mounted || selecao != _selecao) return;
+    servico = form;
   }
 
   /// Esc com os tributos em edição: descarta o que não foi salvo e re-trava (a expansão
   /// continua aberta). True se havia edição aberta.
   bool cancelarTributos() {
-    if (_tribTravado) return false;
+    if (_tribTravado || _salvandoTrib) return false;
     _tribTravado = true;
-    _descartarTributos();
+    unawaited(_descartarTributos());
     return true;
   }
 
-  void _descartarTributos() {
+  Future<void> _descartarTributos() async {
     final descricao = xDesc.text;
     final valor = vServ.text;
     final descontos = (vDescInc.text, vDescCond.text, cbRetAbate);
-    carregarServico(slug);
+    if (!await carregarServico(slug)) return;
     xDesc.text = descricao;
     vServ.text = valor;
     vDescInc.text = descontos.$1;
@@ -1123,6 +1284,15 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     lIrrf.text = naoRetido ? zero : _brl(virrf);
     lCsll.text = (naoRetido || semContrib) ? zero : _brl(vcsll);
     lContrib.text = (naoRetido || semContrib) ? zero : _brl(contrib);
+    final irrfZerado = !naoRetido && baseRet.positivo && !virrf.positivo;
+    final contribZerada = !naoRetido && !semContrib && baseRet.positivo && !contrib.positivo;
+    _avisoRetencaoZerada = irrfZerado && contribZerada
+        ? 'IRRF e contribuições sociais de R\$ 0,00 não vão na nota: a SEFIN não aceita retenção zerada.'
+        : irrfZerado
+        ? 'IRRF de R\$ 0,00 não vai na nota: a SEFIN não aceita retenção zerada.'
+        : contribZerada
+        ? 'Contribuições sociais de R\$ 0,00 não vão na nota: a SEFIN não aceita retenção zerada.'
+        : null;
     _dicaContrib = (semCalc && _contribZero && _contribZeroVal)
         ? 'CST 00 não apura PIS/COFINS, mas a retenção gravada no cadastro do serviço '
               'CONTINUA devida e é transmitida na nota.'
@@ -1161,8 +1331,29 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// lançados no cadastro do cliente — aqui só se vê.
   bool get _condominio => (cTribNac.dd.valor ?? '').startsWith('9905');
 
-  /// Carrega o serviço escolhido no corpo da emissão (a expansão volta TRAVADA).
-  void carregarServico(String? novo) {
+  /// Operações 99.xx (locação, cessão, condomínio) não têm ISSQN: a SEFIN só aceita
+  /// "4 - Não Incidência" sem retenção (E0532/E0580). A tela usa e trava esse par.
+  bool get _semIssqn => (cTribNac.dd.valor ?? '').startsWith('99');
+
+  var _issDaOperacao99 = false;
+
+  void _acertarIssqnDoCodigo() {
+    if (_semIssqn) {
+      ddIss.por('4');
+      ddRetIss.por('1');
+      _issDaOperacao99 = true;
+    } else if (_issDaOperacao99) {
+      // Saiu de um 99.xx: volta ao padrão em vez de deixar "Não Incidência" escolhido sozinho.
+      ddIss.por(issOpcoes.first.$1);
+      ddRetIss.por(retIssOpcoes.first.$1);
+      _issDaOperacao99 = false;
+    }
+  }
+
+  /// Carrega o serviço escolhido no corpo da emissão (a expansão volta TRAVADA). Devolve true
+  /// quando o serviço ficou na tela (false: a leitura falhou ou outra seleção tomou o lugar).
+  Future<bool> carregarServico(String? novo) async {
+    final selecao = ++_selecao;
     slug = novo;
     _tribTravado = true;
     _pctZero = false;
@@ -1202,6 +1393,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       ddRet.por(retOpcoes.first.$1);
       ddIss.por(issOpcoes.first.$1);
       ddRetIss.por(retIssOpcoes.first.$1);
+      _issDaOperacao99 = false;
       rtcPlataformaDigital = false;
       rtcIndDest.por(null);
       rtcIndOp.por(null);
@@ -1210,28 +1402,63 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       _classes('');
       cbContrib = true;
       cbRetAbate = true;
-      _carregarProcuradores('');
+      _semProcuradores();
       _avisarListas();
       _recalcular();
-      return;
+      return true;
     }
-    final f = jaMapa('cadastro.get_servico', {
-      'prestador': app.prestador,
-      'tomador': tomador,
-      'servico': novo,
-    });
+    final prestador = app.prestador;
+    final tom = tomador;
+    Map<String, dynamic> f;
+    Map<String, String> glob;
+    (List<Map<String, dynamic>>, bool) procuradores;
+    try {
+      final juntas = agoraJuntas([
+        agoraMapa('cadastro.get_servico', {
+          'prestador': prestador,
+          'tomador': tom,
+          'servico': novo,
+        }),
+        prestador.isEmpty
+            ? const <(String, String)>[]
+            : agoraPares('cadastro.read_tributos', {'prestador': prestador}),
+        _lerProcuradores(prestador),
+      ]);
+      final List<Object?> lidos;
+      if (juntas is List<Object?>) {
+        lidos = juntas; // modo normal: segue no mesmo passo, como sempre
+      } else {
+        // Até a resposta chegar (Modo Cliente), o serviço anterior não vale (Emitir e
+        // Salvar esperam).
+        servico = null;
+        _lendo++;
+        _atualizar();
+        try {
+          lidos = await juntas;
+        } finally {
+          _lendo--;
+          _atualizar();
+        }
+      }
+      f = lidos[0] as Map<String, dynamic>;
+      glob = {for (final (k, v) in lidos[1] as List<(String, String)>) k: v};
+      procuradores = lidos[2] as (List<Map<String, dynamic>>, bool);
+    } catch (e) {
+      if (selecao == _selecao && mounted) {
+        servico = null; // o da tela era de outra escolha: não vai para a nota
+        _atualizar();
+        registrar('Falha ao carregar o serviço $novo: $e', nivel: 'error');
+        app.toast('Não foi possível carregar o serviço: $e', erro: true);
+      }
+      return false;
+    }
+    if (selecao != _selecao || !mounted || app.prestador != prestador || tomador != tom) {
+      return false;
+    }
     servico = f;
     String s(String k) => (f[k] as String?) ?? '';
-    final glob = app.prestador.isEmpty
-        ? <String, String>{}
-        : {
-            for (final (k, v) in jaPares('cadastro.read_tributos', {
-              'prestador': app.prestador,
-            }))
-              k: v,
-          };
     _tribGlob = glob;
-    // o que vai ser emitido
+    // o que vai ser emitido (a limpeza da descrição é local: responde na hora)
     xDesc.text = ja<String>('texto.limpar_descricao', {
       'valor': s('xDescServ'),
     });
@@ -1246,6 +1473,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     ddRet.por(s('tpRetPisCofins'));
     ddIss.por(s('tribISSQN'));
     ddRetIss.por(s('tpRetISSQN'));
+    _issDaOperacao99 = false;
+    if (_semIssqn) _acertarIssqnDoCodigo(); // serviço 99.xx salvo com outro ISSQN
     rtcPlataformaDigital = f['rtc_plataforma_digital'] == true;
     rtcIndDest.por(s('rtc_indDest'));
     rtcIndOp.por(s('rtc_cIndOp'));
@@ -1266,7 +1495,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         (s('incluir_contrib').isEmpty ? '1' : s('incluir_contrib')).trim() !=
         '0';
     cbRetAbate = s('ret_abate_desconto').trim() != '0';
-    _carregarProcuradores(s('cert_procurador'));
+    _aplicarProcuradores(s('cert_procurador'), procuradores.$1, procuradores.$2);
     // Percentuais exibidos SEMPRE com vírgula (mesmo que a configuração use ponto).
     String pct(String sobra, String herdado) => pctVirgula(
       s(sobra).trim().isEmpty ? (glob[herdado] ?? '') : s(sobra).trim(),
@@ -1280,31 +1509,50 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     pMun.text = pct('ov_pTotTribMun', 'pTotTribMun');
     _avisarListas();
     _recalcular();
+    return true;
   }
 
-  /// Lê os procuradores do prestador e aplica a escolha guardada no serviço.
-  void _carregarProcuradores(String guardado) {
+  /// Os procuradores do prestador e se ele tem certificado próprio (na hora no modo normal).
+  static FutureOr<(List<Map<String, dynamic>>, bool)> _lerProcuradores(
+    String prestador,
+  ) {
+    if (prestador.isEmpty) return (const <Map<String, dynamic>>[], true);
+    (List<Map<String, dynamic>>, bool) montar(List<Object?> lidos) =>
+        (lidos[0] as List<Map<String, dynamic>>, (lidos[1] as String).isNotEmpty);
+    final juntas = agoraJuntas([
+      agoraLista('cadastro.procuradores_info', {'prestador': prestador}),
+      agora<String>('cadastro.cert_proprio', {'prestador': prestador}),
+    ]);
+    return juntas is List<Object?> ? montar(juntas) : juntas.then(montar);
+  }
+
+  void _semProcuradores() {
+    _procuradorSumiu = '';
+    _procuradores = const [];
+    _procuradoresInfo = const [];
+    _temCertProprio = true;
+    cbProcurador = false;
+    ddProcurador.opcoes = const [];
+    ddProcurador.por(null);
+  }
+
+  /// Aplica os procuradores lidos e a escolha guardada no serviço.
+  void _aplicarProcuradores(
+    String guardado,
+    List<Map<String, dynamic>> infos,
+    bool temCertProprio,
+  ) {
     _procuradorSumiu = '';
     if (app.prestador.isEmpty || servico == null) {
-      _procuradores = const [];
-      _procuradoresInfo = const [];
-      _temCertProprio = true;
-      cbProcurador = false;
-      ddProcurador.opcoes = const [];
-      ddProcurador.por(null);
+      _semProcuradores();
       return;
     }
-    final infos = jaLista('cadastro.procuradores_info', {
-      'prestador': app.prestador,
-    });
     _procuradoresInfo = infos;
     _procuradores = [
       for (final i in infos)
         Opcao(i['documento'] as String, _rotuloProcurador(i)),
     ];
-    _temCertProprio = ja<String>('cadastro.cert_proprio', {
-      'prestador': app.prestador,
-    }).isNotEmpty;
+    _temCertProprio = temCertProprio;
     final docs = [for (final o in _procuradores) o.chave];
     final doc = soDoc(guardado);
     final existe = docs.contains(doc);
@@ -1323,15 +1571,31 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// Quem assina agora ('' = o certificado próprio).
   String get _assinanteAtual => cbProcurador ? (ddProcurador.valor ?? '') : '';
 
+  void _aoMudarCertificados() => _conferencia = _conferirCertificados();
+
   /// Confere de novo os certificados do prestador (podem ter sido excluídos ou importados
   /// depois que o serviço foi aberto) mantendo a escolha atual, se ela ainda existir.
-  /// Devolve true se quem assina mudou.
-  bool _conferirCertificados() {
+  /// Devolve true se quem assina mudou, e null se a leitura falhou.
+  Future<bool?> _conferirCertificados() async {
     if (servico == null) return false;
+    final selecao = _selecao;
+    final prestador = app.prestador;
+    (List<Map<String, dynamic>>, bool) lidos;
+    try {
+      final lido = _lerProcuradores(prestador);
+      lidos = lido is Future<(List<Map<String, dynamic>>, bool)> ? await lido : lido;
+    } catch (e) {
+      registrar('Falha ao conferir os procuradores do prestador: $e', nivel: 'warning');
+      return null;
+    }
+    // Outra seleção ou outro prestador: a leitura do serviço novo já traz os procuradores.
+    if (selecao != _selecao || !mounted || servico == null || app.prestador != prestador) {
+      return false;
+    }
     final antes = _assinanteAtual;
-    _carregarProcuradores(antes);
+    _aplicarProcuradores(antes, lidos.$1, lidos.$2);
     final mudou = _assinanteAtual != antes;
-    if (mounted) redesenhar();
+    redesenhar();
     return mudou;
   }
 
@@ -1634,7 +1898,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     ddServico.opcoes = const [];
     ddServico.por(null);
     ddServico.avisar();
-    carregarServico(null); // limpa corpo + expansão e re-trava
+    unawaited(carregarServico(null)); // limpa corpo + expansão e re-trava (na hora)
   }
 
   /// O serviço como será emitido (o do cadastro com o que está na tela por cima).
@@ -1718,7 +1982,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     return f;
   }
 
-  List<Object?>? _extraSubst([Map<String, dynamic>? s]) {
+  /// Na hora no Windows; no navegador, a substituição pergunta ao servidor.
+  FutureOr<List<Object?>?> _extraSubst([Map<String, dynamic>? s]) {
     final sub = s ?? subst;
     if (sub == null) {
       if (dataCompetencia.text.trim().isEmpty) return null;
@@ -1734,7 +1999,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         ['dps', 'dCompet', dataIso(data)],
       ];
     }
-    return ja<List>('emissao.subst_overrides', {
+    return agora<List>('emissao.subst_overrides', {
       'chave': sub['chave'],
       'c_motivo': sub['cMotivo'],
       'x_motivo': sub['xMotivo'] ?? '',
@@ -1743,22 +2008,34 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   }
 
   // ---- pré-visualização --------------------------------------------------------------- //
-  void aoPrevisualizar() {
+  Future<void> aoPrevisualizar() async {
     if (!app.temPermissao('emitir.previa')) {
       app.exigirPermissao('emitir.previa', () => aoPrevisualizar());
       return;
     }
-    if (!_pronto()) return;
+    // Um clique por vez: no Modo Cliente a prévia atravessa a rede.
+    if (_previsualizando) return;
+    _previsualizando = true;
+    try {
+      await _previsualizar();
+    } finally {
+      _previsualizando = false;
+    }
+  }
+
+  Future<void> _previsualizar() async {
+    if (!await _pronto()) return;
     if (!_tribTravado) {
       app.toast('Salve os dados antes de pré-visualizar.', erro: true);
       return;
     }
     Map<String, dynamic> pv;
     Map<String, Object?> argumentos;
+    final selecao = _selecao;
     try {
       // Pré-visualizar NÃO grava nada: o serviço vai em memória.
       final form = coletar();
-      final erros = _validar(form);
+      final erros = await _validar(form);
       if (erros.isNotEmpty) {
         app.toast('Corrija: ${erros.join('; ')}', erro: true);
         return;
@@ -1774,13 +2051,17 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         'ambiente': app.ambiente,
         'servico': slug,
         'form': form,
-        'extra_overrides': _extraSubst() ?? const [],
+        'extra_overrides': (await _extraSubst()) ?? const [],
       };
-      pv = jaMapa('emissao.preview', argumentos);
+      // Na thread do núcleo: montar, validar no XSD e assinar leva centenas de ms, e a tela
+      // não pode parar esperando (no modo normal, agora/ja rodaria na thread da tela).
+      pv = Map<String, dynamic>.from(await chamar<Map>('emissao.preview', argumentos));
     } catch (e) {
       app.toast('$e', erro: true);
       return;
     }
+    // A prévia é do cliente e do serviço de quando o botão foi clicado.
+    if (!mounted || selecao != _selecao) return;
     abrirPreviaEmissao(
       app,
       pv: pv,
@@ -1790,16 +2071,35 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     );
   }
 
-  bool _pronto() {
+  Future<bool> _pronto() async {
     if (app.prestador.isEmpty) {
       app.toast('Selecione um prestador.', erro: true);
       return false;
     }
+    if (_lendo > 0 || _salvandoTrib) {
+      app.toast('Aguarde: os dados do cliente e do serviço ainda estão carregando.', erro: true);
+      return false;
+    }
     // Sempre relido do banco: o certificado pode ter sido excluído com esta tela aberta.
     // (O aviso já faz esta tela reler os procuradores: compara com quem assinava ANTES.)
+    final selecao = _selecao;
     final assinavaAntes = _assinanteAtual;
     final tinhaServico = servico != null;
-    app.certificadosMudaram();
+    _conferencia = null;
+    if (!await app.certificadosMudaram()) return false;
+    final conferido = await (_conferencia ?? Future<bool?>.value(false));
+    if (!mounted) return false;
+    if (selecao != _selecao) {
+      app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
+      return false;
+    }
+    if (tinhaServico && conferido == null) {
+      app.toast(
+        'Não foi possível conferir quem assina a nota. Tente de novo.',
+        erro: true,
+      );
+      return false;
+    }
     if (app.cert.isEmpty) {
       app.toast(
         'Nenhum certificado digital cadastrado para o prestador. Importe um em '
@@ -1833,34 +2133,39 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     _atualizar();
   }
 
-  void aoEmitir() {
+  Future<void> aoEmitir() async {
     // TRAVA NA ENTRADA: um 2º clique não pode abrir um segundo "Confirmar emissão".
     if (_travaUi) return;
     _travaUi = true;
     _atualizar();
 
-    if (!_pronto()) return _liberar();
+    if (!await _pronto()) return _liberar();
     if (!_tribTravado) {
       app.toast('Salve os dados antes de emitir.', erro: true);
       return _liberar();
     }
+    // Retrato da seleção: o que for salvo e emitido é deste cliente e deste serviço.
+    final selecao = _selecao;
+    final prest = app.prestador;
+    final tom = tomador;
+    final serv = slug;
     Map<String, dynamic> form;
     try {
       form = coletar();
-      final erros = _validar(form);
+      final erros = await _validar(form);
       if (erros.isNotEmpty) {
         app.toast('Corrija o cadastro: ${erros.join('; ')}', erro: true);
         return _liberar();
       }
       // O certificado que vai assinar: o próprio ou o do procurador escolhido.
-      final certEmissao = ja<String>('cadastro.cert_da_emissao', {
-        'prestador': app.prestador,
+      final certEmissao = await agora<String>('cadastro.cert_da_emissao', {
+        'prestador': prest,
         'form': form,
       });
       final temSenha =
           certEmissao.isNotEmpty &&
-          ja<bool>('cadastro.tem_senha_do_certificado', {
-            'prestador': app.prestador,
+          await agora<bool>('cadastro.tem_senha_do_certificado', {
+            'prestador': prest,
             'cert': certEmissao,
           });
       if (!temSenha) {
@@ -1878,15 +2183,21 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       app.toast('$e', erro: true);
       return _liberar();
     }
+    if (!mounted) return;
+    if (selecao != _selecao) {
+      app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
+      return _liberar();
+    }
     // Mantém o salvamento de descrição/valor ao clicar Emitir. Os tributos estão travados
-    // aqui e qualquer edição deles já exigiu "Salvar tributos".
-    bool salvarDados() {
+    // aqui e qualquer edição deles já exigiu "Salvar tributos". No Modo Cliente a gravação
+    // espera a conexão voltar, se ela cair no meio (sem desistir em 3 s).
+    Future<bool> salvarDados() async {
       try {
-        ja<Object?>('cadastro.save_servico', {
+        await agora<Object?>('cadastro.save_servico', {
           'origem': 'emitir',
-          'prestador': app.prestador,
-          'tomador': tomador,
-          'servico': slug,
+          'prestador': prest,
+          'tomador': tom,
+          'servico': serv,
           'form': form,
         });
         return true;
@@ -2045,12 +2356,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     // Emitir NFS-e exige nível 2. O aoCancelar é OBRIGATÓRIO: sem ele, cancelar a
     // autorização deixaria o botão Emitir morto.
     app.exigirPermissao('emitir.transmitir', () {
-      app.exigirPermissao('emitir.tributos', () {
-        if (salvarDados()) {
-          confirmar();
-        } else {
-          _liberar();
+      app.exigirPermissao('emitir.tributos', () async {
+        if (!mounted) return;
+        if (selecao != _selecao) {
+          app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
+          return _liberar();
         }
+        if (!await salvarDados()) return _liberar();
+        if (!mounted) return;
+        if (selecao != _selecao) {
+          app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
+          return _liberar();
+        }
+        confirmar();
       }, aoCancelar: _liberar);
     }, aoCancelar: _liberar);
   }
@@ -2122,7 +2440,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             'cert': cert,
             'ambiente': ambCod,
             'protocolo': protocolo,
-            'extra_overrides': _extraSubst(sub) ?? const [],
+            'extra_overrides': (await _extraSubst(sub)) ?? const [],
           }),
         );
         oficial = Map<String, dynamic>.from(
@@ -2145,7 +2463,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             nivel: 'error',
           );
           if (((dados['chave'] as String?) ?? '').isNotEmpty) {
-            _filaPosAceite(e, dados, ctx, form);
+            await _filaPosAceite(e, dados, ctx, form);
           } else {
             _mostrarFalhaTransmissao(e, dados, ctx, form);
           }
@@ -2229,7 +2547,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       app.notasMudaram(); // nova nota: Consulta e Cofre recarregam ao abrir
       // Primeira NFS-e em produção: a janela de doação com fogos, uma vez só, depois de fechar o
       // resultado (nunca no meio da emissão).
-      final lembrarDoacao = doacaoAposEmissao(producao: ambCod == '1');
+      final lembrarDoacao = await doacaoAposEmissao(producao: ambCod == '1');
       try {
         _mostrarResultado(
           resultado,
@@ -2246,9 +2564,13 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           nivel: 'error',
         );
       }
-      // E-mail automático FORA do caminho crítico da emissão.
+      // E-mail automático FORA do caminho crítico da emissão. Pela chamada que espera: no Modo
+      // Cliente, uma emissão entregue logo depois de uma queda chega com a conexão ainda se
+      // refazendo, e a leitura imediata (ja) falharia sem mandar o e-mail.
       try {
-        final cfg = jaMapa('correio.get_settings', {'prestador': prest});
+        final cfg = Map<String, dynamic>.from(
+          await chamar<Map>('correio.get_settings', {'prestador': prest}),
+        );
         if (!emailAutoPara(cfg, ambCod)) return;
       } catch (e) {
         registrar(
@@ -2279,12 +2601,13 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           'tomador': sub['tomador'],
         };
 
-  void _enfileirar(
+  Future<void> _enfileirar(
     Map<String, dynamic> dados,
     _Contexto ctx,
     Map<String, dynamic> form,
-  ) {
-    ja<Object?>('emissao.enqueue_pendente', {
+  ) async {
+    // No Modo Cliente, espera a conexão voltar se ela cair no meio.
+    await agora<Object?>('emissao.enqueue_pendente', {
       'prestador': ctx.prest,
       'tomador': ctx.tomador,
       'servico': ctx.slug,
@@ -2297,16 +2620,16 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
 
   /// Nota ACEITA pela SEFIN mas sem o XML baixado: não há escolha a fazer (o número já foi
   /// consumido) — entra direto na fila, que conclui o download sozinha.
-  void _filaPosAceite(
+  Future<void> _filaPosAceite(
     ErroNucleo ex,
     Map<String, dynamic> dados,
     _Contexto ctx,
     Map<String, dynamic> form,
-  ) {
+  ) async {
     final sub = ctx.subst;
     final chave = dados['chave'] as String;
     try {
-      _enfileirar(dados, ctx, form);
+      await _enfileirar(dados, ctx, form);
     } catch (e2) {
       _mostrarErro(
         'A NFS-e FOI ACEITA pela SEFIN (chave $chave), mas o XML não baixou e a '
@@ -2345,13 +2668,17 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final nDps = dados['n_dps'];
     final serie = dados['serie'];
     late final Dialogo d;
+    // Uma decisão só: enquanto a fila grava (no Modo Cliente, pela rede), os botões esperam.
+    var decidindo = false;
 
-    void descartar() {
+    Future<void> descartar() async {
+      if (decidindo) return;
+      decidindo = true;
       app.fecharEsta(d);
       // Guarda a DPS assinada fora da fila: é o único insumo para resgate se a SEFIN tiver
       // processado o envio sem responder.
       try {
-        ja<Object?>('emissao.arquivar_dps_descartada', {
+        await agora<Object?>('emissao.arquivar_dps_descartada', {
           'prestador': ctx.prest,
           'exc': dados,
           'tomador': ctx.tomador,
@@ -2374,10 +2701,15 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       );
     }
 
-    void fila() {
+    Future<void> fila() async {
+      if (decidindo) return;
+      decidindo = true;
+      d.atualizar();
       try {
-        _enfileirar(dados, ctx, form);
+        await _enfileirar(dados, ctx, form);
       } catch (e2) {
+        decidindo = false;
+        d.atualizar();
         app.toast('Não foi possível adicionar à fila: $e2', erro: true);
         return;
       }
@@ -2456,6 +2788,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       acoes: (_) => [
         Botao.contorno(
           'Descartar envio',
+          desabilitado: decidindo,
           aoClicar: descartar,
           largura: TamanhosEmitir.botaoDescartarEnvio.largura,
           altura: TamanhosEmitir.botaoDescartarEnvio.altura,
@@ -2464,6 +2797,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         Botao(
           'Adicionar à fila',
           icone: Icons.schedule_send,
+          desabilitado: decidindo,
           aoClicar: fila,
           largura: TamanhosEmitir.botaoAdicionarAFila.largura,
           altura: TamanhosEmitir.botaoAdicionarAFila.altura,
@@ -2841,6 +3175,10 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       aoSelecionar: (v) {
         c.por(v ?? '');
         c.dd.avisar();
+        if (identical(c, cTribNac)) {
+          _acertarIssqnDoCodigo();
+          setState(() {}); // trava ou libera os campos do ISSQN
+        }
       },
     );
     return ExpansionTile(
@@ -2867,7 +3205,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       onExpansionChanged: (aberto) {
         _tribAberto = aberto;
         if (!aberto && !_tribTravado) {
-          _descartarTributos();
+          unawaited(_descartarTributos());
         } else {
           _recalcular();
         }
@@ -2928,18 +3266,28 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                     ddIss,
                     'Tributação do ISSQN',
                     TamanhosTributosEmissao.campoTributacaoDoISSQN,
-                    travado: t,
+                    travado: t || _semIssqn,
                   ),
                   _listaC(
                     ddRetIss,
                     'Retenção do ISSQN',
                     TamanhosTributosEmissao.campoRetencaoDoISSQN,
-                    travado: t,
+                    travado: t || _semIssqn,
                   ),
                 ],
                 quebra: true,
                 idLayout: 'Grupo.emitir.lin.6',
               ),
+              if (_semIssqn)
+                Tx(
+                  'Operações 99 (locação, cessão de bens e condomínio) não têm ISSQN: a nota sai com '
+                  '"4 - Não Incidência", sem retenção.',
+                  tam: Letra.apoio,
+                  cor: Colors.grey.shade600,
+                  largura: TamanhosTributosEmissao.rotuloOperacao99SemIssqn.largura,
+                  altura: TamanhosTributosEmissao.rotuloOperacao99SemIssqn.altura,
+                  idLayout: TamanhosTributosEmissao.rotuloOperacao99SemIssqn.id,
+                ),
               divisor(),
               _secao('IBS/CBS'),
               Marcar(
@@ -3187,6 +3535,13 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 quebra: true,
                 idLayout: 'Grupo.emitir.lin.14',
               ),
+              if (_avisoRetencaoZerada != null)
+                Tx(
+                  _avisoRetencaoZerada!,
+                  tam: Letra.apoio,
+                  cor: Colors.grey.shade600,
+                  idLayout: 'Texto.emitir.retencaoZerada',
+                ),
               divisor(),
               _secao('Totais aproximados dos tributos (Lei 12.741)'),
               lin(
@@ -3499,7 +3854,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               rotulo: 'Serviço',
               largura: TamanhosEmitir.campoServico.largura!,
               aoSelecionar: (v) {
-                carregarServico(v);
+                unawaited(carregarServico(v));
                 _atualizar();
               },
               altura: TamanhosEmitir.campoServico.altura,
@@ -3569,6 +3924,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 Botao.contorno(
                   _tribTravado ? 'Editar dados' : 'Salvar dados',
                   icone: _tribTravado ? Icons.edit : Icons.save,
+                  desabilitado: _salvandoTrib,
                   aoClicar: alternarTributos,
                   largura: TamanhosEmitir
                       .botaoTribTravadoEditarTributosSalvarTributos

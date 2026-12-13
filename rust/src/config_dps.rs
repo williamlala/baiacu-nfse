@@ -454,6 +454,18 @@ fn resolver_variaveis(ini: &mut Ini, ctx: &Contexto) -> Res<()> {
     Ok(())
 }
 
+/// Retenção zerada não vai na nota: a SEFIN recusa vRetIRRF, vRetCSLL e vRetCP com valor zero
+/// (E0700). Acontece com o IRRF retido a 0% (atividade sem alíquota de IRRF) e com valores tão
+/// pequenos que arredondam para R$ 0,00. Sem o campo, a nota sai sem aquela retenção.
+fn sem_retencao_zerada(ini: &mut Ini) {
+    for opcao in ["vRetIRRF", "vRetCSLL", "vRetCP"] {
+        let v = valor(ini, TRIB_FED, opcao);
+        if !aparar(&v).is_empty() && decimal(&v, opcao).is_ok_and(|d| d.is_zero()) {
+            ini.por(TRIB_FED, opcao, "");
+        }
+    }
+}
+
 /// Regras de negócio da SEFIN Nacional aplicadas à config FINAL da emissão:
 /// - E0121: quando o emitente da DPS é o PRÓPRIO prestador (tpEmit=1), o grupo <prest> NÃO pode
 ///   conter xNome — a SEFIN resolve pelo cadastro do CNPJ. Sai só do XML.
@@ -502,6 +514,7 @@ pub fn parse_configs(
     }
     regras_da_sefin(&mut junto);
     resolver_variaveis(&mut junto, ctx)?;
+    sem_retencao_zerada(&mut junto);
     // sem campos vazios
     let mut limpo = Ini::novo();
     for secao in junto.secoes() {
@@ -512,5 +525,80 @@ pub fn parse_configs(
             }
         }
     }
+    endereco_do_tomador(&limpo)?;
     Ok(limpo)
+}
+
+/// O leiaute exige CEP, logradouro, número e bairro sempre que o endereço do tomador vai na nota
+/// (e ele vai quando o cliente tem município). O cadastro do cliente aceita o endereço em
+/// branco; sem esta conferência a DPS parava no XSD com uma mensagem técnica ("expected nro").
+fn endereco_do_tomador(ini: &Ini) -> Res<()> {
+    if !["toma.end", "toma.end.endNac", "toma.end.endExt"].iter().any(|s| ini.tem_secao(s)) {
+        return Ok(());
+    }
+    let mut faltam = Vec::new();
+    if ini.tem_secao("toma.end.endNac") && valor(ini, "toma.end.endNac", "CEP").is_empty() {
+        faltam.push("CEP");
+    }
+    for (opcao, rotulo) in [("xLgr", "logradouro"), ("nro", "número"), ("xBairro", "bairro")] {
+        if valor(ini, "toma.end", opcao).is_empty() {
+            faltam.push(rotulo);
+        }
+    }
+    let Some((ultimo, antes)) = faltam.split_last() else {
+        return Ok(());
+    };
+    let lista = if antes.is_empty() {
+        (*ultimo).to_owned()
+    } else {
+        format!("{} e {ultimo}", antes.join(", "))
+    };
+    Err(Erro::valor(format!(
+        "O endereço do cliente está incompleto: falta {lista}. Complete o cadastro em Clientes \
+         (sem número, use S/N)."
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retencao_zerada_sai_da_nota_e_as_outras_ficam() {
+        let mut ini = Ini::novo();
+        ini.por(TRIB_FED, "vRetIRRF", "0.00");
+        ini.por(TRIB_FED, "vRetCSLL", "4.65");
+        ini.por(TRIB_FED, "vRetCP", "0");
+        sem_retencao_zerada(&mut ini);
+        assert_eq!(valor(&ini, TRIB_FED, "vRetIRRF"), "");
+        assert_eq!(valor(&ini, TRIB_FED, "vRetCSLL"), "4.65");
+        assert_eq!(valor(&ini, TRIB_FED, "vRetCP"), "");
+        // Sem o campo, nada muda.
+        let mut vazio = Ini::novo();
+        sem_retencao_zerada(&mut vazio);
+        assert_eq!(valor(&vazio, TRIB_FED, "vRetIRRF"), "");
+    }
+
+    #[test]
+    fn endereco_do_tomador_incompleto_diz_o_que_falta() {
+        // Sem tomador ou sem endereço: nada a conferir.
+        assert!(endereco_do_tomador(&Ini::novo()).is_ok());
+        let mut ini = Ini::novo();
+        ini.por("toma", "xNome", "CLIENTE");
+        assert!(endereco_do_tomador(&ini).is_ok());
+        // Município com CEP, logradouro e bairro, sem número.
+        ini.por("toma.end.endNac", "cMun", "3550308");
+        ini.por("toma.end.endNac", "CEP", "01310100");
+        ini.por("toma.end", "xLgr", "AVENIDA PAULISTA");
+        ini.por("toma.end", "xBairro", "BELA VISTA");
+        let erro = endereco_do_tomador(&ini).unwrap_err().to_string();
+        assert!(erro.contains("falta número."), "{erro}");
+        ini.por("toma.end", "nro", "S/N");
+        assert!(endereco_do_tomador(&ini).is_ok());
+        // Só o município: lista tudo o que falta.
+        let mut so_municipio = Ini::novo();
+        so_municipio.por("toma.end.endNac", "cMun", "3550308");
+        let erro = endereco_do_tomador(&so_municipio).unwrap_err().to_string();
+        assert!(erro.contains("falta CEP, logradouro, número e bairro."), "{erro}");
+    }
 }

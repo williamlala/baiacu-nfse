@@ -1,7 +1,7 @@
 // Pré-visualização da emissão: a DPS que será transmitida, em duas abas — "Dados & tributos"
 // (cartões legíveis, montados pelo núcleo a partir do próprio XML) e "XML da DPS" (o XML
 // formatado, com ou sem a assinatura, e o botão de baixar).
-import 'dart:io';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -688,15 +688,24 @@ class _Previa {
     );
   }
 
-  void _alternarAssinatura(bool ligar) {
+  bool _assinando = false;
+
+  Future<void> _alternarAssinatura(bool ligar) async {
+    if (_assinando) return;
     if (ligar && !_temAssinada) {
+      _assinando = true;
       try {
         // Monta e assina de novo: o XML sem assinatura e o assinado ficam iguais (mesma
-        // data/hora), e os cartões passam a mostrar exatamente essa DPS.
-        pv = jaMapa('emissao.preview', {...argumentos, 'assinar': true});
+        // data/hora), e os cartões passam a mostrar exatamente essa DPS. No Modo Cliente a
+        // assinatura é feita no servidor.
+        pv = Map<String, dynamic>.from(
+          await chamar<Map>('emissao.preview', {...argumentos, 'assinar': true}),
+        );
       } catch (e) {
         app.toast('Não foi possível assinar a DPS: $e', erro: true);
         return;
+      } finally {
+        _assinando = false;
       }
     }
     comAssinatura = ligar;
@@ -730,7 +739,7 @@ class _Previa {
     if (destino == null || destino.isEmpty) return;
     if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
     try {
-      File(destino).writeAsStringSync(conteudo, flush: true);
+      await gravarArquivoEscolhido(destino, utf8.encode(conteudo));
       app.toast('XML da DPS salvo em: $destino');
     } catch (e) {
       app.toast('Falha ao salvar o XML: $e', erro: true);

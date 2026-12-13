@@ -9,11 +9,13 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app/app.dart';
 import '../app/atualizacao.dart';
+import '../app/correio.dart' show esquecerConfigEmail;
 import '../app/doacao.dart' show BotaoContribuir;
 import '../app/logs.dart' show exportarLogsSuporte, diasLogsSuporte;
 import '../app/noticias.dart' show Noticias, metaNoticias;
@@ -162,9 +164,13 @@ class ConfigState extends State<TelaConfig> {
   int _geracao = 0;
   List<_Cartao> _cartoes = const [];
 
-  /// Os cartões registram aqui as suas "travas": cada uma re-trava o cartão descartando o
-  /// que não foi salvo e devolve true se havia edição aberta.
-  final List<bool Function()> travas = [];
+  /// Cada leitura da tela ganha um número: a resposta de uma leitura que outra mais nova
+  /// substituiu (troca rápida de prestador) é jogada fora.
+  int _pedidoMontagem = 0;
+
+  /// Motivo de a última leitura ter falhado (a tela mostra com o botão de tentar de novo).
+  String? _falhaMontagem;
+  int _leituraCertificados = 0;
 
   /// Arquivo .pfx escolhido em cada cartão de certificado (sobrevive à remontagem da tela).
   final Map<String, String> certCaminhos = {};
@@ -227,18 +233,51 @@ class ConfigState extends State<TelaConfig> {
       unawaited(_inicializacao.ler());
       return;
     }
+    unawaited(_lerEMontar());
+  }
+
+  /// Lê o que os cartões mostram (no Modo Cliente, do servidor e em paralelo) e só então os
+  /// monta. No modo normal a leitura responde na hora e a tela sai no mesmo quadro.
+  Future<void> _lerEMontar() async {
+    final pedido = ++_pedidoMontagem;
+    final prestador = app.prestador;
     final tempo = Stopwatch()..start();
-    _montar();
-    final montagem = tempo.elapsedMilliseconds;
-    if (mounted) setState(() {});
+    // Os cartões de outro prestador saem da tela enquanto os novos são lidos: nada é editado
+    // nem salvo com os dados do prestador anterior.
+    if (_montada && _montadaPara != prestador) {
+      retravar();
+      setState(() => _montada = false);
+    }
+    _Leitura dados;
+    try {
+      // Pronta (modo normal): nada espera e os cartões saem neste mesmo passo.
+      final lida = _Leitura.ler(app);
+      dados = lida is Future<_Leitura> ? await lida : lida;
+    } catch (e) {
+      if (pedido != _pedidoMontagem || !mounted) return;
+      registrar('Falha ao ler as Configurações: $e', nivel: 'error');
+      setState(() {
+        _montada = false;
+        _falhaMontagem = '$e';
+      });
+      return;
+    }
+    if (pedido != _pedidoMontagem || !mounted) return;
+    if (app.prestador != prestador) return _lerEMontar();
+    final leitura = tempo.elapsedMilliseconds;
+    _falhaMontagem = null;
+    _montar(dados);
+    final montagem = tempo.elapsedMilliseconds - leitura;
+    setState(() {});
     // Até o primeiro quadro desenhado com os cartões: se passou do limite, o log diz quanto foi
-    // (e quanto disso foi a montagem, que inclui as leituras imediatas do núcleo).
+    // (e quanto disso foi a leitura e a montagem).
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final total = tempo.elapsedMilliseconds;
       if (total >= _limiteAberturaMs) {
         unawaited(
           registrar(
-            'Configurações demorou $total ms para abrir (montagem dos cartões: $montagem ms).',
+            'Configurações demorou $total ms para abrir (leitura: $leitura ms, '
+            'montagem dos cartões: $montagem ms).',
             nivel: 'warning',
           ),
         );
@@ -264,24 +303,34 @@ class ConfigState extends State<TelaConfig> {
   /// A próxima entrada na tela a monta de novo (ex.: o certificado mudou).
   void invalidar() => _montadaPara = null;
 
-  void _montar() {
+  void _montar(_Leitura dados) {
     final velhos = _cartoes;
-    travas.clear();
     final tem = app.prestador.isNotEmpty;
     _temPrestador = tem;
     // Avançado reúne, em sub-abas, o que não é do dia a dia.
-    _email = tem ? _CartaoEmail(this) : null;
+    _email = tem ? _CartaoEmail(this, dados.email) : null;
     _pdf = _CartaoPdf(this);
     _banco = _CartaoBanco(this);
-    _backupAuto = _CartaoBackupAutomatico(this);
-    _protecao = _CartaoProtecao(this);
+    _backupAuto = _CartaoBackupAutomatico(
+      this,
+      dados.backupAutomatico,
+      dados.falhaBackupAutomatico,
+    );
+    _protecao = _CartaoProtecao(this, dados.protecao);
     _senhaMestra = _CartaoSenhaMestra(this);
-    _sincronizacao = _CartaoSincronizacao(this);
-    _emissao = _CartaoEmissao(this);
-    _prestador = tem ? _CartaoPrestador(this) : null;
-    _tributos = tem ? _CartaoTributos(this) : null;
-    _certificados = tem ? _cartoesDeCertificado() : const [];
-    _ambiente = tem ? _CartaoAmbiente(this) : null;
+    _sincronizacao = _CartaoSincronizacao(
+      this,
+      dados.cofreConfig,
+      dados.cofreIntervalos,
+      dados.cofreUltima,
+    );
+    _emissao = _CartaoEmissao(this, dados.avisoLotes);
+    _prestador = tem ? _CartaoPrestador(this, dados.prestadorForm) : null;
+    _tributos = tem
+        ? _CartaoTributos(this, dados.tributos, dados.tributosFaltando)
+        : null;
+    _certificados = tem ? _cartoesDeCertificado(dados.certificados) : const [];
+    _ambiente = tem ? _CartaoAmbiente(this, dados.numeracao) : null;
     _personalizacao = _CartaoPersonalizacao(this);
     _geral = _CartaoGeral(this);
     _inicializacao = _CartaoInicializacao(this);
@@ -324,18 +373,17 @@ class ConfigState extends State<TelaConfig> {
   }
 
   /// Certificado próprio, um cartão por procurador e o de adicionar procurador.
-  List<_Cartao> _cartoesDeCertificado() {
-    final procuradores = ja<List>('cadastro.list_procuradores', {
-      'prestador': app.prestador,
-    }).cast<String>();
+  List<_Cartao> _cartoesDeCertificado(_Certificados lidos) {
+    final procuradores = lidos.procuradores;
     return [
-      _CartaoCertificado(this),
+      _CartaoCertificado(this, info: lidos.proprio),
       for (final (i, p) in procuradores.indexed)
         _CartaoCertificado(
           this,
           tipo: _TipoCert.procurador,
           procurador: p,
           numero: i + 1,
+          info: lidos.info[p] ?? const {},
         ),
       _CartaoCertificado(
         this,
@@ -347,10 +395,25 @@ class ConfigState extends State<TelaConfig> {
 
   /// Remonta só os cartões de certificado (um procurador entrou ou saiu), sem tirar o usuário
   /// da aba em que está.
-  void recarregarCertificados() {
+  Future<void> recarregarCertificados() async {
     if (!_temPrestador || !mounted) return;
+    final leitura = ++_leituraCertificados;
+    final prestador = app.prestador;
+    _Certificados lidos;
+    try {
+      final v = _Leitura.certificadosDe(prestador);
+      lidos = v is Future<_Certificados> ? await v : v;
+    } catch (e) {
+      registrar('Falha ao reler os certificados: $e', nivel: 'error');
+      if (mounted) app.toast('Não foi possível atualizar os certificados: $e', erro: true);
+      return;
+    }
+    if (leitura != _leituraCertificados || !mounted || !_temPrestador ||
+        app.prestador != prestador || _montadaPara != prestador) {
+      return;
+    }
     final velhos = _certificados;
-    _certificados = _cartoesDeCertificado();
+    _certificados = _cartoesDeCertificado(lidos);
     _cartoes = [
       for (final c in _cartoes)
         if (!velhos.contains(c)) c,
@@ -369,11 +432,13 @@ class ConfigState extends State<TelaConfig> {
   /// Devolve true se havia alguma edição aberta.
   bool retravar() {
     var havia = false;
-    for (final trava in List.of(travas)) {
-      try {
-        havia = trava() || havia;
-      } catch (_) {
-        // cartão fora da página não pode travar a navegação
+    for (final cartao in List.of(_cartoes)) {
+      for (final trava in List.of(cartao.travas)) {
+        try {
+          havia = trava() || havia;
+        } catch (_) {
+          // cartão fora da página não pode travar a navegação
+        }
       }
     }
     return havia;
@@ -394,7 +459,7 @@ class ConfigState extends State<TelaConfig> {
       d2.atualizar();
     }
 
-    void feito() {
+    Future<void> feito() async {
       app.cofreApagando.remove(doc); // já saiu da lista de prestadores
       registrar(
         'Prestador DELETADO: ${formatarDocumento(doc)}',
@@ -402,14 +467,16 @@ class ConfigState extends State<TelaConfig> {
       );
       app.fecharEsta(d2); // os dois avisos (o de cima primeiro)
       app.fecharEsta(d1);
-      app.recarregarPrestadores();
+      app.toast('Prestador ${formatarDocumento(doc)} deletado.');
+      // Sem a lista nova, o seletor ainda teria o apagado: a troca espera por ela.
+      if (!await app.recarregarPrestadores() || !app.viva) return;
       final resto = app.ddPrestador.opcoes;
       final novo = resto.isEmpty ? '' : resto.first.chave;
       app.ddPrestador.por(novo);
-      app.trocarPrestador(novo);
+      await app.trocarPrestador(novo);
+      if (!mounted) return;
       _entrar();
       app.atualizar();
-      app.toast('Prestador ${formatarDocumento(doc)} deletado.');
     }
 
     void falhou(String msg) {
@@ -456,7 +523,7 @@ class ConfigState extends State<TelaConfig> {
           falhou('$e');
           return;
         }
-        feito();
+        await feito();
         // Depois, sem prender a tela: as DANFSe temporárias do Cofre saem, o arquivo do
         // banco de notas devolve o espaço das notas apagadas e a cópia de segurança é
         // refeita a partir dele.
@@ -607,6 +674,38 @@ class ConfigState extends State<TelaConfig> {
   // ---- desenho ----------------------------------------------------------------------------------- //
   @override
   Widget build(BuildContext context) {
+    final falha = _falhaMontagem;
+    if (!_montada && falha != null) {
+      return col(
+        [
+          Tx(
+            'Configurações',
+            tam: Letra.titulo,
+            peso: FontWeight.bold,
+            largura: TamanhosConfiguracoes.rotuloConfiguracoes.largura,
+            altura: TamanhosConfiguracoes.rotuloConfiguracoes.altura,
+            idLayout: 'TamanhosConfiguracoes.rotuloConfiguracoes',
+          ),
+          Tx(
+            'Não foi possível carregar as Configurações: $falha',
+            cor: Theme.of(context).colorScheme.error,
+            idLayout: 'Config.rotuloFalhaLeitura',
+          ),
+          Botao(
+            'Tentar de novo',
+            icone: Icons.refresh,
+            aoClicar: () {
+              setState(() => _falhaMontagem = null);
+              _entrar();
+            },
+            idLayout: 'Config.botaoTentarDeNovo',
+          ),
+        ],
+        espaco: 12,
+        cruzado: CrossAxisAlignment.start,
+        idLayout: 'Grupo.config.falhaLeitura',
+      );
+    }
     if (!_montada) return const SizedBox.expand();
     final tem = _temPrestador;
     // Cada aba é uma coluna rolável com os cartões correspondentes.
@@ -718,11 +817,154 @@ class ConfigState extends State<TelaConfig> {
 // ------------------------------------------------------------------------------------------- //
 /// Um cartão das Configurações: guarda os campos e o que eles têm AGORA (lidos uma vez, quando
 /// a tela é montada) e se redesenha sozinho.
+/// O que os cartões mostram ao abrir, lido antes de montá-los. No Modo Cliente cada leitura vai
+/// ao servidor, e todas correm juntas; no modo normal respondem na hora.
+class _Leitura {
+  Map<String, dynamic> prestadorForm = const {};
+  Map<String, String> tributos = const {};
+  List<String> tributosFaltando = const [];
+  _Certificados certificados = _Certificados.vazio;
+  Map<String, dynamic> email = const {};
+  _Numeracao numeracao = const _Numeracao(null, '', null);
+  late Map<String, dynamic> avisoLotes;
+  late Map<String, dynamic> cofreConfig;
+  late List<num> cofreIntervalos;
+  num? cofreUltima;
+  late Map<String, dynamic> protecao;
+  Map? backupAutomatico;
+  String? falhaBackupAutomatico;
+
+  /// No modo normal tudo responde na hora e a leitura sai pronta, no mesmo passo (a tela abre
+  /// no mesmo quadro, como antes). No Modo Cliente devolve um Future com as leituras do
+  /// servidor correndo juntas.
+  static FutureOr<_Leitura> ler(App app) {
+    final d = _Leitura();
+    final p = app.prestador;
+    final pendentes = <Future<void>>[];
+    // Valor pronto: guardado na hora. Future: entra em [pendentes]. Sem [aoFalhar], a falha
+    // derruba a leitura inteira (a tela mostra o erro e "Tentar de novo").
+    void parte<T>(
+      FutureOr<T> Function() ler,
+      void Function(T) guardar, [
+      void Function(Object)? aoFalhar,
+    ]) {
+      try {
+        final v = ler();
+        if (v is Future<T>) {
+          pendentes.add(
+            aoFalhar == null
+                ? v.then(guardar)
+                : v.then(guardar, onError: (Object e) => aoFalhar(e)),
+          );
+        } else {
+          guardar(v);
+        }
+      } catch (e, pilha) {
+        if (aoFalhar != null) {
+          aoFalhar(e);
+        } else {
+          pendentes.add(Future<void>.error(e, pilha));
+        }
+      }
+    }
+
+    if (p.isNotEmpty) {
+      final doPrestador = {'prestador': p};
+      parte(
+        () => agoraMapa('cadastro.get_prestador_form', doPrestador),
+        (v) => d.prestadorForm = v,
+      );
+      parte(
+        () => agoraPares('cadastro.read_tributos', doPrestador),
+        (pares) => d.tributos = {for (final (k, v) in pares) k: v},
+      );
+      parte(() => _CartaoTributos.faltando(p), (v) => d.tributosFaltando = v);
+      parte(() => certificadosDe(p), (v) => d.certificados = v);
+      parte(
+        () => agoraMapa('correio.get_settings', doPrestador),
+        (v) => d.email = v,
+      );
+      parte(
+        () => emSeguida(
+          _CartaoAmbiente.ambienteGravado(app, p),
+          (String? ambiente) => _Numeracao.ler(p, ambiente),
+        ),
+        (v) => d.numeracao = v,
+      );
+    }
+    parte(() => agoraMapa('lotes.config_aviso'), (v) => d.avisoLotes = v);
+    parte(() => agoraMapa('cofre.config'), (v) => d.cofreConfig = v);
+    parte(
+      () => agora<List>('cofre.intervalos'),
+      (v) => d.cofreIntervalos = v.cast<num>(),
+    );
+    // Só o servidor sabe da última rodada automática; sem ela, o texto fica sem a data.
+    if (Nucleo.modoCliente) {
+      parte(
+        () => agora<num>('cofre.ultima_automatica'),
+        (v) => d.cofreUltima = v,
+        (_) {},
+      );
+    }
+    parte(
+      () => agoraMapa('cofre.situacao_protecao'),
+      (v) => d.protecao = v,
+    );
+    // No Modo Cliente os bancos são do servidor: nada a ler aqui.
+    if (!Nucleo.modoCliente) {
+      parte(
+        () => agoraMapa('backup.automatico_situacao'),
+        (v) => d.backupAutomatico = v,
+        (e) => d.falhaBackupAutomatico = '$e',
+      );
+    }
+    if (pendentes.isEmpty) return d;
+    // Future.wait devolve o erro de verdade (o `.wait` de registros o embrulharia).
+    return Future.wait<void>(pendentes).then((_) => d);
+  }
+
+  /// Os dados do certificado próprio e os de cada procurador do prestador (na hora no modo
+  /// normal; no Modo Cliente, um Future com as leituras em paralelo).
+  static FutureOr<_Certificados> certificadosDe(String prestador) {
+    FutureOr<Map<String, dynamic>> info(String cert) =>
+        agoraMapa('cadastro.cert_info', {'prestador': prestador, 'cert': cert});
+    return emSeguida(
+      agoraJuntas([
+        info(prestador),
+        agora<List>('cadastro.list_procuradores', {'prestador': prestador}),
+      ]),
+      (List<Object?> lidos) {
+        final proprio = lidos[0] as Map<String, dynamic>;
+        final nomes = (lidos[1] as List).cast<String>();
+        return emSeguida(
+          agoraJuntas([for (final n in nomes) info(n)]),
+          (List<Object?> infos) => _Certificados(proprio, nomes, {
+            for (final (i, n) in nomes.indexed)
+              n: infos[i] as Map<String, dynamic>,
+          }),
+        );
+      },
+    );
+  }
+}
+
+class _Certificados {
+  const _Certificados(this.proprio, this.procuradores, this.info);
+  static const vazio = _Certificados({}, [], {});
+  final Map<String, dynamic> proprio;
+  final List<String> procuradores;
+  final Map<String, Map<String, dynamic>> info;
+}
+
 abstract class _Cartao extends ChangeNotifier {
   _Cartao(this.pai);
   final ConfigState pai;
   App get app => pai.app;
   bool _vivo = true;
+
+  /// "Travas" do cartão: cada uma re-trava uma edição descartando o que não foi salvo e
+  /// devolve true se havia edição aberta (ver [ConfigState.retravar]).
+  final List<bool Function()> travas = [];
 
   void redesenhar() {
     if (_vivo) notifyListeners();
@@ -904,7 +1146,7 @@ class _Edicao {
     this.rotuloEditar = 'Editar',
     this.focar,
   }) {
-    dono.pai.travas.add(retravarDescartando);
+    dono.travas.add(retravarDescartando);
   }
 
   final _Cartao dono;
@@ -999,10 +1241,7 @@ class _Edicao {
 // Prestador
 // ------------------------------------------------------------------------------------------- //
 class _CartaoPrestador extends _Cartao {
-  _CartaoPrestador(super.pai) {
-    final pf = jaMapa('cadastro.get_prestador_form', {
-      'prestador': app.prestador,
-    });
+  _CartaoPrestador(super.pai, Map<String, dynamic> pf) {
     String s(String k) => (pf[k] as String?) ?? '';
     // Tipo e documento são a IDENTIDADE do prestador (é com ela que o cadastro, o
     // certificado, a numeração e as notas estão guardados): ficam SEMPRE travados, mostrando
@@ -1083,14 +1322,22 @@ class _CartaoPrestador extends _Cartao {
     super.descartar();
   }
 
-  void _preencherDoCertificado() {
-    final sujeito =
-        ja<String?>('cadastro.cert_subject', {
-          'prestador': app.prestador,
-          'cert':
-              app.prestador, // o certificado PRÓPRIO, nunca o de um procurador
-        }) ??
-        '';
+  Future<void> _preencherDoCertificado() async {
+    final prestador = app.prestador;
+    String sujeito;
+    try {
+      sujeito =
+          await agora<String?>('cadastro.cert_subject', {
+            'prestador': prestador,
+            'cert': prestador, // o certificado PRÓPRIO, nunca o de um procurador
+          }) ??
+          '';
+    } catch (e) {
+      app.toast('Não foi possível ler o certificado: $e', erro: true);
+      return;
+    }
+    // a edição fechou ou o prestador mudou enquanto a leitura andava
+    if (!_vivo || _edicao.travado || app.prestador != prestador) return;
     if (sujeito.isEmpty) {
       app.toast(
         'Não foi possível ler o certificado (configure-o abaixo).',
@@ -1172,30 +1419,34 @@ class _CartaoPrestador extends _Cartao {
     });
   }
 
-  bool _salvar() {
+  Future<bool> _salvar() async {
     final novo = _formAtual();
+    final prestador = app.prestador;
     try {
-      final erros = ja<List>('cadastro.prestador_validate', {
-        'form': novo,
-      }).cast<String>();
+      // A conferência é local (responde na hora; no navegador, pelo servidor); a gravação vai
+      // ao servidor no Modo Cliente.
+      final conferido = agora<List>('cadastro.prestador_validate', {'form': novo});
+      final erros = (conferido is Future<List> ? await conferido : conferido)
+          .cast<String>();
       if (erros.isNotEmpty) {
         app.toast('Corrija: ${erros.join('; ')}', erro: true);
         return false;
       }
-      ja<Object?>('cadastro.save_prestador_form', {
-        'prestador': app.prestador,
+      await agora<Object?>('cadastro.save_prestador_form', {
+        'prestador': prestador,
         'form': novo,
       });
     } catch (e) {
       app.toast('$e', erro: true);
       return false;
     }
-    registrar('Dados do prestador salvos (prestador=${app.prestador})');
+    registrar('Dados do prestador salvos (prestador=$prestador)');
     app.toast('Dados do prestador salvos.');
     // o nome de exibição pode ter mudado: a lista de prestadores é refeita
-    app.recarregarPrestadores();
-    app.ddPrestador.por(app.prestador);
-    app.ddPrestador.avisar();
+    if (await app.recarregarPrestadores() && app.prestador == prestador) {
+      app.ddPrestador.por(prestador);
+      app.ddPrestador.avisar();
+    }
     app.atualizar();
     return true;
   }
@@ -1389,13 +1640,11 @@ class _CartaoPrestador extends _Cartao {
 /// o cadastro de cada serviço (e a tela Emitir) pode usar outro percentual só naquele
 /// serviço. Um prestador novo nasce com eles em branco.
 class _CartaoTributos extends _Cartao {
-  _CartaoTributos(super.pai) {
-    final trib = {
-      for (final (k, v) in jaPares('cadastro.read_tributos', {
-        'prestador': app.prestador,
-      }))
-        k: v,
-    };
+  _CartaoTributos(
+    super.pai,
+    Map<String, String> trib,
+    List<String> falta,
+  ) {
     for (final (chave, _) in _tributosPrestador) {
       _campos[chave] = TextEditingController(
         text: pctVirgula(trib[chave] ?? ''),
@@ -1410,7 +1659,7 @@ class _CartaoTributos extends _Cartao {
       valores: [for (final c in _campos.values) _texto(c)],
       focar: _foco,
     );
-    _situacao();
+    _situacao(falta);
   }
 
   final Map<String, TextEditingController> _campos = {};
@@ -1427,10 +1676,13 @@ class _CartaoTributos extends _Cartao {
     super.descartar();
   }
 
-  void _situacao() {
-    final falta = ja<List>('cadastro.tributos_faltando', {
-      'prestador': app.prestador,
-    }).cast<String>();
+  /// Os tributos do prestador ainda em branco.
+  static FutureOr<List<String>> faltando(String prestador) => emSeguida(
+    agora<List>('cadastro.tributos_faltando', {'prestador': prestador}),
+    (List l) => l.cast<String>(),
+  );
+
+  void _situacao(List<String> falta) {
     _aviso = falta.isEmpty
         ? ''
         : 'Falta preencher: ${falta.join(', ')}. Sem eles, a emissão só '
@@ -1438,12 +1690,13 @@ class _CartaoTributos extends _Cartao {
               'não se aplica, preencha 0.';
   }
 
-  bool _salvar() {
+  Future<bool> _salvar() async {
+    final prestador = app.prestador;
     Map<String, String> novo;
     try {
       novo = {
-        for (final (k, v) in jaPares('cadastro.save_tributos', {
-          'prestador': app.prestador,
+        for (final (k, v) in await agoraPares('cadastro.save_tributos', {
+          'prestador': prestador,
           'valores': {for (final e in _campos.entries) e.key: e.value.text},
         }))
           k: v,
@@ -1464,14 +1717,22 @@ class _CartaoTributos extends _Cartao {
       app.toast('Não foi possível salvar os tributos: $e', erro: true);
       return false;
     }
+    registrar(
+      'Tributos do prestador salvos (prestador=$prestador): ${_repr(novo)}',
+    );
+    List<String>? falta;
+    try {
+      falta = await faltando(prestador);
+    } catch (e) {
+      // Salvos estão; só o aviso de campos em branco fica o de antes.
+      registrar('Falha ao conferir os tributos em branco: $e', nivel: 'warning');
+    }
+    if (!_vivo) return true;
     for (final e in _campos.entries) {
       e.value.text = pctVirgula(novo[e.key] ?? '');
     }
-    _situacao();
+    if (falta != null) _situacao(falta);
     redesenhar();
-    registrar(
-      'Tributos do prestador salvos (prestador=${app.prestador}): ${_repr(novo)}',
-    );
     app.toast('Tributos do prestador salvos.');
     // O serviço que estiver aberto na Emitir mostra os percentuais HERDADOS de quando foi
     // carregado: recarrega (sem perder a descrição e o valor já digitados lá).
@@ -1558,13 +1819,9 @@ class _CartaoCertificado extends _Cartao {
     this.tipo = _TipoCert.proprio,
     this.procurador = '',
     this.numero = 0,
+    Map<String, dynamic> info = const {},
   }) {
-    _info = tipo == _TipoCert.novoProcurador
-        ? const <String, dynamic>{}
-        : jaMapa('cadastro.cert_info', {
-            'prestador': app.prestador,
-            'cert': tipo == _TipoCert.proprio ? app.prestador : procurador,
-          });
+    _info = tipo == _TipoCert.novoProcurador ? const <String, dynamic>{} : info;
     _certNome = (_info['cert_name'] as String?) ?? '';
     _edicao = _Edicao(
       this,
@@ -1689,8 +1946,8 @@ class _CartaoCertificado extends _Cartao {
     final nome = salvo;
     if (nome == null) return false;
     if (!app.viva || app.prestador != prestador) return true;
-    app.certificadosMudaram();
-    if (!_vivo) return true;
+    await app.certificadosMudaram();
+    if (!_vivo || app.prestador != prestador) return true;
     pai.certCaminhos.remove(_chave);
     _senha.text = '';
     registrar(
@@ -1720,26 +1977,33 @@ class _CartaoCertificado extends _Cartao {
     final vermelho = Colors.red.shade700;
     final proprio = tipo == _TipoCert.proprio;
 
-    void excluir() {
+    var excluindo = false;
+    Future<void> excluir() async {
+      if (excluindo) return;
+      excluindo = true;
+      final prestador = app.prestador;
       try {
-        ja<Object?>('cadastro.delete_certificate', {
-          'prestador': app.prestador,
+        await agora<Object?>('cadastro.delete_certificate', {
+          'prestador': prestador,
           'cert': _certNome,
         });
       } catch (e) {
         app.toast('$e', erro: true);
         return;
+      } finally {
+        excluindo = false;
       }
       app.fecharEsta(d);
       registrar(
-        'Certificado EXCLUÍDO do prestador=${app.prestador}: $_certNome',
+        'Certificado EXCLUÍDO do prestador=$prestador: $_certNome',
         nivel: 'warning',
       );
-      app.certificadosMudaram();
-      pai.certCaminhos.remove(_chave);
-      pai.recarregarCertificados();
-      app.atualizar();
       app.toast('Certificado excluído.');
+      if (!app.viva || app.prestador != prestador) return;
+      await app.certificadosMudaram();
+      pai.certCaminhos.remove(_chave);
+      await pai.recarregarCertificados();
+      app.atualizar();
     }
 
     d = Dialogo(
@@ -2021,9 +2285,8 @@ class _CartaoCertificado extends _Cartao {
 // E-mail
 // ------------------------------------------------------------------------------------------- //
 class _CartaoEmail extends _Cartao {
-  _CartaoEmail(super.pai) {
-    final cfg = jaMapa('correio.get_settings', {'prestador': app.prestador});
-    final padroes = jaMapa('correio.padroes');
+  _CartaoEmail(super.pai, Map<String, dynamic> cfg) {
+    final padroes = jaMapa('correio.padroes'); // local: responde na hora
     String s(String k) => (cfg[k] as String?) ?? '';
     String ou(String v, String padrao) => v.isEmpty ? padrao : v;
     _assuntoPadrao = padroes['assunto'] as String;
@@ -2195,12 +2458,13 @@ class _CartaoEmail extends _Cartao {
     return s.isEmpty ? null : s;
   }
 
-  bool _salvar() {
+  Future<bool> _salvar() async {
     final settings = _daTela();
     final senha = _senhaDigitada;
+    final prestador = app.prestador;
     try {
-      ja<Object?>('correio.save_settings', {
-        'prestador': app.prestador,
+      await agora<Object?>('correio.save_settings', {
+        'prestador': prestador,
         'settings': settings,
         'senha': senha,
       });
@@ -2208,20 +2472,22 @@ class _CartaoEmail extends _Cartao {
       app.toast('$e', erro: true);
       return false;
     }
-    _senhaConfigurada = _senhaConfigurada || senha != null;
-    _senha.text = '';
-    _dicaSenha = 'Senha já configurada; deixe em branco para manter';
     // Invalida o que a Consulta guarda (ícone/menu de e-mail por linha) e refaz a página
     // aberta para refletir a mudança na hora.
-    app.emailCfg = null;
+    esquecerConfigEmail(app);
     if (app.prestador.isNotEmpty) app.recarregarConsulta?.call();
     registrar(
-      'Configuração de e-mail salva (prestador=${app.prestador} '
+      'Configuração de e-mail salva (prestador=$prestador '
       'ativo=${_repr(settings['ativo'])} [${settings['ativo_ambientes']}] '
       'auto=${_repr(settings['auto_enviar'])} [${settings['auto_ambientes']}])',
     );
     app.toast('Configurações de e-mail salvas.');
     app.atualizar();
+    if (_vivo) {
+      _senhaConfigurada = _senhaConfigurada || senha != null;
+      _senha.text = '';
+      _dicaSenha = 'Senha já configurada; deixe em branco para manter';
+    }
     return true;
   }
 
@@ -2311,10 +2577,9 @@ class _CartaoEmail extends _Cartao {
             },
           ),
           escopo(_ddAtivoAmb),
-          const Ct(largura: 18),
+          // Cada caixa ocupa a linha inteira e começa a sua: rente, como a de cima.
           Marcar(
             idLayout: 'Checkbox.config.2',
-            rente: false, // vem depois do seletor de ambiente
             valor: _auto,
             rotulo: 'Enviar automaticamente após emitir',
             desabilitado: t,
@@ -2484,12 +2749,34 @@ class _CartaoEmail extends _Cartao {
 // ------------------------------------------------------------------------------------------- //
 // Ambiente e numeração
 // ------------------------------------------------------------------------------------------- //
+/// Série e próximo número de DPS de um ambiente do prestador.
+class _Numeracao {
+  const _Numeracao(this.ambiente, this.serie, this.proximo);
+  final String? ambiente;
+  final String serie;
+  final int? proximo;
+
+  /// Na hora no modo normal; no Modo Cliente, um Future com as duas leituras em paralelo.
+  static FutureOr<_Numeracao> ler(String prestador, String? ambiente) {
+    if (prestador.isEmpty) return _Numeracao(ambiente, '', null);
+    final args = {'prestador': prestador, 'ambiente': ambiente};
+    return emSeguida(
+      agoraJuntas([
+        agora<String>('cadastro.get_serie', args),
+        agora<int>('cadastro.get_proximo_dps', args),
+      ]),
+      (List<Object?> lidos) =>
+          _Numeracao(ambiente, lidos[0] as String, lidos[1] as int),
+    );
+  }
+}
+
 class _CartaoAmbiente extends _Cartao {
-  _CartaoAmbiente(super.pai) {
-    final atual = _gravado();
-    _amb = Suspensa(opcoes: _opcoesAmbiente)..por(atual);
-    _carregar(atual);
-    pai.travas.add(_desistir);
+  _CartaoAmbiente(super.pai, _Numeracao lida) {
+    _ambienteGravado = lida.ambiente;
+    _amb = Suspensa(opcoes: _opcoesAmbiente)..por(lida.ambiente);
+    _mostrar(lida);
+    travas.add(_desistir);
   }
 
   late final Suspensa _amb;
@@ -2497,6 +2784,13 @@ class _CartaoAmbiente extends _Cartao {
   final _focoSerie = FocusNode();
   final _prox = TextEditingController();
   int? _proximoVisto;
+
+  /// O ambiente gravado quando o cartão foi lido ou salvo pela última vez.
+  String? _ambienteGravado;
+
+  /// Cada leitura de série/numeração ganha um número: só a mais nova vale.
+  int _leitura = 0;
+  bool _salvando = false;
 
   // Os campos começam TRAVADOS; o botão Editar (senha nível 3) libera a edição.
   bool _travado = true;
@@ -2512,29 +2806,36 @@ class _CartaoAmbiente extends _Cartao {
 
   /// O ambiente em que esta tela está. No modo cliente, o deste computador (ou o fixado pelo
   /// servidor); no normal, o gravado no prestador.
-  String? _gravado() => app.prestador.isEmpty
+  static FutureOr<String?> ambienteGravado(App app, String prestador) =>
+      prestador.isEmpty
       ? null
       : Nucleo.modoCliente
       ? app.ambiente
-      : ja<String>('cadastro.get_ambiente', {'prestador': app.prestador});
+      : agora<String>('cadastro.get_ambiente', {'prestador': prestador});
+
+  void _mostrar(_Numeracao n) {
+    _serie.text = n.serie;
+    _proximoVisto = n.proximo;
+    _prox.text = n.proximo == null ? '' : '${n.proximo}';
+  }
 
   /// Puxa a série/numeração do ambiente selecionado (antes de salvar).
-  void _carregar(String? ambiente) {
-    if (app.prestador.isEmpty) {
-      _serie.text = '';
-      _prox.text = '';
-      _proximoVisto = null;
+  Future<void> _carregar(String? ambiente) async {
+    final leitura = ++_leitura;
+    final prestador = app.prestador;
+    _Numeracao lida;
+    try {
+      final v = _Numeracao.ler(prestador, ambiente);
+      lida = v is Future<_Numeracao> ? await v : v;
+    } catch (e) {
+      if (_vivo && leitura == _leitura) {
+        app.toast('Não foi possível ler a série e a numeração: $e', erro: true);
+      }
       return;
     }
-    _serie.text = ja<String>('cadastro.get_serie', {
-      'prestador': app.prestador,
-      'ambiente': ambiente,
-    });
-    _proximoVisto = ja<int>('cadastro.get_proximo_dps', {
-      'prestador': app.prestador,
-      'ambiente': ambiente,
-    });
-    _prox.text = '$_proximoVisto';
+    if (!_vivo || leitura != _leitura || app.prestador != prestador) return;
+    _mostrar(lida);
+    redesenhar();
   }
 
   void _destravar() {
@@ -2546,47 +2847,63 @@ class _CartaoAmbiente extends _Cartao {
     redesenhar(); // o foco fica onde estava (ver _Edicao.focar)
   }
 
-  void _salvar() {
-    if (app.prestador.isEmpty) return;
+  Future<void> _salvar() async {
+    if (app.prestador.isEmpty || _salvando) return;
+    final prestador = app.prestador;
     final ambiente = _amb.valor ?? ambProducao;
+    final serie = _serie.text;
+    // O número é conferido ANTES de gravar a série: com ele inválido, a série já teria
+    // sido salva quando o erro aparecesse (salvamento pela metade).
+    final digitos = soDigitos(_prox.text);
+    final prox = digitos.isEmpty ? BigInt.zero : BigInt.parse(digitos);
+    if (prox < BigInt.one || !prox.isValidInt) {
+      app.toast('Informe um próximo número de DPS válido.', erro: true);
+      return;
+    }
+    _salvando = true;
+    redesenhar();
     try {
-      // O número é conferido ANTES de gravar a série: com ele inválido, a série já teria
-      // sido salva quando o erro aparecesse (salvamento pela metade).
-      final digitos = soDigitos(_prox.text);
-      final prox = digitos.isEmpty ? BigInt.zero : BigInt.parse(digitos);
-      if (prox < BigInt.one || !prox.isValidInt) {
-        app.toast('Informe um próximo número de DPS válido.', erro: true);
-        return;
-      }
-      ja<Object?>('cadastro.salvar_numeracao', {
-        'prestador': app.prestador,
+      await agora<Object?>('cadastro.salvar_numeracao', {
+        'prestador': prestador,
         'ambiente': ambiente,
-        'serie': _serie.text,
+        'serie': serie,
         'proximo': prox.toInt(),
         'proximo_visto': _proximoVisto,
       });
     } catch (e) {
       app.toast('$e', erro: true);
       return;
+    } finally {
+      _salvando = false;
+      redesenhar();
     }
-    _proximoVisto = int.parse(soDigitos(_prox.text));
+    registrar(
+      'Ambiente/numeração salvos (prestador=$prestador ambiente=$ambiente '
+      'série=$serie próx=$prox)',
+    );
+    if (!_vivo || app.prestador != prestador) return;
+    _proximoVisto = prox.toInt();
+    _ambienteGravado = ambiente;
     if (Nucleo.modoCliente) {
       // O ambiente vale só para este computador; série e número ficam no servidor.
       try {
-        Preferencias.gravarJa('ambiente.${app.prestador}', ambiente);
+        Preferencias.gravarJa('ambiente.$prestador', ambiente);
       } catch (e) {
         app.toast('Não foi possível guardar o ambiente neste computador: $e', erro: true);
       }
       app.ambiente = ambiente;
     } else {
-      app.ambiente = ja<String>('cadastro.get_ambiente', {
-        'prestador': app.prestador,
-      });
+      app.ambiente = ambiente;
+      try {
+        app.ambiente = await agora<String>('cadastro.get_ambiente', {
+          'prestador': prestador,
+        });
+      } catch (e) {
+        registrar('Falha ao reler o ambiente gravado: $e', nivel: 'warning');
+      }
+      if (!_vivo || app.prestador != prestador) return;
+      _ambienteGravado = app.ambiente;
     }
-    registrar(
-      'Ambiente/numeração salvos (prestador=${app.prestador} ambiente=$ambiente '
-      'série=${_serie.text} próx=${_prox.text})',
-    );
     app.toast('Ambiente (${ambRotulos[ambiente]}), série e numeração salvos.');
     _travado = true; // volta a travar após salvar
     redesenhar();
@@ -2694,8 +3011,7 @@ class _CartaoAmbiente extends _Cartao {
                 : 'Numeração ajustada. Próxima DPS: ${feito['proximo_depois']}.',
           );
           if (_vivo && _travado && prestador == app.prestador) {
-            _carregar(_amb.valor ?? ambProducao);
-            redesenhar();
+            await _carregar(_amb.valor ?? ambProducao);
           }
         } catch (e) {
           app.toastFim(h, '$e', erro: true);
@@ -2771,10 +3087,10 @@ class _CartaoAmbiente extends _Cartao {
   /// gravado e travam. True se havia edição aberta.
   bool _desistir() {
     if (_travado) return false;
-    final gravado = _gravado();
+    final gravado = _ambienteGravado;
     _amb.por(gravado);
     _amb.avisar();
-    _carregar(gravado);
+    unawaited(_carregar(gravado));
     _travado = true;
     redesenhar();
     return true;
@@ -2783,6 +3099,7 @@ class _CartaoAmbiente extends _Cartao {
   @override
   Widget construir(BuildContext context) {
     final t = _travado;
+    final bloqueado = t || _salvando;
     final fixo = app.ambienteFixo;
     return _moldura([
       _tituloCartao('Ambiente e numeração'),
@@ -2804,9 +3121,9 @@ class _CartaoAmbiente extends _Cartao {
             estado: _amb,
             rotulo: 'Ambiente',
             largura: TamanhosConfiguracoes.campoAmbiente2.largura!,
-            desabilitado: t,
+            desabilitado: bloqueado,
             aoSelecionar: (v) {
-              _carregar(v ?? ambProducao);
+              unawaited(_carregar(v ?? ambProducao));
               redesenhar();
             },
             altura: TamanhosConfiguracoes.campoAmbiente2.altura,
@@ -2817,7 +3134,7 @@ class _CartaoAmbiente extends _Cartao {
             foco: _focoSerie,
             rotulo: 'Série',
             largura: TamanhosConfiguracoes.campoSerie.largura,
-            desabilitado: t,
+            desabilitado: bloqueado,
             altura: TamanhosConfiguracoes.campoSerie.altura,
             idLayout: 'TamanhosConfiguracoes.campoSerie',
           ),
@@ -2825,7 +3142,7 @@ class _CartaoAmbiente extends _Cartao {
             controle: _prox,
             rotulo: 'Próximo nº DPS',
             largura: TamanhosConfiguracoes.campoProximoNoDPS.largura,
-            desabilitado: t,
+            desabilitado: bloqueado,
             altura: TamanhosConfiguracoes.campoProximoNoDPS.altura,
             idLayout: 'TamanhosConfiguracoes.campoProximoNoDPS',
           ),
@@ -2862,6 +3179,7 @@ class _CartaoAmbiente extends _Cartao {
           Botao(
             'Salvar ambiente e numeração',
             icone: Icons.save,
+            desabilitado: _salvando,
             aoClicar: _salvar,
             largura:
                 TamanhosConfiguracoes.botaoSalvarAmbienteENumeracao.largura,
@@ -2890,8 +3208,7 @@ class _CartaoAmbiente extends _Cartao {
 // ------------------------------------------------------------------------------------------- //
 // Geral › Emissão
 class _CartaoEmissao extends _Cartao {
-  _CartaoEmissao(super.pai) {
-    final cfg = jaMapa('lotes.config_aviso');
+  _CartaoEmissao(super.pai, Map<String, dynamic> cfg) {
     _ativo = cfg['ativo'] as bool;
     _quantidade = cfg['quantidade'] as int;
     _unidade = cfg['unidade'] as String;
@@ -2906,9 +3223,9 @@ class _CartaoEmissao extends _Cartao {
         _Valor(() => _quantidade, (v) => _quantidade = v as int),
         _Valor(() => _unidade, (v) => _unidade = v as String),
       ],
-      salvar: () {
+      salvar: () async {
         try {
-          ja<Object?>('lotes.salvar_aviso', {
+          await agora<Object?>('lotes.salvar_aviso', {
             'config': {
               'ativo': _ativo,
               'periodo': _ultimoPeriodo,
@@ -3057,8 +3374,13 @@ class _CartaoEmissao extends _Cartao {
 // Geral › Cofre: sincronização
 // ------------------------------------------------------------------------------------------- //
 class _CartaoSincronizacao extends _Cartao {
-  _CartaoSincronizacao(super.pai) {
-    final cfg = jaMapa('cofre.config');
+  _CartaoSincronizacao(
+    super.pai,
+    Map<String, dynamic> cfg,
+    List<num> intervalos,
+    this._ultima,
+  ) {
+    _lida = cfg;
     _ddAmb = Suspensa(
       opcoes: const [
         Opcao('atual', 'Somente o ambiente em uso'),
@@ -3068,7 +3390,7 @@ class _CartaoSincronizacao extends _Cartao {
     _auto = cfg['automatica'] == true;
     _ddInt = Suspensa(
       opcoes: [
-        for (final m in ja<List>('cofre.intervalos').cast<num>())
+        for (final m in intervalos)
           Opcao('${m.toInt()}', intervaloTexto(m.toInt())),
       ],
     )..por('${cfg['intervalo']}');
@@ -3091,6 +3413,12 @@ class _CartaoSincronizacao extends _Cartao {
   late bool _auto;
   String _texto = '';
 
+  /// A configuração lida ao abrir (vale enquanto o programa não tem a sua cópia em autoCfg).
+  late Map<String, dynamic> _lida;
+
+  /// Última rodada automática feita pelo servidor (Modo Cliente), em segundos; null sem leitura.
+  final num? _ultima;
+
   @override
   void descartar() {
     _ddAmb.dispose();
@@ -3099,7 +3427,7 @@ class _CartaoSincronizacao extends _Cartao {
   }
 
   void _situacao() {
-    final atual = app.autoCfg.isNotEmpty ? app.autoCfg : jaMapa('cofre.config');
+    final atual = app.autoCfg.isNotEmpty ? app.autoCfg : _lida;
     final est = app.autoEstado;
     if (atual['automatica'] != true) {
       _texto = 'Sincronização automática desligada.';
@@ -3110,16 +3438,14 @@ class _CartaoSincronizacao extends _Cartao {
       final partes = [
         'Automática ligada, a cada ${intervaloTexto((atual['intervalo'] as num).toInt())}, feita pelo servidor.',
       ];
-      try {
-        final ultima = ja<num>('cofre.ultima_automatica').toDouble();
-        if (ultima > 0) {
-          final quando = DateTime.fromMillisecondsSinceEpoch((ultima * 1000).toInt());
-          String z(int x) => x.toString().padLeft(2, '0');
-          partes.add(
-            'Última rodada: ${z(quando.day)}/${z(quando.month)} às ${z(quando.hour)}:${z(quando.minute)}.',
-          );
-        }
-      } catch (_) {}
+      final ultima = _ultima?.toDouble() ?? 0;
+      if (ultima > 0) {
+        final quando = DateTime.fromMillisecondsSinceEpoch((ultima * 1000).toInt());
+        String z(int x) => x.toString().padLeft(2, '0');
+        partes.add(
+          'Última rodada: ${z(quando.day)}/${z(quando.month)} às ${z(quando.hour)}:${z(quando.minute)}.',
+        );
+      }
       _texto = partes.join(' ');
       return;
     }
@@ -3139,10 +3465,10 @@ class _CartaoSincronizacao extends _Cartao {
     _texto = partes.join(' ');
   }
 
-  bool _salvar() {
+  Future<bool> _salvar() async {
     Map<String, dynamic> novo;
     try {
-      novo = jaMapa('cofre.salvar_config', {
+      novo = await agoraMapa('cofre.salvar_config', {
         'cfg': {
           'ambientes': _ddAmb.valor ?? 'atual',
           'automatica': _auto,
@@ -3261,15 +3587,14 @@ class _CartaoSincronizacao extends _Cartao {
 // Geral › Backup: proteção do banco de notas
 // ------------------------------------------------------------------------------------------- //
 class _CartaoProtecao extends _Cartao {
-  _CartaoProtecao(super.pai) {
-    _situacao();
+  _CartaoProtecao(super.pai, Map<String, dynamic> sp) {
+    _situacao(sp);
   }
 
   String _texto = '';
   bool _ocupado = false;
 
-  void _situacao() {
-    final sp = jaMapa('cofre.situacao_protecao');
+  void _situacao(Map<String, dynamic> sp) {
     final banco = (sp['banco_mb'] as num?) ?? 0;
     if (banco == 0) {
       _texto =
@@ -3323,7 +3648,13 @@ class _CartaoProtecao extends _Cartao {
         );
       }
       _ocupado = false;
-      if (_vivo) _situacao();
+      if (_vivo) {
+        try {
+          _situacao(await agoraMapa('cofre.situacao_protecao'));
+        } catch (e) {
+          registrar('Falha ao reler a situação do banco de notas: $e', nivel: 'warning');
+        }
+      }
       redesenhar();
     });
   }
@@ -3507,6 +3838,7 @@ class _Seletor {
     final esquema = Theme.of(context).colorScheme;
 
     Widget barra(
+      String rotulo,
       double valor,
       double maximo,
       ValueChanged<double> aoMudar, {
@@ -3527,8 +3859,17 @@ class _Seletor {
               _arrastou();
             },
       onChangeStart: t ? null : (_) {},
-      // soltou: o tema acompanha
-      onChangeEnd: t ? null : (_) => dono.aplicarTema(),
+      // soltou: o tema acompanha. O Slider é do Material: sem a linha, a trilha só via
+      // "clique em área sem texto".
+      onChangeEnd: t
+          ? null
+          : (v) {
+              final texto = rotulo == 'Matiz'
+                  ? '${v.round()}°'
+                  : '${v.toStringAsFixed(1).replaceAll('.', ',')}%';
+              Trilha.acao(context, 'ajustou "$rotulo" de "$titulo" para $texto');
+              dono.aplicarTema();
+            },
     );
 
     Widget linha(String rotulo, Widget controle, String valor) => lin(
@@ -3620,19 +3961,25 @@ class _Seletor {
                     bottom: 0,
                     child: Ct(alinhar: Alignment.center, child: barraMatiz),
                   ),
-                  barra(matiz, 360, (v) => matiz = v, transparente: true),
+                  barra(
+                    'Matiz',
+                    matiz,
+                    360,
+                    (v) => matiz = v,
+                    transparente: true,
+                  ),
                 ],
               ),
               tMatiz,
             ),
             linha(
               'Intensidade',
-              barra(intensidade, 100, (v) => intensidade = v),
+              barra('Intensidade', intensidade, 100, (v) => intensidade = v),
               tInt,
             ),
             linha(
               'Claridade',
-              barra(claridade, 100, (v) => claridade = v),
+              barra('Claridade', claridade, 100, (v) => claridade = v),
               tCla,
             ),
             CampoTexto(
@@ -3682,7 +4029,7 @@ class _CartaoPersonalizacao extends _Cartao {
       'Cartões e janelas',
       'Painéis como este; janelas e menus saem um tom abaixo.',
     );
-    pai.travas.add(_descartar); // sair da aba/tela sem salvar descarta
+    travas.add(_descartar); // sair da aba/tela sem salvar descarta
   }
 
   late final Map<String, String> salvo;
@@ -3993,20 +4340,29 @@ class _CartaoPersonalizacao extends _Cartao {
 // ------------------------------------------------------------------------------------------- //
 class _CartaoBanco extends _Cartao {
   _CartaoBanco(super.pai) {
+    // No modo cliente (e no navegador), os bancos estão no servidor: a pasta deste computador
+    // não diz nada, e nem é lida.
+    if (Nucleo.modoCliente) {
+      _pasta = 'Os bancos ficam no servidor.';
+      return;
+    }
     final raiz = ja<String>('nucleo.raiz').replaceAll('/', r'\');
-    // No modo cliente, os bancos estão no servidor: a pasta deste computador não diz nada.
-    _pasta = Nucleo.modoCliente
-        ? 'Os bancos ficam no servidor.'
-        : '${raiz.endsWith(r'\') ? raiz.substring(0, raiz.length - 1) : raiz}\\database';
+    _pasta =
+        '${raiz.endsWith(r'\') ? raiz.substring(0, raiz.length - 1) : raiz}\\database';
   }
 
   late final String _pasta;
   static const _rotulo = {'dados': 'dados', 'notas': 'notas'};
 
   // ---- fazer backup -------------------------------------------------------------------------- //
-  void _abrirBackup() {
+  Future<void> _abrirBackup() async {
     if (app.backupEmAndamento) return;
-    final tam = jaMapa('backup.tamanhos');
+    final lido = await app.lerParaAbrir(
+      'o backup',
+      () => agoraMapa('backup.tamanhos'),
+    );
+    if (lido == null || !_vivo || app.backupEmAndamento) return;
+    final tam = lido.$1;
     final dados = (tam['dados'] as num?) ?? 0;
     final notas = (tam['notas'] as num?) ?? 0;
     final soDados = Opcao('dados', 'Só os dados (${_mb(dados)})');
@@ -4085,9 +4441,10 @@ class _CartaoBanco extends _Cartao {
   Future<void> _salvarBackup(List<String> partes) async {
     String? destino;
     try {
+      final nome = await agora<String>('backup.nome_sugerido', {'partes': partes});
       destino = await salvarArquivo(
         titulo: 'Salvar backup (.zip)',
-        nome: ja<String>('backup.nome_sugerido', {'partes': partes}),
+        nome: nome,
         extensoes: const ['zip'],
       );
     } catch (e) {
@@ -4469,8 +4826,14 @@ class _CartaoBanco extends _Cartao {
   // ---- nova senha mestra ----------------------------------------------------------------------- //
   /// Gera uma senha mestra NOVA. Ela é mostrada ANTES de valer e só é aplicada no "Anotei":
   /// se o programa fechar antes, a antiga continua abrindo o banco.
-  void _novaSenhaMestra() {
-    final nova = ja<String>('chaves.nova_senha_mestra');
+  Future<void> _novaSenhaMestra() async {
+    // A senha nova não vai para o log nem para o aviso de erro.
+    final lida = await app.lerParaAbrir(
+      'a troca da senha mestra',
+      () => agora<String>('chaves.nova_senha_mestra'),
+    );
+    if (lida == null) return;
+    final nova = lida.$1;
     late final Dialogo d;
     late final TextEditingController campo;
 
@@ -4491,10 +4854,10 @@ class _CartaoBanco extends _Cartao {
       );
     }
 
-    void aplicar() {
+    Future<void> aplicar() async {
       app.fecharDialogo();
       try {
-        ja<Object?>('chaves.trocar_senha_mestra', {'nova': nova});
+        await agora<Object?>('chaves.trocar_senha_mestra', {'nova': nova});
       } catch (e) {
         registrar('Erro ao trocar a senha mestra: $e', nivel: 'error');
         app.toast('A senha mestra NÃO foi trocada: $e', erro: true);
@@ -4661,7 +5024,7 @@ class _CartaoBanco extends _Cartao {
 // Geral › Backup: backup automático agendado
 // ------------------------------------------------------------------------------------------- //
 class _CartaoBackupAutomatico extends _Cartao {
-  _CartaoBackupAutomatico(super.pai) {
+  _CartaoBackupAutomatico(super.pai, Map? situacao, String? falha) {
     _ddIntervalo = Suspensa(
       opcoes: const [
         Opcao('6', 'A cada 6 horas'),
@@ -4716,13 +5079,10 @@ class _CartaoBackupAutomatico extends _Cartao {
         _Valor(() => _pasta, (v) => _pasta = v as String),
       ],
     );
-    // No Modo Cliente os bancos são do servidor: nada a ler aqui.
+    // No Modo Cliente os bancos são do servidor: nada a ler aqui (ver _Leitura.ler).
     if (!Nucleo.modoCliente) {
-      try {
-        _aplicar(jaMapa('backup.automatico_situacao'));
-      } catch (e) {
-        _falhaLeitura = '$e';
-      }
+      if (situacao != null) _aplicar(situacao);
+      _falhaLeitura = falha;
       app.tiqueBackupAutomatico.addListener(_backupMudou);
     }
   }
@@ -4812,7 +5172,7 @@ class _CartaoBackupAutomatico extends _Cartao {
     return d.length <= 2 ? d : '${d.substring(0, 2)}:${d.substring(2)}';
   }
 
-  bool _salvar() {
+  Future<bool> _salvar() async {
     final partes = switch (_ddPartes.valor) {
       'dados' => ['dados'],
       'notas' => ['notas'],
@@ -4822,24 +5182,28 @@ class _CartaoBackupAutomatico extends _Cartao {
       app.toast('Digite o horário do backup (ex.: 12:30).', erro: true);
       return false;
     }
+    Map<String, dynamic> salvo;
     try {
-      _aplicar(
-        jaMapa('backup.automatico_salvar', {
-          'config': {
-            'ativo': _ativo,
-            'intervalo_horas': int.tryParse(_ddIntervalo.valor ?? '') ?? 24,
-            'pasta': _pasta,
-            'partes': partes,
-            'manter': int.tryParse(_ddManter.valor ?? '') ?? 10,
-            'horario': _horarioFixo ? _hora.text.trim() : '',
-            'dia_semana': int.tryParse(_ddDia.valor ?? '') ?? 1,
-          },
-        }),
-      );
+      salvo = await agoraMapa('backup.automatico_salvar', {
+        'config': {
+          'ativo': _ativo,
+          'intervalo_horas': int.tryParse(_ddIntervalo.valor ?? '') ?? 24,
+          'pasta': _pasta,
+          'partes': partes,
+          'manter': int.tryParse(_ddManter.valor ?? '') ?? 10,
+          'horario': _horarioFixo ? _hora.text.trim() : '',
+          'dia_semana': int.tryParse(_ddDia.valor ?? '') ?? 1,
+        },
+      });
     } catch (e) {
       app.toast('Não foi possível gravar o backup automático: $e', erro: true);
       return false;
     }
+    if (!_vivo) {
+      app.toast('Backup automático salvo.');
+      return true;
+    }
+    _aplicar(salvo);
     app.toast(
       !_ativo
           ? 'Backup automático desligado.'
@@ -5119,6 +5483,8 @@ class _CartaoAtualizacao extends _Cartao {
   };
 
   void _ler() {
+    // No navegador não há programa instalado para atualizar (ver `construir`).
+    if (kIsWeb) return;
     try {
       _e = jaMapa('atualizacao.estado');
     } catch (_) {
@@ -5179,6 +5545,15 @@ class _CartaoAtualizacao extends _Cartao {
 
   @override
   Widget construir(BuildContext context) {
+    if (kIsWeb) {
+      return _moldura([
+        _tituloCartao('Atualizações'),
+        _nota(
+          'No navegador, o Baiacu acompanha a versão do Baiacu NFS-e Server: quando o servidor é '
+          'atualizado, a página passa a usar a versão nova na próxima vez que for aberta.',
+        ),
+      ]);
+    }
     final pulada = '${_e['pular'] ?? ''}';
     return _moldura([
       _tituloCartao('Atualizações'),
@@ -5539,15 +5914,15 @@ class _CartaoLogs extends _Cartao {
           _opcoes();
         }),
       ],
-      salvar: () {
+      salvar: () async {
         try {
-          _s = jaMapa('registro.configurar', {
+          _s = await agoraMapa('registro.configurar', {
             'max_mb': _maxMb,
             'dias': _dias,
             'mascarar': _mascarar,
             'nivel': _nivel,
           });
-          _opcoes();
+          if (_vivo) _opcoes();
           aplicarNivelDoLog('${_s['nivel'] ?? 'normal'}');
           app.toast('Configuração dos logs salva.');
           return true;

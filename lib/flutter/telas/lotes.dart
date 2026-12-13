@@ -1,8 +1,8 @@
 /// Lotes salvos no banco cifrado, com validação e transmissão sequencial por linha.
 library;
 
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -179,7 +179,8 @@ class _TelaLotesState extends State<TelaLotes> {
 
   Future<void> abrir(String? id) async {
     if (id == null || ocupado || (id == lote?['id'] && !vendoHistorico)) return;
-    if (sujo && !salvar()) {
+    if (sujo && !await salvar()) {
+      if (!mounted) return;
       escolha.por(lote?['id'] as String?);
       escolha.avisar();
       return;
@@ -240,7 +241,9 @@ class _TelaLotesState extends State<TelaLotes> {
     }
   }
 
-  bool salvar() {
+  /// Grava o lote em edição. Enquanto grava (no Modo Cliente, no servidor) a tela fica
+  /// ocupada: nada muda o lote entre o envio e a resposta.
+  Future<bool> salvar() async {
     if (lote == null || ocupado) return false;
     if (!sujo) {
       setState(() => editando = false);
@@ -250,6 +253,7 @@ class _TelaLotesState extends State<TelaLotes> {
       app.exigirPermissao('lotes.editar', salvar);
       return false;
     }
+    final prest = prestador;
     try {
       final itens = linhas;
       for (var i = 0; i < itens.length; i++) {
@@ -258,10 +262,17 @@ class _TelaLotesState extends State<TelaLotes> {
           throw FormatException('Linha ${i + 1}: informe o valor do serviço.');
         }
       }
-      final salvo = jaMapa('lotes.salvar', {
-        'prestador': prestador,
-        'lote': lote,
-      });
+      setState(() => ocupado = true);
+      final Map<String, dynamic> salvo;
+      try {
+        salvo = await agoraMapa('lotes.salvar', {
+          'prestador': prest,
+          'lote': lote,
+        });
+      } finally {
+        if (mounted) setState(() => ocupado = false);
+      }
+      if (!mounted || prest != app.prestador) return false;
       setState(() {
         lote = salvo;
         sujo = false;
@@ -440,6 +451,7 @@ class _TelaLotesState extends State<TelaLotes> {
 
   void cancelarEdicao() {
     late final Dialogo d;
+    var descartando = false;
     d = Dialogo(
       titulo: (_) => textoTitulo('Cancelar edição do lote'),
       largura: 440,
@@ -449,16 +461,21 @@ class _TelaLotesState extends State<TelaLotes> {
         Botao.texto('Continuar editando', aoClicar: () => app.fecharEsta(d), idLayout: 'Lotes.botaoContinuarEditando'),
         Botao(
           'Descartar alterações',
-          aoClicar: () {
+          aoClicar: () async {
+            if (descartando) return;
+            descartando = true;
+            final prest = app.prestador;
             try {
+              Map<String, dynamic>? gravado;
               if ((lote?['revisao'] as int? ?? 0) > 0) {
-                lote = jaMapa('lotes.obter', {
-                  'prestador': app.prestador,
+                // O lote como está gravado (no Modo Cliente, no servidor).
+                gravado = await agoraMapa('lotes.obter', {
+                  'prestador': prest,
                   'id': lote!['id'],
                 });
-              } else {
-                lote = null;
               }
+              if (!mounted || !d.aberto || prest != app.prestador) return;
+              lote = gravado;
               editando = false;
               sujo = false;
               _limparControles();
@@ -467,6 +484,8 @@ class _TelaLotesState extends State<TelaLotes> {
               setState(() {});
             } catch (e) {
               app.toast('$e', erro: true);
+            } finally {
+              descartando = false;
             }
           },
           idLayout: 'Lotes.botaoDescartarAlteracoes',
@@ -601,6 +620,8 @@ class _TelaLotesState extends State<TelaLotes> {
               valor: noLote || selecionado,
               desabilitado: desabilitado,
               aoMudar: (v) => marcar(par, v == true),
+              // Sem rótulo ao lado, a trilha usa a dica: "marcou a caixa "Incluir X no lote"".
+              dica: 'Incluir ${s['nome']} no lote',
               idLayout: 'Lotes.adicionar.marcarServico',
               rente: false, // mantém a área de toque do leading do ListTile
             ),
@@ -774,7 +795,7 @@ class _TelaLotesState extends State<TelaLotes> {
       app.exigirPermissao('lotes.editar', importar);
       return;
     }
-    if (sujo && !salvar()) return;
+    if (sujo && !await salvar()) return;
     final prest = prestador;
     final caminho = await escolherArquivo(
       titulo: 'Importar lote do Baiacu',
@@ -782,10 +803,12 @@ class _TelaLotesState extends State<TelaLotes> {
     );
     if (caminho == null || !mounted || prest != app.prestador) return;
     try {
-      final arquivo = File(caminho);
-      if (await arquivo.length() > 5 * 1024 * 1024)
-        throw const FormatException('Lote maior que 5 MB.');
-      final doc = jsonDecode(await arquivo.readAsString()) as Map;
+      final dados = await lerArquivoEscolhido(
+        caminho,
+        limite: 5 * 1024 * 1024,
+        excede: 'Lote maior que 5 MB.',
+      );
+      final doc = jsonDecode(utf8.decode(dados)) as Map;
       if (doc['formato'] != 'baiacu-lote' ||
           doc['versao'] != 1 ||
           doc['prestador'] != app.prestador)
@@ -799,11 +822,11 @@ class _TelaLotesState extends State<TelaLotes> {
         linha['id'] = _id();
       }
       if (!mounted || prest != app.prestador) return;
-      final salvo = jaMapa('lotes.salvar', {
-        'prestador': app.prestador,
+      final salvo = await agoraMapa('lotes.salvar', {
+        'prestador': prest,
         'lote': novo,
       });
-      if (!mounted) return;
+      if (!mounted || prest != app.prestador) return;
       setState(() {
         lote = salvo;
         sujo = false;
@@ -825,7 +848,7 @@ class _TelaLotesState extends State<TelaLotes> {
       app.exigirPermissao('lotes.exportar_modelo', exportar);
       return;
     }
-    if (!salvar()) return;
+    if (!await salvar()) return;
     final documento = {
       'formato': 'baiacu-lote',
       'versao': 1,
@@ -839,9 +862,9 @@ class _TelaLotesState extends State<TelaLotes> {
     );
     if (destino == null) return;
     try {
-      await File(destino).writeAsString(
-        const JsonEncoder.withIndent('  ').convert(documento),
-        flush: true,
+      await gravarArquivoEscolhido(
+        destino,
+        utf8.encode(const JsonEncoder.withIndent('  ').convert(documento)),
       );
       app.toast('Lote exportado.');
     } catch (e) {
@@ -883,7 +906,7 @@ class _TelaLotesState extends State<TelaLotes> {
         return;
       }
     }
-    if (!salvar() || linhas.isEmpty) return;
+    if (!await salvar() || !mounted || linhas.isEmpty) return;
     final prest = app.prestador;
     final amb = app.ambiente;
     final modelo = lote!;
@@ -1422,9 +1445,9 @@ class _TelaLotesState extends State<TelaLotes> {
               },
               idLayout: 'Lotes.marcarXmlDasNfsE',
             ),
+            // A caixa do XML ocupa a linha inteira: esta começa a sua, rente como a de cima.
             Marcar(
               rotulo: 'DANFSe (.pdf)',
-              rente: false, // vem depois da opção de XML
               valor: danfse,
               aoMudar: (v) {
                 danfse = v == true;
@@ -1514,7 +1537,10 @@ class _TelaLotesState extends State<TelaLotes> {
           },
           (aviso) {
             if (progresso.cancelada) return;
-            if (aviso is Map && aviso['etapa'] is String) {
+            // O download do arquivo do servidor (Modo Cliente) vai na barra, com a etapa.
+            if (aviso is Map &&
+                aviso['etapa'] is String &&
+                aviso['download'] != true) {
               progresso.etapa(
                 aviso['etapa'] as String,
                 indeterminada: aviso['indeterminada'] == true,
@@ -2958,7 +2984,7 @@ class _TelaLotesState extends State<TelaLotes> {
                     desabilitado: ocupado,
                     aoClicar: () {
                       if (editando) {
-                        salvar();
+                        unawaited(salvar());
                       } else {
                         void abrirEdicao() {
                           if (mounted && !ocupado)

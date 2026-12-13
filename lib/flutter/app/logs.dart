@@ -3,6 +3,8 @@
 // CPF, CNPJ e e-mail sempre mascarados (rust/src/registro.rs).
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
+
 import '../kit/arquivos.dart';
 import 'app.dart';
 import 'sistema.dart';
@@ -40,8 +42,8 @@ Future<void> exportarLogsSuporte(App app) async {
         h,
         'Logs exportados (${r['arquivos']} arquivos). Envie o .zip ao suporte por e-mail.',
       );
-      final pasta = File(caminho).parent.path;
-      abrirCaminho(app, pasta);
+      // No navegador o .zip foi baixado: não há pasta deste computador para abrir.
+      if (!kIsWeb) abrirCaminho(app, File(caminho).parent.path);
     } catch (e) {
       registrar('Falha ao exportar os logs para o suporte: $e', nivel: 'error');
       app.toastFim(h, 'Não foi possível exportar os logs: $e', erro: true);

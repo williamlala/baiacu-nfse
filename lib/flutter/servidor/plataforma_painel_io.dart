@@ -59,8 +59,15 @@ Future<ArquivoPainel?> escolherBackup() async {
   return caminho == null ? null : (nome: caminho, arquivo: caminho);
 }
 
+/// Só o navegador envia o backup: o painel local abre o arquivo diretamente.
+int tamanhoDoBackup(ArquivoPainel arquivo) => 0;
+
 Future<void> enviarBackup(String url, ArquivoPainel arquivo) =>
     throw UnsupportedError('O painel local abre o arquivo diretamente.');
+
+Future<bool> backupInteiroNoServidor(String url, int tamanho) async => false;
+
+String identidadeDoBackup(ArquivoPainel arquivo) => arquivo.nome;
 
 void baixarArquivo(String url) =>
     throw UnsupportedError('O painel local grava o arquivo diretamente.');

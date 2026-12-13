@@ -484,7 +484,29 @@ impl Envio<'_> {
     }
 }
 
+/// Emite uma linha do lote. Cada nota deixa no log o início e o resultado; a falha sai com o
+/// motivo, inclusive quando a linha nem chega à SEFIN (permissão, ambiente, registro mudado).
 fn emitir_linha(
+    prestador: &str,
+    id: &str,
+    linha_id: &str,
+    revisao: i64,
+    ambiente: &str,
+) -> Res<Value> {
+    let saida = transmitir_linha(prestador, id, linha_id, revisao, ambiente);
+    if let Err(e) = &saida {
+        crate::registro::erro(
+            "lotes",
+            &format!(
+                "Lote (registro {id}), linha {linha_id}, ambiente {ambiente}: a nota não foi emitida ({}): {}",
+                e.tipo, e.msg
+            ),
+        );
+    }
+    saida
+}
+
+fn transmitir_linha(
     prestador: &str,
     id: &str,
     linha_id: &str,
@@ -511,7 +533,22 @@ fn emitir_linha(
         linha,
     };
     let (estado, resultado) = envio.atual()?;
-    envio.transmitir(&estado, &resultado)
+    // Início, resultado e motivo da falha de cada nota vão para o log (CNPJ/CPF saem mascarados).
+    let rotulo = format!(
+        "Lote \"{}\" (registro {id}), linha {linha_id}: tomador={} serviço={} competência={} ambiente={ambiente}",
+        lote.nome, linha.tomador, linha.servico, linha.competencia
+    );
+    crate::registro::info("lotes", &format!("{rotulo}: emissão iniciada (prestador={prestador})."));
+    let saida = envio.transmitir(&estado, &resultado)?;
+    crate::registro::info(
+        "lotes",
+        &format!(
+            "{rotulo}: NFS-e nº {} emitida, chave {}.",
+            saida["official_nfse"]["nNFSe"].as_str().unwrap_or("?"),
+            saida["chave"].as_str().filter(|c| !c.is_empty()).unwrap_or("?"),
+        ),
+    );
+    Ok(saida)
 }
 
 fn encontrar_linha<'a>(lote: &'a Lote, id: &str) -> Res<&'a Linha> {
