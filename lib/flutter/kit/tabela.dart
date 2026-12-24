@@ -11,6 +11,7 @@ import 'package:flutter/scheduler.dart';
 import 'campo.dart';
 import 'flet.dart';
 import 'contorno_campo.dart';
+import 'menu_suspenso.dart' show menusAbertos;
 import 'rolagem_linhas.dart';
 import '../editor_layout.dart';
 
@@ -567,9 +568,20 @@ const estiloBotaoDaLinha = ButtonStyle(
 );
 
 /// Botão "mais ações" (os três pontinhos) de uma linha de tabela: abre um menu com [itens].
-class MenuMais extends StatelessWidget {
+class MenuMais extends StatefulWidget {
   const MenuMais(this.itens, {super.key});
   final List<PopupMenuEntry<String>> Function() itens;
+
+  @override
+  State<MenuMais> createState() => _MenuMaisState();
+}
+
+class _MenuMaisState extends State<MenuMais> {
+  @override
+  void dispose() {
+    menusAbertos.remove(this);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => comDica(
@@ -586,10 +598,19 @@ class MenuMais extends StatelessWidget {
         clipBehavior: Clip.antiAlias,
         // O valor de cada item é o rótulo dele. Sem esta linha, a trilha lia a tela 350 ms
         // depois do clique, com o menu já fechado, e anotava "clique em área sem texto".
-        onSelected: (rotulo) => Trilha.acao(context, 'escolheu "$rotulo" no menu "Mais ações"'),
-        onCanceled: () => Trilha.agendar(),
-        onOpened: () => Trilha.acao(context, 'abriu o menu "Mais ações"'),
-        itemBuilder: (context) => itens(),
+        onSelected: (rotulo) {
+          menusAbertos.remove(this);
+          Trilha.acao(context, 'escolheu "$rotulo" no menu "Mais ações"');
+        },
+        onCanceled: () {
+          menusAbertos.remove(this);
+          Trilha.agendar();
+        },
+        onOpened: () {
+          menusAbertos.add(this);
+          Trilha.acao(context, 'abriu o menu "Mais ações"');
+        },
+        itemBuilder: (context) => widget.itens(),
       ),
     ),
   );
@@ -606,6 +627,89 @@ WidgetStateProperty<Color?> corLinha(Color normal, Color hover) =>
 
 final hoverPadrao = corLinha(Colors.transparent, Colors.indigo.shade50);
 final hoverPendente = corLinha(Colors.orange.shade50, Colors.orange.shade100);
+
+/// Linha clicável de uma lista que não é [TabelaPadrao] (os meses de uma conta, por exemplo): a
+/// área toda recebe o clique, com a mãozinha e o mesmo realce de hover das tabelas. Desabilitada
+/// (ou numa região travada), sem realce e com a seta.
+class LinhaClicavel extends StatefulWidget {
+  const LinhaClicavel({
+    super.key,
+    required this.child,
+    required this.aoClicar,
+    this.padding,
+    this.desabilitado = false,
+    this.idLayout,
+  });
+  final Widget child;
+  final VoidCallback aoClicar;
+  final EdgeInsetsGeometry? padding;
+  final bool desabilitado;
+  final String? idLayout;
+
+  @override
+  State<LinhaClicavel> createState() => _LinhaClicavelState();
+}
+
+class _LinhaClicavelState extends State<LinhaClicavel> {
+  var _sobre = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final inerte = widget.desabilitado || travado(context);
+    return Ct(
+      // Sempre com cor (transparente fora do hover): trocar a decoração recriaria o conteúdo.
+      cor: _sobre && !inerte
+          ? hoverPadrao.resolve({WidgetState.hovered})
+          : Colors.transparent,
+      padding: widget.padding,
+      desabilitado: inerte,
+      aoClicar: widget.aoClicar,
+      aoPairar: (sobre) {
+        if (sobre != _sobre && mounted) setState(() => _sobre = sobre);
+      },
+      idLayout: widget.idLayout,
+      child: widget.child,
+    );
+  }
+}
+
+/// Abre, logo abaixo do botão de [context], um menu com [itens], como o do [MenuMais] (para um
+/// botão com texto, como "Gerenciar conta"): o que se abre e o que se escolhe entram na trilha, e
+/// o Esc fecha o menu antes da janela.
+Future<void> abrirMenuDoBotao(
+  BuildContext context,
+  String nome,
+  List<PopupMenuEntry<String>> itens,
+) async {
+  final botao = context.findRenderObject() as RenderBox?;
+  final camada = Navigator.of(context).overlay?.context.findRenderObject() as RenderBox?;
+  if (botao == null || camada == null || itens.isEmpty) return;
+  // Abre embaixo do botão; sem espaço embaixo, logo acima dele (nunca por cima do botão).
+  // Altura do menu: a dos itens mais o respiro de cima e de baixo (8 + 8).
+  final altura = itens.fold<double>(16, (soma, item) => soma + item.height);
+  final topo = botao.localToGlobal(Offset.zero, ancestor: camada);
+  final embaixo = topo.dy + botao.size.height + 4;
+  final cabeEmbaixo = embaixo + altura <= camada.size.height - 8 || topo.dy - 4 - altura < 8;
+  final posicao = RelativeRect.fromRect(
+    Rect.fromLTWH(topo.dx, cabeEmbaixo ? embaixo : topo.dy - 4 - altura, botao.size.width, 0),
+    Offset.zero & camada.size,
+  );
+  final dono = Object();
+  menusAbertos.add(dono);
+  Trilha.acao(context, 'abriu o menu "$nome"');
+  final escolha = await showMenu<String>(
+    context: context,
+    position: posicao,
+    items: itens,
+    clipBehavior: Clip.antiAlias,
+  );
+  menusAbertos.remove(dono);
+  if (escolha != null && context.mounted) {
+    Trilha.acao(context, 'escolheu "$escolha" no menu "$nome"');
+  } else {
+    Trilha.agendar();
+  }
+}
 
 /// Pares de SUBSTITUIÇÃO (nota antiga + substituta) à vista ganham a mesma cor de fundo, um
 /// tom pastel por par: (normal, hover). 8 cores antes de repetir.

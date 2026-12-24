@@ -189,7 +189,7 @@ Future<void> abrirUsuarios(App app) async {
                               'TamanhosUsuarios.botaoPrestadoresQuePodeOperar',
                         ),
                         BotaoIcone(
-                          Icons.delete_forever,
+                          Icones.excluir,
                           cor: Colors.red.shade400,
                           dica: 'Excluir (apagar) usuário',
                           tamanho: 18,
@@ -466,7 +466,7 @@ Future<void> _novoUsuario(App app, VoidCallback recarregar) async {
           [
             CampoTexto(
               controle: login,
-              rotulo: 'Login (só letras)',
+              rotulo: 'Usuário (login, só letras)',
               largura: TamanhosUsuarios.campoLoginSoLetras.largura,
               maximo: loginMax,
               focoInicial: true,
@@ -508,7 +508,7 @@ Future<void> _novoUsuario(App app, VoidCallback recarregar) async {
             ),
             CampoTexto(
               controle: conf,
-              rotulo: 'Confirmar',
+              rotulo: 'Confirmar senha',
               largura: TamanhosUsuarios.campoConfirmar.largura,
               senha: true,
               revelarSenha: true,
@@ -925,7 +925,7 @@ void _confirmarExclusao(App app, Usuario alvo, VoidCallback recarregar) {
         ),
         Botao(
           'Excluir',
-          icone: Icons.delete_forever,
+          icone: Icones.excluir,
           cor: Colors.white,
           fundo: Colors.red.shade700,
           aoClicar: remover,

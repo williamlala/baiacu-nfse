@@ -97,6 +97,7 @@ class _BaiacuWebState extends State<BaiacuWeb> {
       autenticado = true;
       final usuario = Usuario.deJson(acesso['usuario'] as Map<String, dynamic>);
       Nucleo.baseServidor = identidade['base'] as String?;
+      Nucleo.recursosServidor = {...?(identidade['recursos'] as List?)?.cast<String>()};
       await comemorar(usuario);
       Nucleo.servidor = canal;
       _canal = canal;

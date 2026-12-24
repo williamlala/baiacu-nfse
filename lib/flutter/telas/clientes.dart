@@ -305,7 +305,7 @@ class ClientesState extends State<TelaClientes>
               child: lin(
                 [
                   BotaoIcone(
-                    Icons.edit,
+                    Icones.editar,
                     dica: 'Editar',
                     aoClicar: () => abrirCliente(app, doc),
                     largura: TamanhosClientes.botaoEditar.largura,

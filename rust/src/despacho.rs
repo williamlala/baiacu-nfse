@@ -203,6 +203,9 @@ fn executar(metodo: &str, a: &Value, avisar: Avisar) -> Res<Value> {
     crate::permissoes::checar_escopo(metodo, a)?;
     crate::permissoes::checar_metodo(metodo, a)?;
     if metodo.starts_with("lotes.") { return crate::lotes::executar(metodo,a); }
+    if metodo.starts_with("pagamentos.") {
+        return crate::pagamentos::executar(metodo, a);
+    }
     if let Some(r) = crate::despacho_local::despachar(metodo, a) {
         return r;
     }

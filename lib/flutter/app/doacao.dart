@@ -319,7 +319,7 @@ class _JanelaDoacao {
         item(
           Icons.update,
           'Em dia com a SEFIN',
-          'Leiautes, notas técnicas e regras novas.',
+          'Layouts, notas técnicas e regras novas.',
         ),
         const SizedBox(width: 14),
         item(

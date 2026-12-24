@@ -98,6 +98,7 @@ const _meses = [
   'Novembro',
   'Dezembro',
 ];
+
 const _semana = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S']; // domingo → sábado
 final _calMin = DateTime(2020, 1, 1);
 final _calMax = DateTime(2100, 12, 31);
@@ -176,17 +177,63 @@ void abrirCompetencia(
       : 'Janela.emitir.competencia',
   minimo: DateTime(1),
   maximo: DateUtils.dateOnly(DateTime.now()),
-  erroFutura: 'A competência não pode ser posterior a hoje.',
+  erroFutura: 'Não pode ser posterior a hoje.',
   permitirReplicar: permitirReplicar,
   aoDia: aoOk,
 );
 
-void abrirVencimento(App app, DateTime? inicial, ValueChanged<DateTime> aoOk) =>
+/// Data de emissão (dhEmi) informada à mão na tela Emitir: de [minimo] (a competência, pela
+/// regra E0015 da SEFIN) até hoje.
+void abrirDataEmissao(
+  App app,
+  DateTime inicial,
+  DateTime minimo,
+  ValueChanged<DateTime> aoOk, {
+  VoidCallback? aoCancelar,
+}) => _abrirCalendario(
+  app,
+  inicial,
+  null,
+  titulo: 'Data de emissão',
+  rotuloInicial: 'Emissão',
+  idLayout: 'Janela.emitir.dataEmissao',
+  minimo: DateUtils.dateOnly(minimo),
+  maximo: DateUtils.dateOnly(DateTime.now()),
+  erroFutura: 'Não pode ser posterior a hoje.',
+  erroAnterior: 'Não pode ser anterior à competência.',
+  aoCancelar: aoCancelar,
+  aoDia: (dia, _) => aoOk(dia),
+);
+
+/// Data de um pagamento recebido (Pagamentos e Vincular pagamento): até hoje.
+void abrirDataPagamento(
+  App app,
+  DateTime? inicial,
+  ValueChanged<DateTime> aoOk,
+) => _abrirCalendario(
+  app,
+  inicial,
+  null,
+  titulo: 'Data do pagamento',
+  rotuloInicial: 'Pagamento',
+  idLayout: 'Janela.pagamentos.data',
+  minimo: DateTime(2000),
+  maximo: DateUtils.dateOnly(DateTime.now()),
+  erroFutura: 'Não pode ser posterior a hoje.',
+  aoDia: (dia, _) => aoOk(dia),
+);
+
+void abrirVencimento(
+  App app,
+  DateTime? inicial,
+  ValueChanged<DateTime> aoOk, {
+  String titulo = 'Vencimento original',
+}) =>
     _abrirCalendario(
       app,
       inicial,
       null,
-      titulo: 'Vencimento original',
+      titulo: titulo,
       rotuloInicial: 'Vencimento',
       idLayout: 'Vencimento.calendario',
       minimo: DateTime(1900),
@@ -223,7 +270,9 @@ void _abrirCalendario(
   required String idLayout,
   required DateTime minimo,
   required DateTime maximo,
+  // Frases curtas: o erro do campo tem uma linha só, e o título da janela já diz qual é a data.
   String? erroFutura,
+  String? erroAnterior,
   bool permitirReplicar = false,
   VoidCallback? aoCancelar,
   void Function(DateTime, DateTime)? aoPeriodo,
@@ -283,6 +332,8 @@ void _abrirCalendario(
           ? 'Data inválida'
           : data.isAfter(maximo) && erroFutura != null
           ? erroFutura
+          : data.isBefore(minimo) && erroAnterior != null
+          ? erroAnterior
           : 'Data fora do intervalo permitido.';
     }
     final mudou = valida != sel[qual];
@@ -336,6 +387,7 @@ void _abrirCalendario(
           denso: true,
           largura: TamanhosPeriodo.campoTitulo.largura,
           focoInicial: qual == 'de',
+          selecionarAoFocar: true, // com uma data já no campo, digitar troca por outra
           erro: erros[qual],
           mascara: mascara,
           aoMudar: (t) => digitou(qual, t),
@@ -522,7 +574,7 @@ void _abrirCalendario(
       ),
       Botao(
         'Confirmar',
-        icone: Icons.check,
+        icone: Icones.confirmar,
         desabilitado: !podeConfirmar(),
         aoClicar: confirmar,
         largura: TamanhosPeriodo.botaoConfirmar.largura,

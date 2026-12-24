@@ -50,6 +50,31 @@ String escurecer(String cor, double fator) {
   return _hex(canal(16), canal(8), canal(0));
 }
 
+/// Cartão dentro de outro cartão (as parcelas do aluguel na unidade): a mesma cor de trás, um
+/// tom mais escura. Translúcida para acompanhar a cor da Personalização e ter o mesmo contraste
+/// na janela do cadastro e no painel do Emitir, que têm fundos diferentes.
+const corCartaoInterno = Color(0x0A000000);
+
+/// Dourado do crédito de cliente: [corDourado] na borda e no porquinho, [corCredito], mais escuro, no
+/// texto, e [fundoDourado] atrás. O fundo é opaco: translúcido, sobre a cor da Personalização, virava bege.
+const corDourado = Color(0xFFC8920A);
+const corCredito = Color(0xFF7A5600);
+const fundoDourado = LinearGradient(
+  begin: Alignment.topLeft,
+  end: Alignment.bottomRight,
+  colors: [Color(0xFFFFF8E1), Color(0xFFFBE3A0)],
+);
+
+/// Faixa do topo em produção sem o aviso do ambiente: o [fundo] geral um tom mais escuro, no mesmo
+/// matiz. Só escurecer (preto por cima) deixava um cinza sem relação com a cor escolhida.
+Color corFaixaLisa(Color fundo) {
+  final cor = HSVColor.fromColor(fundo);
+  return cor
+      .withSaturation((cor.saturation * 2.6).clamp(0.0, 1.0))
+      .withValue(cor.value * 0.91)
+      .toColor();
+}
+
 /// Cores de superfície em uso AGORA. Antes do login vale o padrão; depois, o que está salvo no
 /// banco (a Personalização muda ao vivo).
 Aparencia aparenciaAtual = Aparencia.padrao;

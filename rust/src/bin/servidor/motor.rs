@@ -159,6 +159,7 @@ pub(super) fn rodar(
     preparar(&motor)?;
     pronto()?;
     nucleo::registro::info("servidor", "servico=em_execucao");
+    super::relogio::iniciar();
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -575,6 +576,8 @@ fn despachar(
                 "database_ok": nucleo::servidor_painel::database_disponivel(),
                 // Onde o painel web escuta de verdade (ou por que não conseguiu).
                 "painel_web_escuta": super::web::escuta_atual(),
+                // Data e hora do computador do servidor: o aviso pronto, igual nos três painéis.
+                "relogio": super::relogio::atual(),
             });
             let operacoes = nucleo::servidor_operacoes::desde(desde);
             resposta["operacoes"] = operacoes["operacoes"].clone();

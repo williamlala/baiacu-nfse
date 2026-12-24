@@ -157,6 +157,20 @@ pub fn ler_bytes(nome: &str, bytes: &[u8]) -> Res<Linhas> {
     }
 }
 
+/// A extensão pelo conteúdo, para o arquivo que chega ao servidor sem o nome: o .ods é um ZIP que
+/// começa pelo tipo dele, o .xls é um documento OLE e o que não é nenhum dos dois é texto (CSV).
+pub fn extensao_pelo_conteudo(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"PK") {
+        let ods = b"application/vnd.oasis.opendocument";
+        let inicio = &bytes[..bytes.len().min(256)];
+        if inicio.windows(ods.len()).any(|j| j == ods) { "ods" } else { "xlsx" }
+    } else if bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
+        "xls"
+    } else {
+        "csv"
+    }
+}
+
 /// Texto de um CSV: UTF-8 (com ou sem BOM) ou, se não for, Windows-1252 (o "CSV" do Excel
 /// em português).
 pub fn decodificar(bytes: &[u8]) -> String {

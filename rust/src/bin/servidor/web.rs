@@ -60,8 +60,9 @@ pub(super) const LIMITE_MENSAGEM: usize = 2 * 1024 * 1024;
 /// Maior resposta que a ponte do Baiacu Web aceita do servidor: um arquivo de até 32 MB em
 /// base64, com folga; é o teto de escrita do próprio servidor. Desde a 1.1.1.2 os arquivos
 /// gerados (exportações, relatórios, PDFs) vêm por ficha em `/baixar/<ficha>`, sem passar por
-/// aqui; o teto fica para a DANFSe e respostas grandes de consulta. O que o navegador manda
-/// continua limitado a [LIMITE_MENSAGEM].
+/// aqui; o teto fica para a DANFSe e respostas grandes de consulta. Cada mensagem do navegador
+/// continua limitada a [LIMITE_MENSAGEM]; um arquivo ou pedido maior (certificado, planilha,
+/// lote) sobe aos pedaços pela mesma conexão (`transferencia.enviar`), sem teto de tamanho.
 const LIMITE_RESPOSTA: usize = 48 * 1024 * 1024;
 /// Maior backup aceito no envio.
 const LIMITE_ENVIO: u64 = 8 * 1024 * 1024 * 1024;

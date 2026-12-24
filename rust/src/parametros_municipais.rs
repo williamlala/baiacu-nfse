@@ -361,6 +361,7 @@ pub fn aliquota(prestador: &str, ambiente: &str, consulta: &Value, http: Option<
         if estimar {
             let issqn = (base * aliq).round() / 100.0;
             r["issqn_texto"] = json!(moeda(&format!("{issqn:.2}")));
+            r["issqn"] = json!(format!("{issqn:.2}"));
         }
     }
     Ok(r)

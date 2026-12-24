@@ -3,25 +3,42 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show jsonEncode;
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show setEquals;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 
 import '../app/app.dart';
 import '../app/correio.dart';
 import '../app/doacao.dart';
+import '../app/copiar.dart';
+import '../app/relogio.dart';
 import '../app/sistema.dart';
 import '../app/xml_ilegivel.dart';
+import '../escala.dart' show quandoOcioso;
 import '../kit/campo.dart';
 import '../kit/flet.dart';
 import '../kit/formatos.dart';
 import '../kit/menu_suspenso.dart' show aquecerMenuSuspenso;
 import '../tema.dart';
+import 'busca_cliente.dart';
+
 import 'log_emissao.dart';
+import 'municipios.dart';
 import 'previa_emissao.dart';
-import 'periodo.dart' show abrirCompetencia, dataBr, dataIso;
+import 'reforma.dart';
+import 'periodo.dart'
+    show abrirCompetencia, abrirDataEmissao, abrirVencimento, dataBr, dataIso;
+import 'servico_extras.dart';
+import 'pagamentos_dados.dart' show reais;
+import 'vincular_pagamento.dart';
 import 'cliente_form.dart' show abrirCliente;
+import 'consultar.dart' show abrirDanfse, baixarXmlDaNota;
+
+/// O valor a receber estimado, em centavos. [iss]: o ISS retido que já saiu dele; [semIss]: há retenção,
+/// mas ela ainda não saiu.
+typedef _ValorAReceber = ({int centavos, int ibsCbs, int iss, bool semIss, String falta});
 
 /// Chave da opção "Todos"/"Todas" das listas de filtro.
 const todos = '*';
@@ -100,12 +117,14 @@ void aquecerCatalogos(BuildContext context) {
   if (_catalogosAquecidos) return;
   _catalogosAquecidos = true;
   for (final tipo in const ['tribnac', 'nbs']) {
-    SchedulerBinding.instance.scheduleTask<void>(() {
-      if (!context.mounted) return;
-      aquecerMenuSuspenso(context, [
-        for (final (_, texto) in catalogoPares(tipo)) texto,
-      ], larguraMenu: larguraMenuCatalogo);
-    }, Priority.idle);
+    quandoOcioso(() {
+      if (context.mounted) {
+        aquecerMenuSuspenso(context, [
+          for (final (_, texto) in catalogoPares(tipo)) texto,
+        ], larguraMenu: larguraMenuCatalogo);
+      }
+      return false;
+    });
   }
 }
 
@@ -115,6 +134,24 @@ class Catalogo {
   final String tipo;
   final Suspensa dd = Suspensa();
   bool cheio = false;
+
+  /// Os códigos que a lista oferece; vazio: a tabela inteira.
+  Set<String> _so = const {};
+
+  /// Deixa na lista só os [codigos] (o NBS do aluguel, pelo Anexo VIII); vazio: a tabela inteira. O código
+  /// em uso fora deles continua no campo, marcado. True se a lista mudou.
+  bool limitar(Set<String> codigos) {
+    if (setEquals(_so, codigos)) return false;
+    _so = codigos;
+    if (cheio) {
+      cheio = false;
+      encher();
+    }
+    return true;
+  }
+
+  /// O código em uso não está entre os que a lista oferece.
+  bool get fora => _so.isNotEmpty && (dd.valor ?? '').isNotEmpty && !_so.contains(dd.valor);
 
   void por(String valor) {
     if (!cheio) {
@@ -151,7 +188,13 @@ class Catalogo {
   bool encher() {
     if (cheio) return false;
     final valor = dd.valor ?? '';
-    dd.opcoes = opcoesDe(catalogoPares(tipo));
+    final todas = opcoesDe(catalogoPares(tipo));
+    dd.opcoes = _so.isEmpty
+        ? todas
+        : [
+            for (final o in todas)
+              if (_so.contains(o.chave)) o,
+          ];
     cheio = true;
     por(valor);
     return true;
@@ -223,6 +266,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// A tela Emitir em uso (a Consulta inicia a substituição por aqui).
   static EmitirState? atual;
 
+  /// A hora do computador. Só os testes trocam, para abrir a tela em outra data.
+  static DateTime Function() relogio = DateTime.now;
+
   // ---- estado da emissão -------------------------------------------------------- //
   Map<String, dynamic>? servico; // serviço carregado
   String? tomador; // documento do cliente selecionado
@@ -245,9 +291,32 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   Timer? _ddTimer; // restauração adiada do campo do cliente
   String? _tomAnterior;
 
+  /// A pessoa saiu do campo Cliente deixando parte de um nome: o formulário espera a escolha.
+  bool _nomePelaMetade = false;
+
   final xDesc = TextEditingController();
   final vServ = TextEditingController();
-  final dataCompetencia = TextEditingController(text: dataBr(DateTime.now()));
+  final dataCompetencia = TextEditingController(text: dataBr(relogio()));
+
+  /// Data de emissão (dhEmi). Automática (vale o "agora" do núcleo, mesmo com a tela aberta de
+  /// um dia para o outro) até a pessoa escolher outra data; volta ao automático depois de cada
+  /// emissão e ao limpar a tela. Só no Baiacu para Windows por enquanto.
+  final dataEmissao = TextEditingController(text: dataBr(relogio()));
+  bool _dataEmissaoManual = false;
+
+  /// O calendário da Data de emissão está aberto: só então o campo sai do apagado.
+  bool _editandoDataEmissao = false;
+
+  /// Vencimento original (dVencOrig) da locação de imóvel e do condomínio, a cada emissão:
+  /// vem do cadastro do serviço e pode mudar (pagamento em atraso, conta vinculada).
+  final vencOriginal = TextEditingController();
+  bool _vencManual = false;
+
+  /// Pagamentos vinculados a esta emissão (opcional; vão para o módulo Pagamentos).
+  VinculoPagamento? _vinculo;
+
+  /// O valor da nota ([_retratoDoValor]) com que o vínculo foi feito.
+  String _retratoDoVinculo = '';
   // Descontos da nota (R$), informados a cada emissão como o valor. O incondicionado reduz as
   // bases de cálculo; o condicionado, só o valor líquido.
   final vDescInc = TextEditingController();
@@ -288,16 +357,157 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final chave = '${app.ambiente}|${_competencia ?? ''}|${app.revisaoTabelas}';
     if (chave == _tabelasVistas) return;
     _tabelasVistas = chave;
-    for (final (campo, metodo) in [
-      (rtcIndOp, 'catalogo.indop_options'),
-      (rtcCst, 'catalogo.cst_options'),
-    ]) {
-      final valor = campo.valor;
-      campo.opcoes = comCodigoEmUso(_opcoesRtc(metodo), valor);
-      campo.por(valor);
-      campo.avisar();
+    _atualizarCompatibilidade();
+    // A troca de tabela não tira um código escolhido: fora do Anexo VIII, as listas passam a
+    // mostrar todos (como ao abrir um serviço salvo assim).
+    if (_foraDoAnexo('indop', rtcIndOp.valor) ||
+        _foraDoAnexo('csts', rtcCst.valor) ||
+        _foraDoAnexo('cclasstrib', rtcClasse.valor)) {
+      _mostrarTodosTributos = true;
     }
+    _filtrarTributos();
+  }
+
+  Set<String> _previstosNoAnexo(String chave) => {
+    for (final v in (_compat[chave] as List?) ?? const []) '$v',
+  };
+
+  bool _foraDoAnexo(String chave, String? codigo) {
+    if (codigo == null || codigo.isEmpty) return false;
+    final previstos = _previstosNoAnexo(chave);
+    return previstos.isNotEmpty && !previstos.contains(codigo);
+  }
+
+  /// As opções previstas no Anexo VIII para o NBS e o código de tributação (todas, com "Mostrar
+  /// todos" marcado ou sem correlação conhecida).
+  List<Opcao> _filtradas(List<Opcao> todas, String chave) {
+    final previstos = _mostrarTodosTributos ? const <String>{} : _previstosNoAnexo(chave);
+    return previstos.isEmpty
+        ? todas
+        : [
+            for (final o in todas)
+              if (previstos.contains(o.chave)) o,
+          ];
+  }
+
+  void _atualizarCompatibilidade() {
+    try {
+      _compat = jaMapa('catalogo.compatibilidade', {
+        ..._escopoTabelas,
+        'nbs': cNbs.dd.valor ?? '',
+        'trib_nac': cTribNac.dd.valor ?? '',
+      });
+    } catch (_) {
+      _compat = const {};
+    }
+    if (cNbs.limitar(_previstosNoAnexo('nbs'))) cNbs.dd.avisar();
+  }
+
+  /// Como no cadastro: o código em uso fora da tabela continua (marcado); o que o filtro do
+  /// Anexo VIII tirou sai da escolha.
+  void _aplicarAnexo(Suspensa campo, List<Opcao> todas, String chave) {
+    final atual = campo.valor;
+    final lista = _filtradas(todas, chave);
+    campo.opcoes = todas.any((o) => o.chave == atual) ? lista : comCodigoEmUso(lista, atual);
+    campo.por(campo.opcoes.any((o) => o.chave == atual) ? atual : null);
+    campo.avisar();
+  }
+
+  /// Refaz as três listas do IBS/CBS e os avisos de correlação.
+  void _filtrarTributos() {
+    _aplicarAnexo(rtcIndOp, _opcoesRtc('catalogo.indop_options'), 'indop');
+    _aplicarAnexo(rtcCst, _opcoesRtc('catalogo.cst_options'), 'csts');
     _classes(rtcCst.valor ?? '', rtcClasse.valor ?? '');
+  }
+
+  void _recalcularAvisosTributos() {
+    var avisos = <String>[];
+    try {
+      avisos = ja<List>('catalogo.avisos_correlacao', {
+        ..._escopoTabelas,
+        'cst': rtcCst.valor ?? '',
+        'trib_nac': cTribNac.dd.valor ?? '',
+        'nbs': cNbs.dd.valor ?? '',
+        'indop': rtcIndOp.valor ?? '',
+        'cclasstrib': rtcClasse.valor ?? '',
+      }).cast<String>();
+    } catch (_) {
+      avisos = [];
+    }
+    final cst = rtcCst.valor;
+    if (_foraDoAnexo('csts', cst)) {
+      avisos.add(
+        'A situação tributária $cst não está prevista para o NBS ${cNbs.dd.valor} no Anexo VIII.',
+      );
+    }
+    _avisosTributos = avisos;
+    try {
+      _explicacaoIbsCbs = ja<String>('catalogo.explicacao_ibs_cbs', {
+        'cclasstrib': rtcClasse.valor ?? '',
+      });
+    } catch (_) {
+      _explicacaoIbsCbs = '';
+    }
+  }
+
+  /// Algo mudou no editor do imóvel, do condomínio ou dos bens. No condomínio, o valor e os
+  /// descontos da nota são as somas das cobranças e dos descontos (como o núcleo calcula).
+  /// Último vencimento do serviço lido de "Mais campos" (ver `_recalcularVencimento`).
+  Object? _vencDosExtras;
+
+  // ---- redutor social: o valor do mês e o que já foi usado em cada imóvel ------------------ //
+  Timer? _redutorEspera;
+  String _redutorPedido = '';
+
+  /// Consulta, sem pressa, quanto do redutor social ainda cabe em cada unidade (o cartão da
+  /// unidade mostra). Só na locação com a parcela 04; a mesma consulta não se repete.
+  void _agendarRedutor() {
+    if (!_imovel || !extras.temRedutor) {
+      _redutorPedido = '';
+      _redutorEspera?.cancel();
+      extras.redutor = null; // quem chamou (_recalcular) redesenha
+      return;
+    }
+    final venc = lerDataDoCampo(vencOriginal.text);
+    final args = <String, Object?>{
+      'prestador': app.prestador,
+      'ambiente': app.ambiente,
+      'competencia': _competencia ?? dataIso(relogio()),
+      'vencimento': venc == null ? '' : dataIso(venc),
+      'copropriedade': extras.fLocCoprop.text.trim().replaceAll(',', '.'),
+      'substituida': '${subst?['chave'] ?? ''}',
+      'imoveis': extras.imoveisDoRedutor(),
+    };
+    final pedido = jsonEncode(args);
+    if (pedido == _redutorPedido) return;
+    _redutorPedido = pedido;
+    _redutorEspera?.cancel();
+    _redutorEspera = Timer(const Duration(milliseconds: 400), () {
+      chamar<Map>('redutor.disponivel', args).then(
+        (v) {
+          if (!mounted || pedido != _redutorPedido) return;
+          setState(() => extras.redutor = Map<String, dynamic>.from(v));
+        },
+        onError: (Object e) {
+          if (!mounted || pedido != _redutorPedido) return;
+          registrar('Redutor social: não foi possível consultar o que cabe no mês: $e', nivel: 'warning');
+          setState(() => extras.redutor = null);
+        },
+      );
+    });
+  }
+
+  void _aoMudarExtras() {
+    if (!mounted) return;
+    // Mudou o vencimento do serviço em "Mais campos": o do cabeçalho (o que vai na nota) segue.
+    if (extras.vencimentoNaTela() != _vencDosExtras) _recalcularVencimento();
+    if (_condominio) {
+      final v = extras.valoresDoCondominio();
+      vServ.text = decimalBrl(v.servico);
+      vDescInc.text = decimalBrl(v.incondicionado);
+      vDescCond.text = decimalBrl(v.condicionado);
+    }
+    _recalcular();
   }
   final rtcClasse = Suspensa();
   final destTipo = Suspensa(
@@ -331,6 +541,28 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   final lMun = TextEditingController();
 
   bool cbContrib = true;
+
+  /// Intermediário, locação de imóvel, condomínio e bens móveis: o mesmo editor da aba Serviço
+  /// do cadastro (servico_extras.dart). O "Mais campos" espelha o cadastro do serviço inteiro.
+  late final extras = ExtrasServico(
+    app: app,
+    redesenhar: _aoMudarExtras,
+    onde: 'Emitir',
+    compacto: true,
+    // O município do imóvel e o local da operação são o mesmo.
+    aoMudarMunicipio: (m) {
+      if (_imovel || _condominio) cLoc.text = m;
+    },
+  );
+
+  // ---- Anexo VIII (correlação NBS × cIndOp × CST × cClassTrib), como no cadastro ------------ //
+  /// Marcado: as listas do IBS/CBS mostram todos os códigos, não só os previstos no Anexo VIII.
+  bool _mostrarTodosTributos = false;
+  Map<String, dynamic> _compat = const {};
+  List<String> _avisosTributos = const [];
+
+  /// O que a classificação faz com as alíquotas do IBS e da CBS ("Redução de 70%…"); '' sem ela.
+  String _explicacaoIbsCbs = '';
 
   // ---- certificado de procurador (escolha lembrada por serviço) ------------------------- //
   /// Procuradores do prestador: chave = documento, texto = titular (documento).
@@ -382,6 +614,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   String _retZeroCsll = '';
   Map<String, String> _tribGlob = {}; // percentuais herdados do prestador
   final _chaveExpansao = GlobalKey();
+  final _expansao = ExpansibleController();
 
   @override
   void initState() {
@@ -389,6 +622,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     atual = this;
     app.aoEntrar[0] = () {
       if (_tomCarregadoPrest != app.prestador) recarregarTomadores();
+      // O dia pode ter virado com o programa aberto.
+      if (subst == null) _virarODia();
+      if (!_dataEmissaoManual) _dataEmissaoAutomatica();
       _aoMudarCertificados();
     };
     app.aoMudarCertificados.add(_aoMudarCertificados);
@@ -401,10 +637,12 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       if (servico != null && (slug ?? '').isNotEmpty && _tribTravado)
         unawaited(_descartarTributos());
     };
+    app.emitirPara = (doc) => unawaited(_abrirPara(doc));
     app.aoAtualizar(_redesenhar);
     app.aoMudarGrupos.add(_aoMudarGrupos);
     app.aoMudarTabelas.add(_atualizarTabelasRtc);
     dataCompetencia.addListener(_atualizarTabelasRtc);
+    dataCompetencia.addListener(_acertarFase);
     carregarServico(null);
     if (!app.semPrestador) recarregarTomadores();
     for (final c in _camposRascunho) {
@@ -416,6 +654,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   void _redesenhar() {
     // O ambiente pode ter mudado (preferências do prestador).
     _atualizarTabelasRtc();
+    _acertarFase();
     redesenhar();
   }
 
@@ -489,13 +728,17 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     }
     if (atual == this) atual = null;
     _ddTimer?.cancel();
+    _redutorEspera?.cancel();
     app.semAtualizar(_redesenhar);
     app.aoMudarTabelas.remove(_atualizarTabelasRtc);
     dataCompetencia.removeListener(_atualizarTabelasRtc);
+    dataCompetencia.removeListener(_acertarFase);
     app.aoMudarCertificados.remove(_aoMudarCertificados);
     app.aoTrocarPrestador.remove(_aoTrocarPrestador);
     app.recarregarTelas.remove(recarregarTomadores);
     app.aoMudarGrupos.remove(_aoMudarGrupos);
+    extras.descartar();
+    _expansao.dispose();
     super.dispose();
   }
 
@@ -688,6 +931,18 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     app.mostrarDialogo(d);
   }
 
+  /// Outra tela (Pagamentos › PENDÊNCIAS) trouxe a pessoa para emitir ao cliente [doc]. A nota já
+  /// começada fica como está.
+  Future<void> _abrirPara(String doc) async {
+    if (_ultimaLeituraTomadores != null) await _esperarTomadores();
+    if (!mounted || _temRascunho || !_tomTodos.any((t) => t.$1 == doc)) return;
+    ddTomador.porValorCru(doc);
+    _aplicarFiltro(''); // puxa a opção selecionada para a janela
+    ddTomador.por(doc);
+    ddTomador.avisar();
+    await _aoSelecionarTomador(doc);
+  }
+
   Future<void> _iniciarSubstituicao(
     Map<String, dynamic> rec,
     String cMotivo,
@@ -797,10 +1052,6 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   }
 
   // ---- cliente, grupo e serviço ----------------------------------------------------- //
-  // Janela de opções da lista de clientes: com MUITOS clientes, o filtro roda aqui (por
-  // digitação, em memória) e só as primeiras opções vão para a tela.
-  static const _maxOpcoes = 200;
-
   void recarregarTomadores() {
     final leitura = _recarregarTomadores();
     _ultimaLeituraTomadores = leitura;
@@ -864,12 +1115,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       ];
     }
     _tomTodos = [
-      for (final t in lista)
-        (
-          t['documento'] as String,
-          t['display'] as String,
-          buscaCompacta(t['display'] as String),
-        ),
+      for (final t in lista) clienteDaLista(t['documento'] as String, t['display'] as String),
     ];
     _aplicarFiltro('');
     final v = ddTomador.valor;
@@ -884,57 +1130,12 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     _atualizar();
   }
 
-  /// (Re)monta as opções da lista de clientes: lista completa quando pequena; janela das
-  /// primeiras — filtrada pela digitação, "começa com" primeiro — quando grande.
-  void _aplicarFiltro(String termo) {
-    final termos = termosBusca(termo);
-    final compacto = termos.join();
-    List<(String, String, String)> achou;
-    if (_tomTodos.length <= _maxOpcoes || compacto.isEmpty) {
-      achou = _tomTodos;
-    } else {
-      final comeca = [
-        for (final p in _tomTodos)
-          if (p.$3.startsWith(compacto)) p,
-      ];
-      final contem = [
-        for (final p in _tomTodos)
-          if (termos.every(p.$3.contains) && !p.$3.startsWith(compacto)) p,
-      ];
-      achou = [...comeca, ...contem];
-    }
-    var recorte = achou.take(_maxOpcoes).toList();
-    // A opção SELECIONADA nunca sai da janela (sem ela o campo perderia o rótulo).
-    final sel = ddTomador.valor;
-    if (sel != null && recorte.every((p) => p.$1 != sel)) {
-      for (final p in _tomTodos) {
-        if (p.$1 == sel) {
-          recorte = [p, ...recorte.take(_maxOpcoes - 1)];
-          break;
-        }
-      }
-    }
-    final atuais = ddTomador.opcoes;
-    if (atuais.length == recorte.length) {
-      var igual = true;
-      for (var i = 0; i < atuais.length; i++) {
-        if (atuais[i].chave != recorte[i].$1 ||
-            atuais[i].texto != recorte[i].$2) {
-          igual = false;
-          break;
-        }
-      }
-      if (igual) return;
-    }
-    ddTomador.opcoes = [for (final p in recorte) Opcao(p.$1, p.$2)];
-  }
+  /// (Re)monta as opções da lista de clientes (ver busca_cliente.dart).
+  void _aplicarFiltro(String termo) => filtrarClientes(ddTomador, _tomTodos, termo);
 
   void _aoTextoTomador(String texto) {
     _atualizar();
-    // Só age com lista GRANDE (janela nossa); pequenas ficam com o filtro do próprio menu.
-    if (_tomTodos.length <= _maxOpcoes) return;
-    _aplicarFiltro(texto);
-    ddTomador.avisar();
+    digitouCliente(ddTomador, _tomTodos, texto);
   }
 
   void _refazerGrupos(List<String> grupos) {
@@ -964,15 +1165,32 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     recarregarTomadores();
   }
 
+  /// Escolha na lista Cliente. Quem deixou o nome pela metade e escolheu o mesmo cliente só acertou o
+  /// nome: o formulário (valor, descrição, vínculo) fica, como quando a pessoa apaga tudo e sai.
+  Future<bool> _aoEscolherCliente(String? doc) async {
+    if (_nomePelaMetade && slug != null && doc != null && doc == _tomAnterior && soDoc(doc) == tomador) {
+      _cancelarTimer();
+      _nomePelaMetade = false;
+      registrar('Emitir: o mesmo cliente escolhido de novo; o formulário fica como estava.');
+      _atualizar();
+      return true;
+    }
+    return _aoSelecionarTomador(doc);
+  }
+
   /// Devolve true quando o cliente e o 1º serviço dele ficaram na tela (false: a leitura
   /// falhou ou outra seleção tomou o lugar).
   Future<bool> _aoSelecionarTomador(String? doc) async {
     _cancelarTimer(); // seleção feita: aborta a restauração agendada na saída do campo
     if (doc == null || doc.isEmpty) {
+      // Enter com um nome escrito que não é de nenhum cliente: não é pedido para limpar a nota.
+      // A saída do campo, logo a seguir, resolve o texto que ficou (_restaurarTomador).
+      if ((ddTomador.texto ?? '').trim().isNotEmpty) return false;
       limparFormulario();
       return true;
     }
     _tomAnterior = doc; // nova seleção vira o "restaurável" do próximo ciclo
+    _nomePelaMetade = false;
     final selecao = ++_selecao;
     final prestador = app.prestador;
     tomador = soDoc(doc);
@@ -1050,8 +1268,26 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   // - FOCO com cliente selecionado: ZERA o campo na hora (a seleção fica guardada; o
   //   formulário não é mexido). O campo vazio faz o PRÓXIMO clique abrir a lista direto.
   // - FOCO com campo vazio: não mexe em nada.
-  // - SAÍDA sem escolher: restaura o cliente anterior com ATRASO de 0,35 s; escolher um
-  //   item cancela a restauração.
+  // - ESCREVER por cima do nome: não é mais aquele cliente (ListaSuspensa.editavel). Enquanto o campo
+  //   não disser o nome inteiro de um, a nota não sai, nem se salva nem se vincula nada.
+  // - SAÍDA sem escolher, com ATRASO de 0,35 s (escolher um item cancela): se o que está
+  //   escrito é exatamente um cliente da lista, ele é o escolhido. Com o campo vazio, volta o
+  //   anterior. Com parte de um nome, ninguém adivinha: o que já está no formulário fica, e o campo
+  //   continua em vermelho até a pessoa escolher; sem anterior, o texto sai.
+  /// O formulário tem um cliente, mas o campo já não diz o nome dele: a pessoa procura outro.
+  bool get _clienteEmAberto =>
+      (tomador ?? '').isNotEmpty &&
+      ddTomador.valor == null &&
+      (ddTomador.texto ?? '').trim().isNotEmpty;
+
+  /// Com o cliente em aberto, avisa e devolve true: a ação não segue com o anterior.
+  bool _faltaCliente() {
+    if (!_clienteEmAberto) return false;
+    registrar('Emitir: ação recusada, o nome no campo Cliente não é o de um cliente inteiro.');
+    app.toast('Escolha o cliente na lista.', erro: true);
+    return true;
+  }
+
   void _aoFocarTomador() {
     _cancelarTimer();
     final v = ddTomador.valor;
@@ -1059,7 +1295,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     _tomAnterior = v;
     ddTomador.porValorCru(null);
     ddTomador.texto = '';
-    if (_tomTodos.length > _maxOpcoes)
+    if (_tomTodos.length > maximoDeClientes)
       _aplicarFiltro(''); // reabre com a janela inicial
     ddTomador.avisar();
   }
@@ -1073,17 +1309,63 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     );
   }
 
-  void _restaurarTomador() {
+  /// [avisar] falso: quem chamou recusa a ação e já diz o motivo (não saem dois avisos iguais).
+  void _restaurarTomador({bool avisar = true}) {
     _ddTimer = null;
     if (ddTomador.valor != null) return; // uma seleção chegou nesse meio-tempo
+    final escrito = (ddTomador.texto ?? '').trim();
+    final exato = _clienteEscrito(escrito);
+    if (exato != null && exato != _tomAnterior) {
+      registrar('Emitir: cliente escolhido pelo nome escrito no campo.');
+      ddTomador.porValorCru(exato);
+      _aplicarFiltro(''); // garante a opção selecionada na janela atual
+      ddTomador.por(exato);
+      ddTomador.avisar();
+      unawaited(_aoSelecionarTomador(exato));
+      return;
+    }
+    if (exato == null && _clienteEmAberto) {
+      _nomePelaMetade = true;
+      registrar('Emitir: nome incompleto no campo Cliente; o cliente anterior não vale mais.');
+      _atualizar();
+      if (avisar) app.toastAviso('Nenhum cliente selecionado: escolha um nome da lista.');
+      return;
+    }
     final anterior = _tomAnterior;
-    if (anterior == null || anterior.isEmpty) return; // não havia cliente antes
+    if (anterior == null || anterior.isEmpty) {
+      // Não havia cliente antes: um nome solto no campo pareceria um cliente escolhido, com a
+      // lista de serviços vazia.
+      if (escrito.isEmpty) return;
+      registrar('Emitir: texto sem cliente escolhido retirado do campo Cliente.');
+      _aplicarFiltro('');
+      ddTomador.texto = '';
+      ddTomador.avisar();
+      _atualizar();
+      app.toastAviso('Nenhum cliente selecionado: escolha um nome da lista.');
+      return;
+    }
+    _nomePelaMetade = false;
     ddTomador.porValorCru(anterior);
     _aplicarFiltro(''); // garante a opção selecionada na janela atual
     ddTomador.texto =
         _tomTodos.where((t) => t.$1 == anterior).map((t) => t.$2).firstOrNull ??
         '';
     ddTomador.avisar();
+  }
+
+  /// O documento do cliente cujo nome (ou a linha inteira da lista) é exatamente o que está
+  /// escrito no campo; nulo se não houver nenhum ou se houver mais de um.
+  String? _clienteEscrito(String texto) {
+    final escrito = buscaCompacta(texto);
+    if (escrito.isEmpty) return null;
+    String? achado;
+    for (final (doc, _, busca) in _tomTodos) {
+      final igual = busca == escrito || busca == '$escrito${buscaCompacta(doc)}';
+      if (!igual) continue;
+      if (achado != null) return null;
+      achado = doc;
+    }
+    return achado;
   }
 
   // ---- tributação na expansão "Mais campos" ------------------------------------------ //
@@ -1102,6 +1384,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       app.toast('Aguarde: os dados do cliente e do serviço ainda estão carregando.', erro: true);
       return;
     }
+    if (_faltaCliente()) return;
     if (_tribTravado) {
       if ((tomador ?? '').isEmpty || (slug ?? '').isEmpty) {
         app.toast(
@@ -1123,14 +1406,384 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           ? null
           : dataIso(lerDataDoCampo(dataCompetencia.text)));
 
+  /// A competência da nota (hoje, no automático) é da fase sem PIS/COFINS, de 01/03/2027 em diante?
+  bool get _fase2027 => semPisCofins(_competencia ?? dataIso(relogio()));
+  var _fase2027Vista = false;
+
+  /// Passar de 28/02/2027 para 01/03/2027 (ou voltar) muda o PIS/COFINS e as retenções.
+  void _acertarFase() {
+    if (_fase2027Vista != _fase2027 && servico != null && _lendo == 0) _recalcular();
+  }
+
+  /// O programa ficou aberto de um dia para o outro: a competência e a emissão que estavam em
+  /// "hoje" acompanham o dia novo (de 28/02 para 01/03/2027 a competência muda os tributos da nota).
+  /// Data escolhida pela pessoa não muda. Devolve true quando a competência mudou.
+  bool _virarODia() {
+    final hoje = dataBr(relogio());
+    final antes = _camposIniciais[dataCompetencia];
+    if (antes == null || antes == hoje) return false;
+    if (!_dataEmissaoManual) _dataEmissaoAutomatica();
+    _camposIniciais[dataCompetencia] = hoje;
+    if (dataCompetencia.text != antes) return false;
+    dataCompetencia.text = hoje;
+    _recalcularVencimento();
+    registrar('O dia virou com a tela aberta: a competência passou de $antes para $hoje.');
+    return true;
+  }
+
   void _escolherCompetencia() {
-    final inicial = lerDataDoCampo(dataCompetencia.text) ?? DateTime.now();
-    abrirCompetencia(
-      app,
-      inicial,
-      (escolha, _) => dataCompetencia.text = dataBr(escolha),
+    final inicial = lerDataDoCampo(dataCompetencia.text) ?? relogio();
+    abrirCompetencia(app, inicial, (escolha, _) {
+      dataCompetencia.text = dataBr(escolha);
+      _acertarEmissaoComCompetencia(escolha);
+      _recalcularVencimento();
+      _atualizar();
+    });
+  }
+
+  // ---- Data de emissão, Vencimento original e Vincular pagamento ------------------------ //
+
+  /// Um servidor até a 1.1.1.2 não tem nenhum dos três.
+  bool get _comPagamentos => App.pagamentosDisponiveis;
+
+  void _dataEmissaoAutomatica() {
+    _dataEmissaoManual = false;
+    final hoje = dataBr(relogio());
+    _camposIniciais[dataEmissao] = hoje;
+    if (dataEmissao.text != hoje) dataEmissao.text = hoje;
+  }
+
+  void _usarDataEmissao(DateTime dia) {
+    final hoje = DateUtils.dateOnly(relogio());
+    final d = DateUtils.dateOnly(dia);
+    if (d.isBefore(hoje)) {
+      _dataEmissaoManual = true;
+      dataEmissao.text = dataBr(d);
+      registrar('Data de emissão escolhida à mão: ${dataBr(d)} (anterior a hoje).');
+    } else {
+      _dataEmissaoAutomatica();
+      registrar('Data de emissão de volta ao automático (hoje).');
+    }
+    _atualizar();
+  }
+
+  /// O lápis do campo (apagado o tempo todo): abre o calendário; Salvar ou Cancelar devolvem o
+  /// campo ao apagado.
+  void _escolherDataEmissao() =>
+      app.exigirPermissao('emitir.data_emissao', () {
+        final competencia =
+            DateTime.tryParse(_competencia ?? '') ??
+            DateUtils.dateOnly(relogio());
+        _editandoDataEmissao = true;
+        _atualizar();
+        abrirDataEmissao(
+          app,
+          lerDataDoCampo(dataEmissao.text) ?? relogio(),
+          competencia,
+          (dia) {
+            _editandoDataEmissao = false;
+            _usarDataEmissao(dia);
+          },
+          aoCancelar: () {
+            if (!mounted) return;
+            _editandoDataEmissao = false;
+            _atualizar();
+          },
+        );
+      });
+
+  /// A competência nova passou da data de emissão escolhida: a emissão vai junto (E0015).
+  void _acertarEmissaoComCompetencia(DateTime competencia) {
+    if (!_dataEmissaoManual) return;
+    final emissao = lerDataDoCampo(dataEmissao.text);
+    if (emissao != null && !emissao.isBefore(competencia)) return;
+    _usarDataEmissao(competencia);
+    app.toast(
+      'A data de emissão passou para ${dataBr(competencia)}: ela não pode ser anterior à '
+      'competência.',
     );
   }
+
+  /// `['dps','dhEmi','AAAA-MM-DD']` quando a data foi escolhida à mão (só a data: o núcleo põe
+  /// a hora e o fuso, e o protocolo da emissão fica igual numa nova tentativa). Hoje = nada.
+  List<String>? _dhEmiForcado(String? competenciaIso) {
+    if (!_dataEmissaoManual || !_comPagamentos) return null;
+    final d = lerDataDoCampo(dataEmissao.text);
+    final hoje = DateUtils.dateOnly(relogio());
+    if (d == null || d.isAfter(hoje)) {
+      throw const FormatException(
+        'Informe uma data de emissão válida, até a data de hoje.',
+      );
+    }
+    if (competenciaIso != null && dataIso(d).compareTo(competenciaIso) < 0) {
+      throw const FormatException(
+        'A data de emissão não pode ser anterior à competência.',
+      );
+    }
+    if (d == hoje) return null;
+    return ['dps', 'dhEmi', dataIso(d)];
+  }
+
+  /// Locação de imóvel (99.03) e condomínio (99.05) levam o vencimento original na nota.
+  bool get _temVencimento {
+    final c = cTribNac.dd.valor ?? '';
+    return c.startsWith('9903') || c.startsWith('9905');
+  }
+
+  /// Pelo vencimento do serviço como está em "Mais campos" (salvo ou não): a regra automática
+  /// (dia e meses depois da competência) ou a data fixa. Não mexe no que a pessoa escolheu
+  /// nesta emissão.
+  void _recalcularVencimento() {
+    final v = extras.vencimentoNaTela();
+    _vencDosExtras = v;
+    if (!_comPagamentos || _vencManual) return;
+    if (servico == null || !_temVencimento) {
+      vencOriginal.text = '';
+      return;
+    }
+    var iso = '';
+    if (v.automatico) {
+      try {
+        iso = ja<String>('cadastro.calcular_vencimento', {
+          'referencia': _competencia ?? dataIso(relogio()),
+          'dia': v.dia,
+          'meses': v.meses,
+        });
+      } catch (e) {
+        registrar('Vencimento automático do serviço: $e', nivel: 'warning');
+      }
+    } else {
+      iso = _condominio ? v.condominio : v.locacao;
+    }
+    vencOriginal.text = iso.isEmpty ? '' : dataIsoParaBr(iso);
+  }
+
+  void _escolherVencimento() => abrirVencimento(
+    app,
+    lerDataDoCampo(vencOriginal.text),
+    (dia) {
+      vencOriginal.text = dataBr(dia);
+      _vencManual = true;
+      registrar('Vencimento original escolhido nesta emissão: ${dataBr(dia)}.');
+      _atualizar();
+    },
+  );
+
+  /// O vencimento da tela vai forçado (e a regra automática do cadastro fica de fora).
+  List<List<String>> _vencimentoForcado() {
+    if (!_comPagamentos || !_temVencimento) return const [];
+    final d = lerDataDoCampo(vencOriginal.text);
+    if (d == null) return const [];
+    return [
+      [
+        _condominio ? 'IBSCBS.condominios' : 'IBSCBS.imovel.gLocacao',
+        'dVencOrig',
+        dataIso(d),
+      ],
+      ['gui.vencimento', 'automatico', '0'],
+    ];
+  }
+
+  /// Valor líquido da nota sem o que só a SEFIN calcula, em centavos: serviço − descontos − retenções
+  /// federais, como a expansão mostra. O ISS retido e o IBS/CBS vêm de [_valorAReceber].
+  int _liquidoCentavos() {
+    final naoRetido = (ddRet.valor ?? '0') == '0';
+    final contribEfetivo = _contribZero ? _contribZeroVal : cbContrib;
+    final baseRet = _baseDasRetencoes();
+    var v =
+        Dec.ouZero(brlDecimal(vServ.text)) -
+        Dec.ouZero(brlDecimal(vDescInc.text)) -
+        Dec.ouZero(brlDecimal(vDescCond.text));
+    if (!naoRetido) {
+      v = v - Dec.percentual(baseRet, Dec.ouZero(pIrrf.text));
+      if (contribEfetivo) v = v - _contribuicoesRetidas(baseRet);
+    }
+    final c = v.dinheiro().v.toInt();
+    return c < 0 ? 0 : c;
+  }
+
+  var _abrindoVinculo = false;
+
+  bool get _issRetido => (ddRetIss.valor ?? '1') != '1';
+
+  /// O que decide o valor da nota na tela. Mudou depois do vínculo, a conta dele não fecha mais.
+  String get _retratoDoValor => '${_liquidoCentavos()}|$_issRetido|$_fase2027';
+
+  /// O vínculo foi feito com outro valor: a pessoa confere de novo antes de emitir.
+  bool get _vinculoVencido => _vinculo != null && _retratoDoVinculo != _retratoDoValor;
+
+  /// O valor a receber para o Vincular pagamento. Até 28/02/2027 é o líquido da nota, menos o ISS retido
+  /// (com a alíquota do município). De março em diante o IBS e a CBS somam por fora. As duas coisas o
+  /// núcleo estima (leva o tempo de uma consulta). [falta] diz por que o IBS e a CBS ficaram fora da
+  /// estimativa; '' = estão nela ou não se aplicam.
+  Future<_ValorAReceber> _valorAReceber() async {
+    final liquido = _liquidoCentavos();
+    final semIss = _issRetido;
+    if (!_fase2027 && !semIss) return (centavos: liquido, ibsCbs: 0, iss: 0, semIss: false, falta: '');
+    try {
+      final r = await chamar<Map>('emissao.total_estimado', {
+        'prestador': app.prestador,
+        'tomador': tomador,
+        'ambiente': app.ambiente,
+        'servico': slug,
+        'form': coletar(),
+        'extra_overrides': (await _extraSubst()) ?? const [],
+      }).timeout(const Duration(seconds: 15));
+      final iss = (r['iss_retido'] as num?)?.toInt() ?? 0;
+      if (r['estimado'] == true) {
+        return (
+          centavos: (r['centavos'] as num).toInt(),
+          ibsCbs: (r['ibs_cbs'] as num?)?.toInt() ?? 0,
+          iss: iss,
+          semIss: semIss && r['iss_descontado'] != true,
+          falta: '',
+        );
+      }
+      final sairam = iss > 0 && iss < liquido ? iss : 0;
+      return (
+        centavos: liquido - sairam,
+        ibsCbs: 0,
+        iss: sairam,
+        semIss: semIss && sairam == 0,
+        falta: !_fase2027 || r['sem_grupo'] == true
+            ? ''
+            : _ou(r['motivo'], 'Sem a estimativa do IBS e da CBS.'),
+      );
+    } catch (e) {
+      registrar('Vincular pagamento: sem a estimativa do valor a receber ($e).');
+      return (
+        centavos: liquido,
+        ibsCbs: 0,
+        iss: 0,
+        semIss: semIss,
+        falta: _fase2027 ? 'Não foi possível estimar o IBS e a CBS agora.' : '',
+      );
+    }
+  }
+
+  void _abrirVinculo() => app.exigirPermissao('emitir.vincular_pagamento', () async {
+    if (servico == null || (tomador ?? '').isEmpty || (slug ?? '').isEmpty || _abrindoVinculo) {
+      return;
+    }
+    if (_faltaCliente()) return;
+    final selecao = _selecao;
+    _abrindoVinculo = true;
+    if (_fase2027 || _issRetido) _atualizar();
+    final retrato = _retratoDoValor;
+    final _ValorAReceber valor;
+    try {
+      valor = await _valorAReceber();
+    } finally {
+      _abrindoVinculo = false;
+      if (mounted) _atualizar();
+    }
+    final f = servico;
+    // Outro cliente, serviço ou valor enquanto o núcleo estimava: a janela não abre.
+    if (!mounted || selecao != _selecao || f == null || retrato != _retratoDoValor) return;
+    if (valor.centavos <= 0) {
+      app.toast('Informe o valor do serviço antes de vincular o pagamento.', erro: true);
+      return;
+    }
+    abrirVincularPagamento(
+      app,
+      prestador: app.prestador,
+      tomador: tomador!,
+      tomadorNome: xnome,
+      servico: slug!,
+      servicoNome: _ou(f['nome'], slug!),
+      valorNota: valor.centavos,
+      issDescontado: valor.iss,
+      ibsCbs: valor.ibsCbs,
+      semIbsCbs: valor.falta,
+      homologacao: app.ambiente != '1',
+      issRetido: valor.semIss,
+      vencimentoSugerido: dataIso(lerDataDoCampo(vencOriginal.text)),
+      atual: _vinculo,
+      aoConcluir: (v) {
+        _vinculo = v;
+        _retratoDoVinculo = retrato;
+        _atualizar();
+      },
+    );
+  });
+
+  Widget _botaoVinculo() {
+    final v = _vinculo;
+    final pode =
+        servico != null &&
+        (tomador ?? '').isNotEmpty &&
+        (slug ?? '').isNotEmpty &&
+        !_clienteEmAberto &&
+        !_emitindo &&
+        !_abrindoVinculo &&
+        !_travaUi;
+    // Dica só com o botão habilitado: desabilitado, ele não reage ao mouse (regra do kit). Ele
+    // fica onde o cursor descansa depois do login, e foi a dica dele que expôs o travamento de
+    // 18/12/2026 (laço das tarefas de prioridade baixa com dica aberta), corrigido na raiz em
+    // estrategiaDeTarefas (escala.dart).
+    final vencido = _vinculoVencido;
+    // Laranja: já existe pagamento vinculado. Vermelho: ele não fecha mais, e a nota não sai assim.
+    final cor = v == null || !pode
+        ? null
+        : vencido
+        ? Theme.of(context).colorScheme.error
+        : corAviso;
+    final botao = Botao.contorno(
+      _abrindoVinculo
+          ? 'Calculando o valor…'
+          : v == null
+          ? 'Vincular pagamento'
+          : vencido
+          ? 'Rever pagamento'
+          : 'Vinculado · ${reais(v.valor)}',
+      icone: v == null
+          ? Icons.payments_outlined
+          : vencido
+          ? Icons.warning_amber_rounded
+          : Icons.link,
+      cor: cor,
+      borda: cor,
+      desabilitado: !pode,
+      aoClicar: _abrirVinculo,
+      idLayout: 'Emitir.vincularPagamento',
+    );
+    if (!pode) return botao;
+    return comDica(
+      v == null
+          ? 'Opcional: registre em Pagamentos o que o cliente já pagou por esta nota e agende o resto. É só '
+                'para o seu controle: por enquanto, o pagamento não sai na NFS-e.'
+          : vencido
+          ? 'O valor da nota mudou depois do vínculo, que fechou em ${reais(v.valor)}. Clique para '
+                'conferir.'
+          : 'Ao emitir: ${v.resumo} na conta "${v.conta}" de Pagamentos. Clique para alterar.',
+      botao,
+    );
+  }
+
+  /// "Crédito de cliente: R$ 500,00": quanto desta nota o cliente já tinha pago antes dela.
+  Widget _creditoUsado(int centavos) => comDica(
+    'Descontado do crédito que o cliente tem em Pagamentos. É controle seu: não é desconto, não muda o '
+    'valor da nota e não vai para a NFS-e.',
+    Ct(
+      gradiente: fundoDourado,
+      raio: BorderRadius.circular(20),
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      child: lin(
+        [
+          Ico(Icones.credito, tamanho: 18, cor: corDourado, idLayout: 'Emitir.creditoUsado.icone'),
+          Tx(
+            'Crédito de cliente: ${reais(centavos)}',
+            peso: FontWeight.w600,
+            cor: corCredito,
+            idLayout: 'Emitir.creditoUsado',
+          ),
+        ],
+        espaco: 6,
+        justa: true,
+        idLayout: 'Grupo.emitir.creditoUsado',
+      ),
+    ),
+  );
 
   Future<List<String>> _validar(Map<String, dynamic> form) async {
     final prestador = app.prestador;
@@ -1158,6 +1811,11 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       form = coletar();
     } catch (e) {
       app.toast('Não foi possível salvar os dados: $e', erro: true);
+      return;
+    }
+    final faltas = parcelasIncompletas(form);
+    if (faltas.isNotEmpty) {
+      extras.mostrarIncompleta(faltas);
       return;
     }
     // Os campos travam enquanto a gravação anda: o que for gravado é o que está na tela.
@@ -1191,6 +1849,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     app.toast('Dados salvos no serviço.');
     if (!mounted || selecao != _selecao) return;
     servico = form;
+    _recalcularVencimento(); // o vencimento do cadastro pode ter mudado
+    _atualizar();
   }
 
   /// Esc com os tributos em edição: descarta o que não foi salvo e re-trava (a expansão
@@ -1217,21 +1877,30 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
 
   void _classes(String cst, [String escolhida = '']) {
     final ops = cst.isEmpty ? const <Opcao>[] : _opcoesRtc('catalogo.class_options', {'cst': cst});
+    final lista = _filtradas(ops, 'cclasstrib');
     // A classificação em uso só fica se é do mesmo CST (trocar o CST limpa a escolha).
     final doCst = escolhida.startsWith(cst) && cst.isNotEmpty;
-    rtcClasse.opcoes = doCst ? comCodigoEmUso(ops, escolhida) : ops;
+    rtcClasse.opcoes = doCst && !ops.any((o) => o.chave == escolhida)
+        ? comCodigoEmUso(lista, escolhida)
+        : lista;
     rtcClasse.por(rtcClasse.opcoes.any((o) => o.chave == escolhida) ? escolhida : null);
     rtcClasse.avisar();
+    _recalcularAvisosTributos();
   }
 
   static String _brl(Dec d) => decimalBrl(d.fixo2());
 
   /// Recalcula os R$ da expansão e aplica o que o CST e a retenção travam.
   void _recalcular() {
+    _agendarRedutor();
     final cst = ddCst.valor ?? '01';
     final ret = ddRet.valor ?? '0';
-    final semCalc = cst == '00';
+    final fase2027 = _fase2027Vista = _fase2027;
+    // Sem apuração própria: o CST 00 ou a competência de 01/03/2027 em diante.
+    final semCalc = cst == '00' || fase2027;
     final naoRetido = ret == '0';
+    // Até 2026 o CST 00 desmarca a caixa das contribuições; depois, ela é só da CSLL.
+    final contribTravada = naoRetido || (cst == '00' && !fase2027);
     if (naoRetido && !_retZero) {
       _retZero = true;
       _retZeroIrrf = pIrrf.text;
@@ -1243,7 +1912,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       pCsll.text = _retZeroCsll;
       _retZero = false;
     }
-    // CST=00 <-> tributado: zera/restaura a EXIBIÇÃO dos percentuais de PIS/COFINS.
+    // Sem apuração <-> tributado: zera/restaura a EXIBIÇÃO dos percentuais de PIS/COFINS.
     if (semCalc && !_pctZero) {
       _pctZero = true;
       _pctZeroPis = pPis.text;
@@ -1256,11 +1925,11 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       _pctZero = false;
     }
     // CST=00 <-> tributado: desmarca/restaura a EXIBIÇÃO do checkbox de contribuições.
-    if ((semCalc || naoRetido) && !_contribZero) {
+    if (contribTravada && !_contribZero) {
       _contribZero = true;
       _contribZeroVal = cbContrib;
       cbContrib = false;
-    } else if (!semCalc && !naoRetido && _contribZero) {
+    } else if (!contribTravada && _contribZero) {
       cbContrib = _contribZeroVal;
       _contribZero = false;
     }
@@ -1282,7 +1951,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     lPis.text = semCalc ? zero : _brl(vpis);
     lCofins.text = semCalc ? zero : _brl(vcofins);
     lIrrf.text = naoRetido ? zero : _brl(virrf);
-    lCsll.text = (naoRetido || semContrib) ? zero : _brl(vcsll);
+    lCsll.text = (naoRetido || semContrib || !_retidas.csll) ? zero : _brl(vcsll);
     lContrib.text = (naoRetido || semContrib) ? zero : _brl(contrib);
     final irrfZerado = !naoRetido && baseRet.positivo && !virrf.positivo;
     final contribZerada = !naoRetido && !semContrib && baseRet.positivo && !contrib.positivo;
@@ -1293,7 +1962,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         : contribZerada
         ? 'Contribuições sociais de R\$ 0,00 não vão na nota: a SEFIN não aceita retenção zerada.'
         : null;
-    _dicaContrib = (semCalc && _contribZero && _contribZeroVal)
+    _dicaContrib = (cst == '00' && !fase2027 && _contribZero && _contribZeroVal)
         ? 'CST 00 não apura PIS/COFINS, mas a retenção gravada no cadastro do serviço '
               'CONTINUA devida e é transmitida na nota.'
         : null;
@@ -1320,16 +1989,26 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       ? _baseDosTributos()
       : Dec.ouZero(brlDecimal(vServ.text));
 
-  /// PIS + COFINS + CSLL retidos, cada um arredondado antes de somar (como o núcleo).
-  Dec _contribuicoesRetidas(Dec base) =>
-      (Dec.percentual(base, Dec.ouZero(_pctPis)) +
-              Dec.percentual(base, Dec.ouZero(_pctCofins)) +
-              Dec.percentual(base, Dec.ouZero(pCsll.text)))
-          .dinheiro();
+  /// O que o tipo de retenção escolhido retém nesta competência.
+  ({bool pis, bool cofins, bool csll}) get _retidas =>
+      retidasNaFonte(ddRet.valor ?? '0', fase2027: _fase2027);
+
+  /// As contribuições retidas (PIS, COFINS e CSLL, conforme o tipo; só a CSLL de 01/03/2027 em diante),
+  /// cada uma arredondada antes de somar (como o núcleo).
+  Dec _contribuicoesRetidas(Dec base) {
+    final r = _retidas;
+    var v = Dec.zero;
+    if (r.pis) v = v + Dec.percentual(base, Dec.ouZero(_pctPis));
+    if (r.cofins) v = v + Dec.percentual(base, Dec.ouZero(_pctCofins));
+    if (r.csll) v = v + Dec.percentual(base, Dec.ouZero(pCsll.text));
+    return v.dinheiro();
+  }
 
   /// Condomínio: o valor da nota e os descontos são as somas das cobranças e dos descontos
   /// lançados no cadastro do cliente — aqui só se vê.
   bool get _condominio => (cTribNac.dd.valor ?? '').startsWith('9905');
+  bool get _imovel => (cTribNac.dd.valor ?? '').startsWith('9903');
+  bool get _bemMovel => (cTribNac.dd.valor ?? '') == '990401';
 
   /// Operações 99.xx (locação, cessão, condomínio) não têm ISSQN: a SEFIN só aceita
   /// "4 - Não Incidência" sem retenção (E0532/E0580). A tela usa e trava esse par.
@@ -1353,6 +2032,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// Carrega o serviço escolhido no corpo da emissão (a expansão volta TRAVADA). Devolve true
   /// quando o serviço ficou na tela (false: a leitura falhou ou outra seleção tomou o lugar).
   Future<bool> carregarServico(String? novo) async {
+    if (subst == null) _virarODia();
     final selecao = ++_selecao;
     slug = novo;
     _tribTravado = true;
@@ -1403,6 +2083,14 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       cbContrib = true;
       cbRetAbate = true;
       _semProcuradores();
+      _vinculo = null;
+      _vencManual = false;
+      vencOriginal.text = '';
+      extras.carregar(const {});
+      _compat = const {};
+      cNbs.limitar(const {});
+      _mostrarTodosTributos = false;
+      _avisosTributos = const [];
       _avisarListas();
       _recalcular();
       return true;
@@ -1480,6 +2168,12 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     rtcIndOp.por(s('rtc_cIndOp'));
     rtcCst.por(s('rtc_CST'));
     rtcClasse.porValorCru(s('rtc_cClassTrib'));
+    // Uma escolha salva fora do Anexo VIII continua visível (como no cadastro do serviço).
+    _atualizarCompatibilidade();
+    _mostrarTodosTributos =
+        _foraDoAnexo('indop', s('rtc_cIndOp')) ||
+        _foraDoAnexo('csts', s('rtc_CST')) ||
+        _foraDoAnexo('cclasstrib', s('rtc_cClassTrib'));
     _tabelasVistas = '';
     _atualizarTabelasRtc();
     destTipo.por(s('dest_tipo').isEmpty ? 'CNPJ' : s('dest_tipo'));
@@ -1495,6 +2189,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         (s('incluir_contrib').isEmpty ? '1' : s('incluir_contrib')).trim() !=
         '0';
     cbRetAbate = s('ret_abate_desconto').trim() != '0';
+    extras.carregar(f);
     _aplicarProcuradores(s('cert_procurador'), procuradores.$1, procuradores.$2);
     // Percentuais exibidos SEMPRE com vírgula (mesmo que a configuração use ponto).
     String pct(String sobra, String herdado) => pctVirgula(
@@ -1507,6 +2202,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     pFed.text = pct('ov_pTotTribFed', 'pTotTribFed');
     pEst.text = pct('ov_pTotTribEst', 'pTotTribEst');
     pMun.text = pct('ov_pTotTribMun', 'pTotTribMun');
+    _vinculo = null; // outro serviço: o vínculo era do anterior
+    _vencManual = false;
+    _recalcularVencimento();
     _avisarListas();
     _recalcular();
     return true;
@@ -1684,7 +2382,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             idLayout: 'TamanhosEmitir.rotuloProcuradorSumiu',
           ),
       ],
-      espaco: 12,
+      espaco: Medida.espacoEntreCampos,
       quebra: true,
       idLayout: 'Grupo.emitir.lin.procurador',
     );
@@ -1745,7 +2443,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                   color: esquema.primary,
                   size: 20,
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: Medida.espacoEntreCampos),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -1823,6 +2521,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   final _camposIniciais = <TextEditingController, String>{};
   List<TextEditingController> get _camposRascunho => [
     dataCompetencia,
+    dataEmissao,
     xDesc,
     vServ,
     vDescInc,
@@ -1852,6 +2551,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       gruposSel != null ||
       (slug ?? '').isNotEmpty ||
       subst != null ||
+      _vinculo != null ||
       _camposRascunho.any(
         (c) => c.text.trim() != (_camposIniciais[c] ?? '').trim(),
       ) ||
@@ -1869,6 +2569,12 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       return;
     }
     if (_emitindo || _travaUi || app.ocupado) return;
+    _limparTela();
+  }
+
+  /// Volta a tela ao começo: sem cliente, serviço, substituição, filtro de grupo nem a
+  /// expansão aberta ("Cancelar emissão" e depois de uma emissão concluída).
+  void _limparTela() {
     FocusManager.instance.primaryFocus?.unfocus();
     subst = null;
     gruposSel = null;
@@ -1880,15 +2586,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     ddTomador.avisar();
     ddGrupo.por(todos);
     ddGrupo.avisar();
+    // Fecha de verdade: só a marca deixava o painel aberto com o rodapé de painel fechado.
     _tribAberto = false;
+    _expansao.collapse();
     recarregarTomadores();
     _atualizar();
   }
 
   void limparFormulario() {
-    final hoje = dataBr(DateTime.now());
+    final hoje = dataBr(relogio());
     _camposIniciais[dataCompetencia] = hoje;
     if (dataCompetencia.text != hoje) dataCompetencia.text = hoje;
+    _dataEmissaoAutomatica();
+    _vinculo = null;
     servico = null;
     tomador = null;
     slug = null;
@@ -1913,15 +2623,15 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final pendentes = naoSelecionadas([
       (cTribNac.dd, 'Código de Tributação Nacional'),
       (cNbs.dd, 'Item da NBS'),
-      (ddCst, 'Situação Tributária do PIS/COFINS (CST)'),
+      (ddCst, 'Situação tributária do PIS/COFINS (CST)'),
       (ddRet, 'Tipo de retenção do PIS/COFINS/CSLL'),
       (ddIss, 'Tributação do ISSQN'),
       (ddRetIss, 'Retenção do ISSQN'),
       (rtcIndDest, 'Destinatário é o próprio adquirente?'),
       (rtcIndOp, 'Indicador da operação (cIndOp)'),
-      (rtcCst, 'Situação tributária IBS/CBS (CST)'),
-      (rtcClasse, 'Classificação tributária IBS/CBS'),
-      if (rtcIndDest.valor == '1') (destTipo, 'Documento do destinatário'),
+      (rtcCst, 'Situação tributária do IBS/CBS (CST)'),
+      (rtcClasse, 'Classificação tributária do IBS/CBS'),
+      if (rtcIndDest.valor == '1') (destTipo, 'Tipo do destinatário'),
     ]);
     if (pendentes.isNotEmpty) {
       throw ErroNucleo(
@@ -1961,6 +2671,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         ? '1'
         : '0';
     f['ret_abate_desconto'] = cbRetAbate ? '1' : '0';
+    extras.gravar(f);
     f['ov_pAliqPis'] = sobraPercentual(_pctPis, _tribGlob['pAliqPis']);
     f['ov_pAliqCofins'] = sobraPercentual(_pctCofins, _tribGlob['pAliqCofins']);
     f['ov_pIRRF'] = sobraPercentual(_pctIrrf, _tribGlob['irrf']);
@@ -1985,26 +2696,38 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   /// Na hora no Windows; no navegador, a substituição pergunta ao servidor.
   FutureOr<List<Object?>?> _extraSubst([Map<String, dynamic>? s]) {
     final sub = s ?? subst;
+    final vencimento = _vencimentoForcado();
     if (sub == null) {
-      if (dataCompetencia.text.trim().isEmpty) return null;
-      final data = lerDataDoCampo(dataCompetencia.text);
-      final hoje = DateTime.now();
-      if (data == null ||
-          data.isAfter(DateTime(hoje.year, hoje.month, hoje.day))) {
-        throw const FormatException(
-          'Informe uma competência válida, até a data de hoje.',
-        );
+      final extra = <Object?>[];
+      final hoje = DateUtils.dateOnly(relogio());
+      var competencia = dataIso(hoje);
+      if (dataCompetencia.text.trim().isNotEmpty) {
+        final data = lerDataDoCampo(dataCompetencia.text);
+        if (data == null || data.isAfter(hoje)) {
+          throw const FormatException(
+            'Informe uma competência válida, até a data de hoje.',
+          );
+        }
+        competencia = dataIso(data);
+        extra.add(['dps', 'dCompet', competencia]);
       }
-      return [
-        ['dps', 'dCompet', dataIso(data)],
-      ];
+      final emissao = _dhEmiForcado(competencia);
+      if (emissao != null) extra.add(emissao);
+      extra.addAll(vencimento);
+      return extra.isEmpty ? null : extra;
     }
-    return agora<List>('emissao.subst_overrides', {
+    final emissao = _dhEmiForcado(_imutavel('dCompet'));
+    final base = agora<List>('emissao.subst_overrides', {
       'chave': sub['chave'],
       'c_motivo': sub['cMotivo'],
       'x_motivo': sub['xMotivo'] ?? '',
       'imutaveis': _imutaveis(sub),
     });
+    if (emissao == null && vencimento.isEmpty) return base;
+    return emSeguida(
+      base,
+      (List l) => <Object?>[...l, ?emissao, ...vencimento],
+    );
   }
 
   // ---- pré-visualização --------------------------------------------------------------- //
@@ -2056,6 +2779,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       // Na thread do núcleo: montar, validar no XSD e assinar leva centenas de ms, e a tela
       // não pode parar esperando (no modo normal, agora/ja rodaria na thread da tela).
       pv = Map<String, dynamic>.from(await chamar<Map>('emissao.preview', argumentos));
+    } on FormatException catch (e) {
+      app.toast(e.message, erro: true);
+      return;
     } catch (e) {
       app.toast('$e', erro: true);
       return;
@@ -2072,12 +2798,29 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
   }
 
   Future<bool> _pronto() async {
+    // Clicou logo depois de sair do campo Cliente: resolve agora o que esperaria 0,35 s.
+    if (_ddTimer != null) {
+      _cancelarTimer();
+      _restaurarTomador(avisar: false);
+    }
+    if (_faltaCliente()) return false;
     if (app.prestador.isEmpty) {
       app.toast('Selecione um prestador.', erro: true);
       return false;
     }
     if (_lendo > 0 || _salvandoTrib) {
       app.toast('Aguarde: os dados do cliente e do serviço ainda estão carregando.', erro: true);
+      return false;
+    }
+    if (subst == null && _virarODia()) {
+      app.toast('O dia virou: a competência passou para ${dataCompetencia.text}. Confira e clique de novo.', erro: true);
+      _atualizar();
+      return false;
+    }
+    try {
+      _dhEmiForcado(subst != null ? _imutavel('dCompet') : _competencia);
+    } on FormatException catch (e) {
+      app.toast(e.message, erro: true);
       return false;
     }
     // Sempre relido do banco: o certificado pode ter sido excluído com esta tela aberta.
@@ -2108,8 +2851,9 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       );
       return false;
     }
+    // De novo aqui: a pessoa pode ter mexido no campo Cliente durante a espera.
     if ((tomador ?? '').isEmpty || ddTomador.valor == null) {
-      app.toast('Selecione um cliente (tomador).', erro: true);
+      app.toast('Selecione um cliente.', erro: true);
       return false;
     }
     if (servico == null || (slug ?? '').isEmpty) {
@@ -2188,6 +2932,15 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
       return _liberar();
     }
+    // Os pagamentos fecharam com outro valor: a conta não bateria com a nota.
+    if (_comPagamentos && subst == null && _vinculoVencido) {
+      app.toast(
+        'O valor da nota mudou depois do vínculo, que fechou em ${reais(_vinculo!.valor)}. Clique em '
+        '"Rever pagamento" e confira antes de emitir.',
+        erro: true,
+      );
+      return _liberar();
+    }
     // Mantém o salvamento de descrição/valor ao clicar Emitir. Os tributos estão travados
     // aqui e qualquer edição deles já exigiu "Salvar tributos". No Modo Cliente a gravação
     // espera a conexão voltar, se ela cair no meio (sem desistir em 3 s).
@@ -2214,7 +2967,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final producao = app.ambiente == ambProducao;
     final cor = producao ? Colors.green.shade700 : Colors.red.shade700;
 
-    void confirmar() {
+    void confirmar(List<String> avisosDaHora) {
       late final Dialogo d;
       final vBrl = decimalBrl(form['vServ'] as String);
       final assinaComo = _assinaComo;
@@ -2238,6 +2991,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 idLayout: 'TamanhosEmitir.rotuloAMBIENTEAmb',
               ),
             ),
+            for (final aviso in avisosDaHora) CaixaAvisoRelogio(aviso),
             if (subst != null)
               Ct(
                 cor: Colors.orange.shade50,
@@ -2313,6 +3067,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                     .altura,
                 idLayout: 'TamanhosEmitir.rotuloDescontoCondicionadoDecimalBrlFormVDescCondAsString',
               ),
+            if (_dataEmissaoManual && _comPagamentos)
+              Tx(
+                'Data de emissão: ${dataEmissao.text} (anterior a hoje)',
+                peso: FontWeight.w600,
+                cor: corAviso,
+                idLayout: 'Emitir.confirmar.dataEmissao',
+              ),
+            if (_vinculo != null && _comPagamentos && subst == null)
+              Tx(
+                'Pagamentos: ${_vinculo!.resumo} (conta "${_vinculo!.conta}"). Só para o seu controle: não '
+                'sai na NFS-e.',
+                idLayout: 'Emitir.confirmar.pagamentos',
+              ),
             Tx(
               'Esta ação transmite a DPS à SEFIN e não pode ser desfeita.'
               '${producao ? '' : ' É uma emissão de teste.'}',
@@ -2363,14 +3130,27 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           return _liberar();
         }
         if (!await salvarDados()) return _liberar();
+        // A nota leva a data e a hora do relógio: com ele errado, a confirmação avisa.
+        final avisosDaHora = await app.relogio.antesDeEmitir();
         if (!mounted) return;
         if (selecao != _selecao) {
           app.toast('O cliente ou o serviço mudou. Confira e clique de novo.', erro: true);
           return _liberar();
         }
-        confirmar();
+        confirmar(avisosDaHora);
       }, aoCancelar: _liberar);
     }, aoCancelar: _liberar);
+  }
+
+  /// A nota foi emitida: a tela volta ao começo, pronta para a próxima. Só se ela ainda mostra
+  /// a nota que foi emitida (a pessoa pode ter trocado de cliente ou de serviço no meio).
+  void _limparDepoisDaEmissao(String op, String prest, String tom, String serv) {
+    if (!mounted || app.prestador != prest || tomador != tom || slug != serv) {
+      registrar('[$op] Tela de emissão mantida: o cliente ou o serviço mudou durante o envio.');
+      return;
+    }
+    _limparTela();
+    registrar('[$op] Tela de emissão limpa depois da emissão.');
   }
 
   /// Devolve a tela Emitir ao estado utilizável.
@@ -2408,10 +3188,18 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final nome = xnome;
     final sub = subst == null ? null : Map<String, dynamic>.of(subst!);
     final amb = ambRotulos[ambCod] ?? '';
+    final vinculo = _comPagamentos && sub == null ? _vinculo : null;
+    final pagamentos = vinculo?.paraNucleo(
+      servicoNome: _ou(servico?['nome'], serv),
+      tomadorNome: nome,
+      competencia: (_competencia ?? dataIso(relogio())).substring(0, 7),
+    );
     registrar(
       '[$op] Emissão iniciada: prestador=$prest tomador=$tom serviço=$serv '
       'ambiente=$ambCod valor=${form['vServ']}'
-      '${sub != null ? ' SUBSTITUI chave=${sub['chave']}' : ''}',
+      '${sub != null ? ' SUBSTITUI chave=${sub['chave']}' : ''}'
+      '${_dataEmissaoManual ? ' dataEmissao=${dataEmissao.text}' : ''}'
+      '${vinculo != null ? ' pagamentos=${vinculo.pagamentos.length} agendamentos=${vinculo.agendamentos.length} (${reais(vinculo.valor)})' : ''}',
     );
     // Aviso de progresso: fica na tela até a transmissão terminar.
     final ht = app.toastProgresso(
@@ -2441,6 +3229,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             'ambiente': ambCod,
             'protocolo': protocolo,
             'extra_overrides': (await _extraSubst(sub)) ?? const [],
+            'pagamentos': ?pagamentos,
           }),
         );
         oficial = Map<String, dynamic>.from(
@@ -2475,6 +3264,23 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           app.refazerAvisoFila?.call();
           app.notasMudaram();
           if (sub != null) _limparSubstSeFor(sub['chave'] as String);
+          // Em contingência os pagamentos já ficaram com a DPS: noutra emissão, seriam lançados de novo.
+          if (vinculo != null) {
+            final r = dados['pagamentos'];
+            final gravados = r is Map;
+            registrar(
+              '[$op] Pagamentos vinculados à DPS nº ${dados['n_dps']} em contingência: '
+              '${gravados ? 'registrados na conta ${r['conta']}' : dados['pagamentos_erro'] ?? 'na fila'}.',
+            );
+            app.toast(
+              'Os pagamentos ficaram guardados com a DPS${gravados ? ', na conta "${r['nome']}" de Pagamentos' : ''}, '
+              'e passam para a NFS-e quando ela sair.',
+            );
+            if (identical(_vinculo, vinculo)) {
+              _vinculo = null;
+              _atualizar();
+            }
+          }
         } else if (e.tipo == 'EmissionRejected') {
           app.toastFim(
             ht,
@@ -2486,7 +3292,14 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             'HTTP ${dados['status_code']}): $e',
             nivel: 'error',
           );
-          _mostrarErro('$e', dados: dados);
+          _mostrarErro(
+            '$e',
+            dados: dados,
+            // A SEFIN já tem outra nota com este número: a numeração se acerta na hora.
+            numeracao: dados['numero_de_outra_nota'] == true
+                ? (prestador: prest, ambiente: ambCod, nDps: '${dados['n_dps'] ?? ''}')
+                : null,
+          );
         } else {
           app.toastFim(
             ht,
@@ -2545,6 +3358,46 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         aviso: cofrePendente,
       );
       app.notasMudaram(); // nova nota: Consulta e Cofre recarregam ao abrir
+      // A data de emissão escolhida à mão vale só para esta nota.
+      if (_dataEmissaoManual) {
+        _dataEmissaoAutomatica();
+        _atualizar();
+      }
+      _limparDepoisDaEmissao(op, prest, tom, serv);
+      if (vinculo != null) {
+        final erroPagamentos = resultado['pagamentos_erro'];
+        if (erroPagamentos is String && erroPagamentos.isNotEmpty) {
+          registrar(
+            '[$op] Pagamentos vinculados NÃO registrados: $erroPagamentos',
+            nivel: 'error',
+          );
+          app.toast(
+            'NFS-e emitida, mas os pagamentos ainda não foram registrados: $erroPagamentos '
+            'O programa tenta de novo sozinho quando você abrir Pagamentos.',
+            erro: true,
+          );
+        } else {
+          final r = (resultado['pagamentos'] as Map?) ?? const {};
+          final ajuste = (r['ajuste'] as num?)?.toInt() ?? 0;
+          final diferenca = vinculo.agendamentos.isNotEmpty
+              ? 'a diferença entrou no último agendamento'
+              : ajuste > 0
+              ? 'a diferença ficou em aberto, com vencimento hoje'
+              : 'o recebido ficou como você informou';
+          registrar(
+            '[$op] Pagamentos vinculados registrados na conta ${r['conta']}: '
+            'lançamentos ${r['lancamentos'] ?? 'já gravados'}, ajuste ${reais(ajuste)}.',
+          );
+          app.toast(
+            'Pagamentos registrados na conta "${r['nome'] ?? vinculo.conta}".'
+            '${ajuste == 0 ? '' : ' A nota saiu ${reais(ajuste.abs())} ${ajuste > 0 ? 'acima' : 'abaixo'} do estimado: $diferenca.'}',
+          );
+        }
+        if (identical(_vinculo, vinculo)) {
+          _vinculo = null;
+          _atualizar();
+        }
+      }
       // Primeira NFS-e em produção: a janela de doação com fogos, uma vez só, depois de fechar o
       // resultado (nunca no meio da emissão).
       final lembrarDoacao = await doacaoAposEmissao(producao: ambCod == '1');
@@ -2651,6 +3504,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       'para concluir o download automaticamente.',
       erro: true,
     );
+    // A nota existe na SEFIN: a tela limpa, como depois de uma emissão concluída.
+    _limparDepoisDaEmissao(ctx.op, ctx.prest, ctx.tomador, ctx.slug);
     app.refazerAvisoFila?.call();
     if (app.prestador == ctx.prest && app.navAtual == 2)
       app.recarregarConsulta?.call();
@@ -2832,12 +3687,38 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     final email = resultado['email'] is Map
         ? Map<String, dynamic>.from(resultado['email'] as Map)
         : null;
-    // Só o OK: abrir XML/DANFSe e reenviar e-mail ficam na Consulta. Esc, ENTER e o "X" do
-    // título também fecham.
+    final ambiente = switch ('${oficial['tipoAmbiente'] ?? ''}') {
+      '1' => 'Produção',
+      '2' => 'Homologação',
+      _ => '',
+    };
+    // À esquerda, a DANFSe e o XML da nota (do banco de notas, como na Consulta); à direita, o
+    // OK. Reenviar o e-mail fica na Consulta. Esc, ENTER e o "X" do título também fecham.
     app.mostrarDialogo(
       Dialogo(
         marcador: '_enter_fecha_',
         aoFechar: aoFechar,
+        acaoEsquerda: chave == '?'
+            ? null
+            : (_) => lin(
+                [
+                  Botao.texto(
+                    'Visualizar DANFSe',
+                    icone: Icons.picture_as_pdf_outlined,
+                    aoClicar: () => abrirDanfse(app, chave, rotulo: 'NFS-e nº $numero'),
+                    idLayout: 'Emitir.resultado.danfse',
+                  ),
+                  Botao.texto(
+                    'Baixar XML',
+                    icone: Icons.download_for_offline_outlined,
+                    aoClicar: () => unawaited(
+                      baixarXmlDaNota(app, chave: chave, numero: numero, ambiente: ambiente),
+                    ),
+                    idLayout: 'Emitir.resultado.xml',
+                  ),
+                ],
+                idLayout: 'Grupo.emitir.resultado.arquivos',
+              ),
         titulo: (_) => app.tituloComX('Emissão concluída'),
         largura: 520,
         conteudo: (_) => col(
@@ -2853,12 +3734,40 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 idLayout: 'TamanhosEmitir.rotuloNFSENoNumeroEmitida',
               ),
             ], idLayout: 'Grupo.emitir.lin.1'),
-            Tx(
-              'Chave de acesso:\n$chave',
-              selecionavel: true,
-              largura: TamanhosEmitir.rotuloChaveDeAcessoNChave.largura,
-              altura: TamanhosEmitir.rotuloChaveDeAcessoNChave.altura,
-              idLayout: 'TamanhosEmitir.rotuloChaveDeAcessoNChave',
+            col(
+              [
+                const Tx('Chave de acesso:', idLayout: 'Texto.emitir.resultado.chave'),
+                lin(
+                  [
+                    Flexible(
+                      child: Tx(
+                        chave,
+                        selecionavel: true,
+                        largura: TamanhosEmitir.rotuloChaveDeAcessoNChave.largura,
+                        altura: TamanhosEmitir.rotuloChaveDeAcessoNChave.altura,
+                        idLayout: 'TamanhosEmitir.rotuloChaveDeAcessoNChave',
+                      ),
+                    ),
+                    if (chave != '?')
+                      BotaoCopiar(
+                        app: app,
+                        texto: chave,
+                        oQue: 'Copiar chave de acesso',
+                        copiado: 'Chave de acesso copiada',
+                        tamanho: 14,
+                        estilo: estiloCopiarNoTexto,
+                        largura: TamanhosEmitir.botaoCopiarChaveAoLado.largura,
+                        altura: TamanhosEmitir.botaoCopiarChaveAoLado.altura,
+                        idLayout: 'TamanhosEmitir.botaoCopiarChaveAoLado',
+                      ),
+                  ],
+                  espaco: 4,
+                  idLayout: 'Grupo.emitir.resultado.chave',
+                ),
+              ],
+              justa: true,
+              espaco: 0,
+              idLayout: 'Grupo.emitir.resultado.colunaChave',
             ),
             if (resultado['recuperada_e0014'] == true)
               // A nota NÃO foi gerada agora: a SEFIN respondeu que a DPS já tinha sido
@@ -2969,12 +3878,70 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     );
   }
 
+  /// A SEFIN tem outra nota com o número da DPS recusada: sincroniza o Cofre (só com a permissão;
+  /// o núcleo respeita o limite de consultas do ADN e não sincroniza duas vezes ao mesmo tempo)
+  /// para saber até onde os números já foram usados, e passa o próximo número para depois deles.
+  /// Sem sincronizar, pula ao menos o número recusado: se o seguinte também já foi usado, a
+  /// próxima recusa pula mais um. Devolve o texto para a janela da falha e se o próximo número
+  /// foi acertado.
+  Future<({String texto, bool acertou})> _acertarNumeracao(
+    ({String prestador, String ambiente, String nDps}) n,
+  ) async {
+    var cofre = 'sem permissão';
+    if (app.temPermissao('cofre.sincronizar')) {
+      registrar('[emitir] DPS ${n.nDps} já usada na SEFIN: sincronizando o Cofre (ambiente ${n.ambiente}).');
+      try {
+        final r = await chamar<Map>('cofre.sincronizar', {'dono': n.prestador, 'amb': n.ambiente});
+        cofre = 'sincronizado (${r['novas'] ?? 0} nota(s) nova(s))';
+      } on ErroNucleo catch (e) {
+        // Consulta recente (limite do ADN), outra sincronização em andamento, sem rede…
+        cofre = e.tipo == 'CofreRecente' ? 'consultado há pouco' : 'não sincronizado';
+        registrar('[emitir] Cofre não sincronizado para acertar a numeração: $e', nivel: 'warning');
+      } catch (e) {
+        cofre = 'não sincronizado';
+        registrar('[emitir] Cofre não sincronizado para acertar a numeração: $e', nivel: 'warning');
+      }
+    }
+    try {
+      final r = await chamar<Map>('emissao.pular_numeros_usados', {
+        'prestador': n.prestador,
+        'ambiente': n.ambiente,
+        'n_dps': n.nDps,
+      });
+      final proximo = r['proximo'];
+      registrar(
+        '[emitir] Numeração acertada depois da DPS ${n.nDps}: Cofre $cofre, '
+        'com nota até ${r['com_nota_ate']}, próximo ${r['proximo_antes']} -> $proximo.',
+      );
+      final sincronizou = cofre.startsWith('sincronizado') || cofre == 'consultado há pouco';
+      // "DPS", não "nota": o número da NFS-e é outro (a SEFIN numera a nota).
+      return (
+        texto: sincronizou
+            ? 'Numeração acertada pelo Cofre: a próxima DPS sai com o nº $proximo.'
+            : 'A próxima DPS sai com o nº $proximo. Sem ${cofre == 'sem permissão' ? 'permissão para sincronizar' : 'sincronizar'} '
+                  'o Cofre, ele pode já ter sido usado: se a SEFIN recusar de novo, o número '
+                  'seguinte é tentado.',
+        acertou: true,
+      );
+    } catch (e) {
+      registrar('[emitir] Falha ao acertar a numeração depois da DPS ${n.nDps}: $e', nivel: 'error');
+      return (texto: 'Não foi possível acertar a numeração: $e', acertou: false);
+    }
+  }
+
   void _mostrarErro(
     String mensagem, {
     Map<String, dynamic> dados = const {},
     String? detalhes,
     String? numeroEmitida,
+    ({String prestador, String ambiente, String nDps})? numeracao,
   }) {
+    // Número de DPS já usado: o andamento do acerto aparece na janela.
+    var acerto = numeracao == null ? null : 'Acertando a numeração…';
+    var acertando = numeracao != null;
+    // Acertada a numeração, sai da mensagem a orientação de acertar à mão (o núcleo manda a frase
+    // à parte em "orientacao").
+    var texto = mensagem;
     final caminhoLog = dados['log_path'] as String?;
     final registro = dados['log_emissao'];
     final temLog = registro is Map || (caminhoLog ?? '').isNotEmpty;
@@ -3000,8 +3967,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
       justa: true,
       idLayout: 'Grupo.emitir.lin.3',
     );
-    app.mostrarDialogo(
-      Dialogo(
+    late final Dialogo d;
+    d = Dialogo(
         titulo: (_) => app.tituloComX(titulo),
         largura: 560,
         conteudo: (_) => col(
@@ -3026,12 +3993,29 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 ),
               ),
             Tx(
-              mensagem,
+              texto,
               selecionavel: true,
               largura: TamanhosEmitir.rotuloMensagem.largura,
               altura: TamanhosEmitir.rotuloMensagem.altura,
               idLayout: 'TamanhosEmitir.rotuloMensagem',
             ),
+            if (acerto != null)
+              lin(
+                [
+                  acertando
+                      ? anel(tamanho: 16, traco: 2)
+                      : Ico(Icons.tune, tamanho: 18, idLayout: 'Emitir.falha.numeracao.icone'),
+                  Expanded(
+                    child: Tx(
+                      acerto!,
+                      peso: FontWeight.w600,
+                      idLayout: 'Emitir.falha.numeracao',
+                    ),
+                  ),
+                ],
+                cruzado: CrossAxisAlignment.start,
+                idLayout: 'Grupo.emitir.falha.numeracao',
+              ),
             if ((detalhes ?? '').isNotEmpty)
               ExpansionTile(
                 maintainState: false,
@@ -3074,6 +4058,20 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               },
               idLayout: 'Emitir.botaoAbrirOrigemBloqueio',
             ),
+          // Configurações › Ambiente, onde fica a numeração (só para quem abre Configurações).
+          if (numeracao != null &&
+              app.abrirAmbiente != null &&
+              app.temPermissao(App.modulosNavegacao[3]))
+            Botao.texto(
+              'Abrir Configurações › Ambiente',
+              icone: Icons.tune,
+              aoClicar: () {
+                registrar('[emitir] Falha da DPS ${numeracao.nDps}: abrindo Configurações › Ambiente.');
+                app.fecharEsta(d);
+                app.abrirAmbiente?.call();
+              },
+              idLayout: 'Emitir.falha.abrirAmbiente',
+            ),
           if (temLog)
             Botao.texto(
               'Abrir log',
@@ -3091,7 +4089,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             ),
         ],
         idLayout: 'Janela.emitir.Dialogo.6',
-      ),
+      );
+    app.mostrarDialogo(d);
+    if (numeracao == null) return;
+    unawaited(
+      _acertarNumeracao(numeracao).then((r) {
+        acerto = r.texto;
+        acertando = false;
+        final orientacao = '${dados['orientacao'] ?? ''}';
+        if (r.acertou && orientacao.isNotEmpty) {
+          texto = mensagem.replaceFirst(orientacao, '').trim();
+        }
+        if (d.aberto) d.atualizar();
+      }),
     );
   }
 
@@ -3109,6 +4119,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     bool maiusculas = false,
     bool recalcula = false,
     String? rotuloNaBorda,
+    ValueChanged<String>? aoMudar,
   }) => CampoTexto(
     controle: c,
     rotulo: rotulo,
@@ -3122,7 +4133,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
     somenteLeitura: leitura,
     textoSufixo: pct ? const Tx('%', idLayout: 'Texto.emitir.texto2760') : null,
     mascara: pct ? pctVirgula : (maiusculas ? (s) => s.toUpperCase() : null),
-    aoMudar: recalcula ? (_) => _recalcular() : null,
+    aoMudar: recalcula ? (_) => _recalcular() : aoMudar,
     idLayout: tamanho.id,
   );
 
@@ -3161,7 +4172,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
 
   Widget _maisCampos() {
     final t = _tribTravado;
-    final semCalc = (ddCst.valor ?? '01') == '00';
+    final fase2027 = _fase2027;
+    final semCalc = fase2027 || (ddCst.valor ?? '01') == '00';
     final naoRetido = (ddRet.valor ?? '0') == '0';
     // SUBSTITUIÇÃO: a SEFIN não deixa mudar o código de tributação nem o local da prestação
     // — mesmo com a expansão liberada, esses campos ficam travados.
@@ -3177,15 +4189,38 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
         c.dd.avisar();
         if (identical(c, cTribNac)) {
           _acertarIssqnDoCodigo();
-          setState(() {}); // trava ou libera os campos do ISSQN
+          if (_imovel || _condominio) {
+            // O município do imóvel e o local da operação são o mesmo: o que já estiver
+            // preenchido completa o outro (como no cadastro do serviço).
+            if (extras.fLocMun.text.trim().isNotEmpty) {
+              cLoc.text = extras.fLocMun.text.trim();
+            } else {
+              extras.fLocMun.text = cLoc.text.trim();
+            }
+          }
+          if (_imovel && extras.fLocCoprop.text.trim().isEmpty) {
+            extras.fLocCoprop.text = '100,00'; // um único locador, o caso comum
+          }
         }
+        _atualizarCompatibilidade();
+        if (identical(c, cTribNac) && cNbs.fora) {
+          // Virou aluguel com o NBS de outro serviço, que a SEFIN recusa: escolhe-se de novo.
+          cNbs.por('');
+          cNbs.dd.avisar();
+          _atualizarCompatibilidade();
+        }
+        _filtrarTributos();
+        setState(() {}); // ISSQN, blocos da locação e listas do IBS/CBS
       },
     );
     return ExpansionTile(
       key: _chaveExpansao,
+      controller: _expansao,
       maintainState: true,
       initiallyExpanded: _tribAberto,
-      tilePadding: EdgeInsets.zero,
+      // A cor passa do conteúdo (Sangria, em volta); título e campos ficam alinhados com a tela.
+      tilePadding: const EdgeInsets.symmetric(horizontal: Medida.sangriaDoPainel),
+      childrenPadding: const EdgeInsets.symmetric(horizontal: Medida.sangriaDoPainel),
       backgroundColor: const Color(0x0A6750A4),
       collapsedBackgroundColor: const Color(0x0A6750A4),
       shape: const Border(),
@@ -3216,37 +4251,60 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           child: col(
             [
               _secao('Serviço'),
+              // Na ordem do cadastro do serviço. Em tela larga, tudo numa linha; sem espaço, cada
+              // código desce com o campo que o acompanha.
               lin(
                 [
-                  catalogo(cTribNac, 'Código de Tributação Nacional'),
-                  catalogo(cNbs, 'Item da NBS'),
-                  _campoC(
-                    cLoc,
-                    'Local de prestação (cMun)',
-                    TamanhosTributosEmissao.campoLocalDePrestacaoCMun,
-                    travado: t || imutavel,
+                  lin(
+                    [
+                      CampoMunicipio(
+                        codigo: cLoc,
+                        rotulo: _imovel || _condominio
+                            ? 'Local do imóvel (cMun)'
+                            : 'Local de prestação (cMun)',
+                        tamanho: TamanhosTributosEmissao.campoLocalDePrestacaoCMun,
+                        desabilitado: t || imutavel,
+                        compacto: true,
+                        aoMudar: (_) {
+                          if (_imovel || _condominio) extras.fLocMun.text = cLoc.text.trim();
+                        },
+                      ),
+                      catalogo(cTribNac, 'Código de Tributação Nacional'),
+                    ],
+                    quebra: true,
+                    justa: true,
+                    idLayout: 'Grupo.emitir.lin.4.nacional',
                   ),
-                  _campoC(
-                    cTribMun,
-                    'Cód. Tribut. Mun. (cTribMun)',
-                    TamanhosTributosEmissao.campoCTribMun,
-                    travado: t || imutavel,
-                    rotuloNaBorda: 'Trib. Mun. (cTribMun)',
+                  lin(
+                    [
+                      _campoC(
+                        cTribMun,
+                        'Cód. Trib. Mun. (cTribMun)',
+                        TamanhosTributosEmissao.campoCTribMun,
+                        travado: t || imutavel,
+                      ),
+                      catalogo(cNbs, 'Item da NBS'),
+                    ],
+                    quebra: true,
+                    justa: true,
+                    idLayout: 'Grupo.emitir.lin.4.municipal',
                   ),
                 ],
                 quebra: true,
                 idLayout: 'Grupo.emitir.lin.4',
               ),
               divisor(),
+              ...extras.intermediario(travado: t),
+              divisor(),
               _secao('Situação tributária'),
               lin(
                 [
                   _listaC(
                     ddCst,
-                    'Situação Tributária do PIS/COFINS (CST)',
+                    'Situação tributária do PIS/COFINS (CST)',
                     TamanhosTributosEmissao
                         .campoSituacaoTributariaDoPISCOFINSCST,
-                    travado: t,
+                    travado: t || fase2027,
                     aoSelecionar: (_) => _recalcular(),
                   ),
                   _listaC(
@@ -3316,6 +4374,10 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                     'Indicador da operação (cIndOp)',
                     TamanhosTributosEmissao.campoIndicadorDaOperacaoCIndOp,
                     travado: t,
+                    aoSelecionar: (_) {
+                      _recalcularAvisosTributos();
+                      _atualizar();
+                    },
                   ),
                 ],
                 quebra: true,
@@ -3328,19 +4390,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                       [
                         _listaC(
                           destTipo,
+                          'Tipo',
+                          TamanhosTributosEmissao.campoTipoDoDestinatario,
+                          travado: t,
+                        ),
+                        _campoC(
+                          destDoc,
                           'Documento do destinatário',
                           TamanhosTributosEmissao.campoDocumentoDoDestinatario,
                           travado: t,
                         ),
                         _campoC(
-                          destDoc,
-                          'Número do documento',
-                          TamanhosTributosEmissao.campoNumeroDoDocumento,
-                          travado: t,
-                        ),
-                        _campoC(
                           destNome,
-                          'Nome do destinatário',
+                          'Nome / Razão social do destinatário',
                           TamanhosTributosEmissao.campoNomeDoDestinatario,
                           travado: t,
                           maiusculas: true,
@@ -3352,17 +4414,31 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                     lin(
                       [
                         _campoC(
-                          destMun,
-                          'Município (IBGE)',
-                          TamanhosTributosEmissao.campoMunicipioIBGE,
-                          travado: t,
-                        ),
-                        _campoC(
                           destCep,
                           'CEP',
                           TamanhosTributosEmissao.campoCEP,
                           travado: t,
                         ),
+                        CampoMunicipio(
+                          codigo: destMun,
+                          rotulo: 'Cód. Muni. (cMun)',
+                          tamanho: TamanhosTributosEmissao.campoMunicipioIBGE,
+                          desabilitado: t,
+                          compacto: true,
+                        ),
+                        _campoC(
+                          destBairro,
+                          'Bairro',
+                          TamanhosTributosEmissao.campoBairro,
+                          travado: t,
+                          maiusculas: true,
+                        ),
+                      ],
+                      quebra: true,
+                      idLayout: 'Grupo.emitir.lin.9.municipio',
+                    ),
+                    lin(
+                      [
                         _campoC(
                           destLgr,
                           'Logradouro',
@@ -3383,19 +4459,11 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                           travado: t,
                           maiusculas: true,
                         ),
-                        _campoC(
-                          destBairro,
-                          'Bairro',
-                          TamanhosTributosEmissao.campoBairro,
-                          travado: t,
-                          maiusculas: true,
-                        ),
                       ],
                       quebra: true,
                       idLayout: 'Grupo.emitir.lin.9',
                     ),
                   ],
-                  espaco: Medida.espacoEntreCampos,
                   justa: true,
                   idLayout: 'Grupo.emitir.col.10',
                 ),
@@ -3403,7 +4471,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 [
                   _listaC(
                     rtcCst,
-                    'Situação tributária IBS/CBS (CST)',
+                    'Situação tributária do IBS/CBS (CST)',
                     TamanhosTributosEmissao.campoSituacaoTributariaIBSCBSCST,
                     travado: t,
                     aoSelecionar: (v) {
@@ -3413,16 +4481,68 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                   ),
                   _listaC(
                     rtcClasse,
-                    'Classificação tributária IBS/CBS',
+                    'Classificação tributária do IBS/CBS',
                     TamanhosTributosEmissao.campoClassificacaoTributariaIBSCBS,
                     travado: t,
+                    aoSelecionar: (_) {
+                      _recalcularAvisosTributos();
+                      _atualizar();
+                    },
                   ),
                 ],
                 quebra: true,
                 idLayout: 'Grupo.emitir.lin.10',
               ),
+              if (_explicacaoIbsCbs.isNotEmpty)
+                Tx(
+                  _explicacaoIbsCbs,
+                  tam: Letra.apoio,
+                  cor: Colors.grey.shade600,
+                  largura: TamanhosTributosEmissao.rotuloExplicacaoIbsCbs.largura,
+                  altura: TamanhosTributosEmissao.rotuloExplicacaoIbsCbs.altura,
+                  idLayout: TamanhosTributosEmissao.rotuloExplicacaoIbsCbs.id,
+                ),
+              if (_compat['conhecido'] == true)
+                Marcar(
+                  valor: _mostrarTodosTributos,
+                  rotulo: 'Mostrar todos os códigos de IBS/CBS nas listas',
+                  estiloRotulo: _rotuloC,
+                  dica:
+                      'Inclui códigos fora das sugestões do Anexo VIII para o NBS selecionado. '
+                      'Ao desmarcar, os códigos selecionados fora dessas sugestões são removidos.',
+                  desabilitado: t,
+                  aoMudar: (v) {
+                    _mostrarTodosTributos = v == true;
+                    _filtrarTributos();
+                    _atualizar();
+                  },
+                  idLayout: 'ServicosTributos.marcarTodosOsCodigos',
+                ),
+              for (final aviso in _avisosTributos)
+                Tx(
+                  '⚠ $aviso',
+                  cor: Colors.orange.shade800,
+                  idLayout: 'ServicosTributos.avisoCorrelacao',
+                ),
+              // Locação de imóvel, condomínio e bens móveis: os mesmos blocos do cadastro.
+              if (_imovel) ...extras.blocoImovel(locacao: true, travado: t, titulo: _secao),
+              if (_condominio) ...[
+                ...extras.blocoImovel(locacao: false, travado: t, titulo: _secao),
+                ...extras.blocoCobrancas(travado: t, titulo: _secao),
+              ],
+              if (_bemMovel) ...extras.blocoBens(travado: t, titulo: _secao),
               divisor(),
               _secao('Cálculo próprio de PIS/COFINS'),
+              if (fase2027)
+                Tx(
+                  'O PIS e a COFINS só vão até 28/02/2027. Nesta competência a nota sai sem eles, '
+                  'e a retenção das contribuições é só da CSLL.',
+                  tam: Letra.apoio,
+                  cor: Colors.grey.shade600,
+                  largura: TamanhosTributosEmissao.rotuloSemPisCofins.largura,
+                  altura: TamanhosTributosEmissao.rotuloSemPisCofins.altura,
+                  idLayout: TamanhosTributosEmissao.rotuloSemPisCofins.id,
+                ),
               lin(
                 [
                   _campoC(
@@ -3473,7 +4593,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 idLayout: 'Grupo.emitir.lin.12',
               ),
               divisor(),
-              _secao('Retenções (IRRF / Contribuições Sociais)'),
+              _secao('Retenções de IRRF/Contribuições Sociais'),
               lin(
                 [
                   _campoC(
@@ -3499,9 +4619,11 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               Marcar(
                 idLayout: 'Checkbox.emitir.1',
                 valor: cbContrib,
-                rotulo: 'Incluir contribuições sociais (PIS + COFINS + CSLL)',
+                rotulo: fase2027
+                    ? 'Incluir contribuições sociais (só a CSLL)'
+                    : 'Incluir contribuições sociais (PIS + COFINS + CSLL)',
                 estiloRotulo: _rotuloC,
-                desabilitado: t || naoRetido || semCalc,
+                desabilitado: t || naoRetido || (semCalc && !fase2027),
                 dica: _dicaContrib,
                 aoMudar: (v) {
                   cbContrib = v ?? false;
@@ -3543,7 +4665,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                   idLayout: 'Texto.emitir.retencaoZerada',
                 ),
               divisor(),
-              _secao('Totais aproximados dos tributos (Lei 12.741)'),
+              _secao('Totais aproximados dos tributos'),
               lin(
                 [
                   _campoC(
@@ -3614,7 +4736,6 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                 idLayout: 'TamanhosTributosEmissao.rotuloEnderecoEIdentificacaoDoClienteSaoEditadosNa',
               ),
             ],
-            espaco: Medida.espacoEntreCampos,
             justa: true,
             idLayout: 'Grupo.emitir.col.9',
           ),
@@ -3625,6 +4746,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
 
   @override
   Widget build(BuildContext context) {
+    extras.telaRedesenhada();
     final competenciaDesabilitada = _emitindo || _travaUi || app.ocupado;
     final dados = Ct(
       padding: const EdgeInsets.fromLTRB(0, 6, 0, 0),
@@ -3638,29 +4760,126 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
             altura: TamanhosEmitir.rotuloDadosDaEmissao.altura,
             idLayout: 'TamanhosEmitir.rotuloDadosDaEmissao',
           ),
-          if (subst == null)
-            CampoTexto(
-              controle: dataCompetencia,
-              rotulo: 'Data de competência',
-              dicaRotulo: false,
-              largura: 210,
-              somenteLeitura: true,
-              sufixo: BotaoIcone(
-                Icons.calendar_month_outlined,
-                aoClicar: _escolherCompetencia,
-                desabilitado: competenciaDesabilitada,
-                idLayout: 'Emitir.botaoIconeCalendarMonthOutlined',
+          lin(
+            [
+              if (subst == null)
+                CampoTexto(
+                  controle: dataCompetencia,
+                  rotulo: 'Data de competência',
+                  dicaRotulo: false,
+                  largura: TamanhosEmitir.campoData.largura,
+                  somenteLeitura: true,
+                  sufixo: BotaoIcone(
+                    Icones.calendario,
+                    aoClicar: _escolherCompetencia,
+                    desabilitado: competenciaDesabilitada,
+                    idLayout: 'Emitir.botaoIconeCalendarMonthOutlined',
+                  ),
+                  aoTocar: _escolherCompetencia,
+                  aoEnviar: (_) => _escolherCompetencia(),
+                  desabilitado: competenciaDesabilitada,
+                  idLayout: 'Emitir.competencia',
+                )
+              else
+                Tx(
+                  'Competência da nota original: '
+                  '${dataIsoParaBr(_imutavel('dCompet') ?? '')}',
+                  idLayout: 'Emitir.competenciaOriginal',
+                ),
+              if (_comPagamentos)
+                // Apagada o tempo todo (vale a data e a hora da transmissão); só o lápis reage,
+                // e é nele a explicação: campo apagado não tem dica (regra do kit).
+                CampoTexto(
+                  controle: dataEmissao,
+                  rotulo: 'Data de emissão',
+                  dicaRotulo: false,
+                  largura: TamanhosEmitir.campoData.largura,
+                  somenteLeitura: true,
+                  desabilitado: !_editandoDataEmissao,
+                  sufixoAtivo: true,
+                  sufixo: BotaoIcone(
+                    Icones.editar,
+                    dica: _dataEmissaoManual
+                        ? 'Data de emissão escolhida à mão. Para voltar ao automático, escolha hoje.'
+                        : 'Alterar a data de emissão. Automática: a data e a hora da transmissão.',
+                    aoClicar: _escolherDataEmissao,
+                    desabilitado: competenciaDesabilitada,
+                    idLayout: 'Emitir.botaoDataEmissao',
+                  ),
+                  idLayout: 'Emitir.dataEmissao',
+                ),
+              if (_comPagamentos && _temVencimento)
+                comDica(
+                  'Vencimento original da cobrança nesta nota. Vem do cadastro do serviço; '
+                  'mude quando o pagamento for de um vencimento anterior (em atraso).',
+                  CampoTexto(
+                    controle: vencOriginal,
+                    rotulo: 'Vencimento original',
+                    dicaRotulo: false,
+                    largura: TamanhosEmitir.campoData.largura,
+                    somenteLeitura: true,
+                    sufixo: BotaoIcone(
+                      Icones.calendario,
+                      dica: 'Escolher o vencimento original',
+                      aoClicar: _escolherVencimento,
+                      desabilitado: competenciaDesabilitada,
+                      idLayout: 'Emitir.botaoVencimentoOriginal',
+                    ),
+                    aoTocar: _escolherVencimento,
+                    aoEnviar: (_) => _escolherVencimento(),
+                    desabilitado: competenciaDesabilitada,
+                    idLayout: 'Emitir.vencimentoOriginal',
+                  ),
+                ),
+            ],
+            quebra: true,
+            idLayout: 'Grupo.emitir.datas',
+          ),
+          if (_dataEmissaoManual && _comPagamentos)
+            Ct(
+              cor: corAviso.withValues(alpha: .08),
+              raio: BorderRadius.circular(8),
+              borda: Border.all(color: corAviso.withValues(alpha: .4)),
+              padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+              child: lin(
+                [
+                  Ico(
+                    Icons.history,
+                    cor: corAviso,
+                    tamanho: 18,
+                    idLayout: 'Emitir.avisoDataEmissao.icone',
+                  ),
+                  Expanded(
+                    child: col(
+                      [
+                        Tx(
+                          'Emissão com data anterior a hoje',
+                          peso: FontWeight.w600,
+                          cor: corAviso,
+                          idLayout: 'Emitir.avisoDataEmissao.titulo',
+                        ),
+                        Tx(
+                          'A SEFIN registra o processamento na data real. A data de emissão não '
+                          'regulariza um envio fora do prazo.',
+                          tam: Letra.apoio,
+                          cor: corAviso,
+                          idLayout: 'Emitir.avisoDataEmissao.texto',
+                        ),
+                      ],
+                      espaco: 1,
+                      idLayout: 'Grupo.emitir.avisoDataEmissao.textos',
+                    ),
+                  ),
+                  Botao.texto(
+                    'Usar hoje',
+                    desabilitado: competenciaDesabilitada,
+                    aoClicar: () => _usarDataEmissao(relogio()),
+                    idLayout: 'Emitir.avisoDataEmissao.usarHoje',
+                  ),
+                ],
+                espaco: 10,
+                idLayout: 'Grupo.emitir.avisoDataEmissao',
               ),
-              aoTocar: _escolherCompetencia,
-              aoEnviar: (_) => _escolherCompetencia(),
-              desabilitado: competenciaDesabilitada,
-              idLayout: 'Emitir.competencia',
-            )
-          else
-            Tx(
-              'Competência da nota original: '
-              '${dataIsoParaBr(_imutavel('dCompet') ?? '')}',
-              idLayout: 'Emitir.competenciaOriginal',
             ),
           lin([
             Expanded(
@@ -3723,14 +4942,17 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                   idLayout: 'TamanhosEmitir.campoDescontoCondicionado',
                 ),
               ),
+              if (_comPagamentos && subst == null) _botaoVinculo(),
+              if (_comPagamentos && subst == null && (_vinculo?.doCredito ?? 0) > 0)
+                _creditoUsado(_vinculo!.doCredito),
             ],
             quebra: true,
             idLayout: 'Grupo.emitir.lin.18',
           ),
           if (_condominio)
             Tx(
-              'Condomínio: o valor e os descontos são a soma das cobranças e dos descontos lançados '
-              'no cadastro do cliente (Clientes › Serviço & Tributação).',
+              'Condomínio: o valor e os descontos são a soma das cobranças e dos descontos do '
+              'serviço (em "Mais campos do serviço / tributação", abaixo, ou no cadastro do cliente).',
               tam: Letra.apoio,
               cor: Colors.grey.shade700,
               largura:
@@ -3757,16 +4979,19 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           // O cabeçalho da expansão é clicável e se pinta com o mouse em cima: a cor vem do
           // tema escopado, e o cartão transparente dá à expansão uma superfície por cima do
           // fundo onde a tinta do hover aparece.
-          Theme(
-            data: temaApp(realceHover: true),
-            child: Card(
-              elevation: 0,
-              margin: EdgeInsets.zero,
-              color: Colors.transparent,
-              shadowColor: Colors.transparent,
-              semanticContainer: true,
-              borderOnForeground: true,
-              child: _maisCampos(),
+          Sangria(
+            lado: Medida.sangriaDoPainel,
+            child: Theme(
+              data: temaApp(realceHover: true),
+              child: Card(
+                elevation: 0,
+                margin: EdgeInsets.zero,
+                color: Colors.transparent,
+                shadowColor: Colors.transparent,
+                semanticContainer: true,
+                borderOnForeground: true,
+                child: _maisCampos(),
+              ),
             ),
           ),
         ],
@@ -3823,17 +5048,21 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           [
             ListaSuspensa(
               estado: ddTomador,
-              rotulo: 'Cliente (tomador)',
+              rotulo: 'Cliente',
               rotuloSemResultados: 'Adicionar cliente…',
               aoSemResultados: () {
                 _cancelarTimer();
                 _tomAnterior = null;
+                ddTomador.texto = '';
+                ddTomador.avisar();
                 abrirCliente(app, null);
               },
               largura: TamanhosEmitir.campoClienteTomador.largura!,
               editavel: true,
               filtrar: true,
-              aoSelecionar: _aoSelecionarTomador,
+              // Ainda escrevendo não é erro: só depois de sair do campo.
+              comErro: _clienteEmAberto && !ddTomador.foco.hasFocus,
+              aoSelecionar: _aoEscolherCliente,
               aoFocar: _aoFocarTomador,
               aoDesfocar: _aoDesfocarTomador,
               aoTexto: _aoTextoTomador,
@@ -3853,6 +5082,8 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               estado: ddServico,
               rotulo: 'Serviço',
               largura: TamanhosEmitir.campoServico.largura!,
+              // Os serviços da lista são do cliente anterior.
+              desabilitado: _clienteEmAberto,
               aoSelecionar: (v) {
                 unawaited(carregarServico(v));
                 _atualizar();
@@ -3866,7 +5097,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
           idLayout: 'Grupo.emitir.lin.20',
         ),
         Expanded(
-          child: col([dados], rolar: true, idLayout: 'Grupo.emitir.col.13'),
+          child: col([dados], rolar: true, sangria: Medida.sangriaDoPainel, idLayout: 'Grupo.emitir.col.13'),
         ),
         if (servico != null && _procuradores.isNotEmpty) ...[
           divisor(altura: 1),
@@ -3915,7 +5146,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               if (!_tribAberto && _temRascunho)
                 Botao.contorno(
                   'Cancelar emissão',
-                  icone: Icons.delete_outline,
+                  icone: Icones.excluir,
                   desabilitado: _emitindo || _travaUi || app.ocupado,
                   aoClicar: _cancelarEmissao,
                   idLayout: 'Emitir.botaoCancelarEmissao',
@@ -3923,7 +5154,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
               if (_tribAberto)
                 Botao.contorno(
                   _tribTravado ? 'Editar dados' : 'Salvar dados',
-                  icone: _tribTravado ? Icons.edit : Icons.save,
+                  icone: _tribTravado ? Icones.editar : Icons.save,
                   desabilitado: _salvandoTrib,
                   aoClicar: alternarTributos,
                   largura: TamanhosEmitir
@@ -3935,7 +5166,7 @@ class EmitirState extends State<TelaEmitir> with TelaGuardada<TelaEmitir> {
                   idLayout: 'TamanhosEmitir.botaoTribTravadoEditarTributosSalvarTributos',
                 ),
             ],
-            espaco: 12,
+            espaco: Medida.espacoEntreCampos,
             idLayout: 'Grupo.emitir.lin.21',
           ),
         ),

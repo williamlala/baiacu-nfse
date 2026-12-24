@@ -35,7 +35,7 @@ void abrirImportarExportarClientes(App app, VoidCallback aoMudar) {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Icon(icone, color: esquema.primary),
-                const SizedBox(width: 12),
+                const SizedBox(width: Medida.espacoEntreCampos),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -324,7 +324,7 @@ void _mostrarPrevia(
         aGravar() == 0
             ? 'Nada a importar'
             : 'Importar ${aGravar()} cliente(s)',
-        icone: Icons.check,
+        icone: Icones.confirmar,
         desabilitado: gravando || aGravar() == 0,
         aoClicar: gravar,
         idLayout: 'ClientesPlanilha.botaoConfirmarImportacao',

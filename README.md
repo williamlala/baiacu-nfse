@@ -70,7 +70,9 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 - **Códigos do IBS/CBS que combinam.** No cadastro do serviço, o indicador da operação (cIndOp), o CST e a classificação tributária (cClassTrib) aparecem filtrados pelo NBS escolhido, conforme a tabela oficial de correlação (Anexo VIII da NFS-e); a tributação integral (CST 000) aparece sempre. A prévia e o lote avisam das combinações que costumam ser recusadas, e as tabelas podem ser atualizadas com um clique.
 - **Caiu a internet?** A nota fica guardada numa fila e você envia depois, sem perder nada e sem refazer.
 - **Errou?** Cancele ou substitua a nota pelo próprio programa.
-- **Escolha a data de competência** no calendário. A data de hoje vem preenchida.
+- **Escolha a data de competência** no calendário. A data de hoje vem preenchida. A **data de emissão** também pode ser ajustada quando a nota precisa sair com outra data.
+- **Registre como o cliente paga.** O botão **Vincular pagamento** anota o que já foi recebido e agenda o resto. Veja [Pagamentos](#pagamentos).
+- **Relógio conferido.** A nota leva a data e a hora do computador. O programa confere esse relógio com a hora oficial do Brasil e avisa antes de emitir se ele estiver errado.
 
 ![Tela Emitir com cliente e serviço fictícios selecionados](assets/images/documentacao/emitir-nfse.png)
 
@@ -121,6 +123,31 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 
 ![Tela Consultar com filtro de período, notas fictícias e ações para XML e DANFSe](assets/images/documentacao/consultar-nfse.png)
 
+<a id="pagamentos"></a>
+
+### 💰 Pagamentos (contas a receber)
+- **Saiba quem pagou e quem falta pagar.** A tela **Pagamentos** mostra quanto há a receber, o que venceu e o que entrou no mês, com cada conta e o próximo vencimento.
+- **A conta nasce sozinha.** Cada serviço cadastrado para um cliente ganha a sua conta, e cada nota emitida com pagamento vinculado vira um registro nela, com o número, o valor e os vencimentos.
+- **Recebido e agendado na mesma nota.** Parte em Pix hoje e o resto para o mês que vem? Anote os dois ao emitir e, depois, dê baixa no agendado, inteiro ou em parte.
+
+![Tela Pagamentos com contas, vencimentos e situação de clientes fictícios](assets/images/documentacao/pagamentos.png)
+
+- **Crédito de cliente.** O cliente pagou adiantado? O valor fica guardado como crédito, e você usa nas próximas notas, inteiro ou aos poucos.
+- **Conta de controle** para o que não vem de nota, como um acordo ou uma mensalidade, com repetição de até 60 meses.
+- **Nada se perde.** Se uma nota com pagamento for cancelada, o que estava vinculado vai para **PENDÊNCIAS**, e você decide: usar em outra nota, deixar como crédito ou devolver. O **Histórico** guarda quem fez o quê e quando.
+- **Vários computadores, um saldo só.** Com o Baiacu NFS-e Server, quem autoriza cada pagamento é o servidor: o mesmo lançamento não recebe baixa duas vezes e o mesmo crédito não é usado em duas notas.
+
+![Vincular pagamento a uma nota, com o valor recebido, o agendado e o crédito de um cliente fictício](assets/images/documentacao/vincular-pagamento.png)
+
+<details>
+<summary><b>Ver as contas e o crédito de um cliente</b></summary>
+
+![Gerenciar clientes, com o que um cliente fictício tem em aberto, o que já pagou e o crédito dele](assets/images/documentacao/credito-de-cliente.png)
+
+</details>
+
+> Por enquanto, Pagamentos serve só para o seu controle: a informação ainda não sai na NFS-e, porque falta o layout oficial.
+
 ### ✉️ Envio por e-mail
 - A nota vai para o cliente **com o PDF e o XML anexados**, saindo do **seu próprio e-mail**.
 - Escreva a mensagem do seu jeito, com fontes, negrito e cores, e use campos automáticos, como o nome do cliente, o número da nota e o link de consulta.
@@ -134,10 +161,12 @@ O programa já sabe quem é o cliente, qual serviço você presta para ele e com
 - **Certificado A1 conferido na hora.** O Baiacu abre o `.pfx` exportado pelo Windows, pelas certificadoras e pelo OpenSSL, dos de proteção antiga aos de proteção mais nova. Se o arquivo tiver mais de um certificado, você escolhe qual usar vendo os dados de cada um. Certificado vencido, com chave fraca ou que não serve para a NFS-e é recusado com o motivo na tela.
 
 ### 📊 Pronto para a Reforma Tributária
-- Já acompanha o leiaute da NFS-e com **IBS e CBS** e os prazos por operação e regime tributário. [Ato Conjunto RFB/CGIBS nº 7/2026](https://www.gov.br/nfse/pt-br/noticias/cgnfs-e-informa-ato-conjunto-rfb-cgibs-no-7-2026-atualiza-o-cronograma-de-obrigatoriedade-de-emissao-da-nfs-e-para-ibs-e-cbs/)
-- Já traz as novas regras para **locação de imóveis**, com vencimento mensal calculado automaticamente.
-- Já emite no **leiaute 1.02** da NFS-e (Nota Técnica 009), em homologação e em produção, pelo endereço novo que a SEFIN abriu em 08/12/2026. As notas emitidas antes, na versão 1.01, continuam sendo consultadas e canceladas.
-- **Notícias da NFS-e** no topo da tela: as publicações oficiais do portal gov.br/nfse, como Notas Técnicas e leiautes novos, para ler sem sair do programa.
+- **Pronto para a cobrança da CBS e do IBS**, adiada pelo STF de 01/01/2027 para **01/03/2027** (decisão de 21/12/2026, ainda sujeita ao plenário). O programa aplica as regras de cada nota pela data de competência, sem você mudar o cadastro.
+- **IBS e CBS estimados na prévia**, com a base, a alíquota e a redução de cada um, para conferir antes de emitir. Quem calcula o valor final é a SEFIN.
+- Já acompanha o layout da NFS-e com **IBS e CBS** e os prazos de cada operação e do Simples Nacional, conforme o [cronograma da Receita](https://www.gov.br/receitafederal/pt-br/acesso-a-informacao/acoes-e-programas/reforma-tributaria-do-consumo/orientacoes-da-reforma-tributaria/cronograma) de 23/12/2026.
+- Já traz as novas regras para **locação de imóveis**, com vencimento mensal calculado automaticamente e, no aluguel residencial, o **redutor social** corrigido pelo IPCA.
+- Já emite no **layout 1.02** da NFS-e (Nota Técnica 009), em homologação e em produção, pelo endereço novo que a SEFIN abriu em 08/12/2026. As notas emitidas antes, na versão 1.01, continuam sendo consultadas e canceladas.
+- **Notícias da NFS-e** no topo da tela: as publicações oficiais do portal gov.br/nfse, como Notas Técnicas e layouts novos, para ler sem sair do programa.
 
 ### 🎨 Do seu jeito
 - **Personalize as cores** do programa.
@@ -429,4 +458,4 @@ O Baiacu NFS-e é feito com carinho e distribuído de graça, sem anúncios e se
 
 > ⚠️ Envie cada moeda **somente pela rede indicada**. Uma rede diferente pode fazer a doação se perder.
 
-<sub>© 2026 williamlala. Código-fonte disponível sob a [licença do Baiacu NFS-e](LICENSE.md). O programa inclui o leitor SumatraPDF (GPLv3), OpenSSL (Apache-2.0) e libxml2 (MIT). O leiaute da DANFSe é baseado no BrazilFiscalReport (LGPL-3.0).</sub>
+<sub>© 2026 williamlala. Código-fonte disponível sob a [licença do Baiacu NFS-e](LICENSE.md). O programa inclui o leitor SumatraPDF (GPLv3), OpenSSL (Apache-2.0) e libxml2 (MIT). O layout da DANFSe é baseado no BrazilFiscalReport (LGPL-3.0).</sub>

@@ -380,13 +380,16 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
         "4" => "Alíquota Diferenciada".into(),
         _ => "-".into(),
     };
-    let ded = um(&[
-        &t(achar(dps, "vAjusteBC"), "vAjusteBCISSQN"),
-        &t(achar(dps, "vDedRed"), "vDR"),
-    ])
-    .to_string();
-    let ded_calculada = um(&[&t(val, "vCalcAjusteBCISSQN"), &t(val, "vCalcDR")]).to_string();
-    let ded_anterior = um(&[&ded, &ded_calculada]);
+    // Total de Ajustes (Deduções/Reduções) do ISSQN, NT 008 v1.03.01 (15/12/2026):
+    // vAjusteBCISSQN (DPS) + vCalcAjusteBCISSQN (NFS-e). O ajuste do IBS/CBS não entra mais.
+    // Nota do leiaute anterior (vDR/vCalcDR): a dedução da DPS ou, sem ela, a calculada.
+    let ajuste_iss_dps = t(achar(dps, "vAjusteBC"), "vAjusteBCISSQN");
+    let ajuste_iss_calc = t(val, "vCalcAjusteBCISSQN");
+    let total_ajustes_iss = if ajuste_iss_dps.is_empty() && ajuste_iss_calc.is_empty() {
+        soma(&[um(&[&t(achar(dps, "vDedRed"), "vDR"), &t(val, "vCalcDR")])])
+    } else {
+        soma(&[&ajuste_iss_dps, &ajuste_iss_calc])
+    };
     let ree = um(&[&t(ibsn, "vCalcAjusteBCIBSCBS"), &t(ibsn, "vCalcReeRepRes")]).to_string();
     let ajuste_imovel = t(ibsn, "vCalcAjusteBCLocImoveis");
     let iss = t(val, "vISSQN");
@@ -421,7 +424,7 @@ pub fn ler(xml: &[u8]) -> Res<Value> {
             "city":juntos(&[&t(inf,"xLocIncid"),uf(&t(inf,"cLocIncid")),um(&[&t(dps,"cPaisResult"),"BR"])]),
             "special_tax_regim":dominio("REG_ESP_TRIB",&t(reg,"regEspTrib"),"-"),"immunity_type":ou(&reticencias(&dominio("TP_IMUNIDADE",&t(dps,"tpImunidade"),&t(dps,"tpImunidade")),37)),
             "suspension_issqn":"-","suspension_number":"-","municipal_benefit":reticencias(&beneficio,37),"municipal_benefit_math":moeda(um(&[&t(val,"vCalcBM"),&v_red])),
-            "deduct_reduc_amount":soma(&[ded_anterior,&ree]),"discount_unconditioned":"-","calculation_basis":moeda(&t(val,"vBC")),"aliq_applied":percentual(&t(val,"pAliqAplic")),
+            "deduct_reduc_amount":total_ajustes_iss,"discount_unconditioned":"-","calculation_basis":moeda(&t(val,"vBC")),"aliq_applied":percentual(&t(val,"pAliqAplic")),
             "issqn_retention":dominio("TP_RET_ISSQN",&t(dps,"tpRetISSQN"),"-"),"issqn_cleared":moeda(&iss)},
         "total_value":{"service_amount":moeda(&vserv),"discount_conditioned":"-","discount_unconditioned":"-","total_retentions":moeda(&t(val,"vTotalRet")),"net_value":moeda(&t(val,"vLiq")),"total_ibscbs":"-","net_value_ibscbs":"-"},
         "taker":pessoa(achar(dps,"toma"),true),"intermed":pessoa(achar(dps,"interm"),true),"dest":pessoa(filho(infd,"dest").or(achar(ibsd,"dest")),false),

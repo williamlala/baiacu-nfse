@@ -715,7 +715,7 @@ void abrirMenuUsuario(App app) {
             if (mudou())
               Botao(
                 'Salvar',
-                icone: Icons.check,
+                icone: Icones.confirmar,
                 aoClicar: salvar,
                 largura: TamanhosMenuUsuario.botaoSalvar.largura,
                 altura: TamanhosMenuUsuario.botaoSalvar.altura,

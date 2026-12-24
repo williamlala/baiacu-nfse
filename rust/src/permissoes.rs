@@ -239,6 +239,26 @@ pub(crate) fn checar_escopo(metodo: &str, args: &Value) -> Res<()> {
     }
     Ok(())
 }
+/// As regras (ou o módulo inteiro) que não existiam na primeira versão publicada. Regra nova entra aqui:
+/// sem isso, o perfil exportado antes dela é recusado na importação.
+const ENTRARAM_DEPOIS: [&str; 15] = [
+    "ajuda.logs",
+    "clientes.exportar",
+    "clientes.importar",
+    "cofre.rebuscar",
+    "config.backup.automatico",
+    "config.emissao",
+    "config.geral",
+    "config.logs",
+    "config.tabelas",
+    "config.tabelas.escolher",
+    "dashboard",
+    "emitir.data_emissao",
+    "emitir.vincular_pagamento",
+    "lotes",
+    "pagamentos",
+];
+
 pub fn validar(v: &Value) -> Res<BTreeMap<String, i64>> {
     if v["formato"] != "baiacu-permissoes" || v["versao"] != 1 {
         return Err(Erro::valor("Formato de permissões incompatível."));
@@ -266,10 +286,10 @@ pub fn validar(v: &Value) -> Res<BTreeMap<String, i64>> {
         if result.contains_key(&regra.id) {
             continue;
         }
-        // Os perfis exportados antes da aba Geral ainda usam o mesmo formato.
-        if matches!(regra.id.as_str(), "config.geral" | "config.emissao" | "lotes")
-            || regra.id.starts_with("lotes.")
-        {
+        // O perfil exportado de uma versão anterior usa o mesmo formato: o que ainda não existia nela
+        // entra com o nível padrão.
+        let raiz = regra.id.split('.').next().unwrap_or_default();
+        if ENTRARAM_DEPOIS.contains(&regra.id.as_str()) || ENTRARAM_DEPOIS.contains(&raiz) {
             result.insert(regra.id.clone(), regra.padrao);
         } else {
             return Err(Erro::valor(

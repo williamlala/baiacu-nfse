@@ -27,6 +27,10 @@ class Nucleo {
   /// Base do servidor em que se entrou (a mesma do programa no Windows).
   static String? baseServidor;
 
+  /// O que ele oferece além do que os servidores até a 1.1.1.2 tinham (`recursos` da identidade): a tela
+  /// esconde o que ele não diz que tem.
+  static Set<String> recursosServidor = const {};
+
   /// No navegador não há núcleo local para iniciar.
   static void iniciar(String raiz) =>
       throw indisponivelNoNavegador('O núcleo deste computador');

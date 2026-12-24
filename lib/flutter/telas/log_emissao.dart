@@ -125,7 +125,7 @@ void mostrarLogEmissao(
                             ),
                           ),
                         ],
-                        espaco: 12,
+                        espaco: Medida.espacoEntreCampos,
                         idLayout: 'Grupo.emitir.log.linha.$i',
                       ),
                   ],

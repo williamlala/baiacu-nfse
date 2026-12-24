@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import '../kit/flet.dart';
 import 'app.dart';
+import 'copiar.dart';
 import 'logs.dart';
 import 'sistema.dart';
 
@@ -157,7 +158,16 @@ Widget _conteudo(
                   ),
                 ),
               ),
-              _CopiarEmail(app: app, email: email),
+              BotaoCopiar(
+                app: app,
+                texto: email,
+                oQue: 'Copiar e-mail',
+                copiado: 'E-mail copiado',
+                permissao: 'ajuda.contato',
+                largura: TamanhosAjuda.botaoCopiarEmail.largura,
+                altura: TamanhosAjuda.botaoCopiarEmail.altura,
+                idLayout: 'Ajuda.botaoCopiarEmail',
+              ),
             ],
             justa: true,
             espaco: 4,
@@ -188,51 +198,5 @@ Widget _conteudo(
         ],
       ),
     ],
-  );
-}
-
-/// O botão de copiar o e-mail do suporte: vira um visto depois de copiar e volta ao ícone de
-/// copiar sozinho ([tempoCopiado]). O relógio é do próprio botão e sai junto com a janela.
-class _CopiarEmail extends StatefulWidget {
-  const _CopiarEmail({required this.app, required this.email});
-
-  final App app;
-  final String email;
-
-  @override
-  State<_CopiarEmail> createState() => _CopiarEmailState();
-}
-
-class _CopiarEmailState extends State<_CopiarEmail> {
-  final _copiado = MarcaCopiado();
-
-  @override
-  void dispose() {
-    _copiado.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
-    valueListenable: _copiado,
-    builder: (_, copiado, _) => BotaoIcone(
-      copiado ? Icons.check : Icons.content_copy,
-      tamanho: 16,
-      dica: copiado ? 'E-mail copiado' : 'Copiar e-mail',
-      aoClicar: () => widget.app.exigirPermissao(
-        'ajuda.contato',
-        () => copiar(
-          widget.app,
-          widget.email,
-          aviso: 'E-mail copiado.',
-          aoCopiar: () {
-            if (mounted) _copiado.marcar();
-          },
-        ),
-      ),
-      largura: TamanhosAjuda.botaoCopiarEmail.largura,
-      altura: TamanhosAjuda.botaoCopiarEmail.altura,
-      idLayout: TamanhosAjuda.botaoCopiarEmail.id,
-    ),
   );
 }

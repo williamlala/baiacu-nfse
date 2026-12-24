@@ -652,6 +652,7 @@ class _AcessoServidorState extends State<AcessoServidor> {
       final usuario = Usuario.deJson(acesso['usuario'] as Map<String, dynamic>);
       // A preferência da animação é de cada usuário deste servidor.
       Nucleo.baseServidor = identidade['base'] as String;
+      Nucleo.recursosServidor = {...?(identidade['recursos'] as List?)?.cast<String>()};
       // Login aceito: o baiacu comemora, como no modo normal, antes de abrir o programa.
       await comemorar(usuario);
       if (!mounted || _saindo) return;
@@ -1243,7 +1244,7 @@ class _AcessoServidorState extends State<AcessoServidor> {
       final esquerda = _editando
           ? Botao.contorno(
               'Excluir perfil',
-              icone: Icons.delete_outline,
+              icone: Icones.excluir,
               idLayout: 'Botao.acesso_servidor.excluirPerfil',
               largura: TamanhosAcesso.excluirPerfilCliente.largura,
               altura: TamanhosAcesso.excluirPerfilCliente.altura,
@@ -1253,7 +1254,7 @@ class _AcessoServidorState extends State<AcessoServidor> {
             )
           : Botao.contorno(
               'Novo perfil',
-              icone: Icons.add,
+              icone: Icones.incluir,
               idLayout: 'Botao.acesso_servidor.novoPerfil',
               largura: TamanhosAcesso.novoPerfilCliente.largura,
               altura: TamanhosAcesso.novoPerfilCliente.altura,
@@ -1272,7 +1273,7 @@ class _AcessoServidorState extends State<AcessoServidor> {
             )
           : Botao.contorno(
               'Editar',
-              icone: Icons.edit,
+              icone: Icones.editar,
               idLayout: 'Botao.acesso_servidor.editarPerfil',
               largura: TamanhosAcesso.editarPerfilCliente.largura,
               altura: TamanhosAcesso.editarPerfilCliente.altura,

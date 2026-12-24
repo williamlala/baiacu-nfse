@@ -39,6 +39,16 @@ void abrirUrl(App app, String url) {
   }
 }
 
+/// Abre as configurações de data e hora do Windows (só no programa: ver Relogio.podeAcertar).
+void abrirAjusteDaHora(App app) {
+  try {
+    abrirNoNavegador('ms-settings:dateandtime');
+    registrar('Configurações de data e hora do Windows abertas.');
+  } catch (e) {
+    app.toast('Não consegui abrir as configurações de data e hora do Windows: $e', erro: true);
+  }
+}
+
 /// Copia para a área de transferência.
 void copiar(
   App app,

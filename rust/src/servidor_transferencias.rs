@@ -534,10 +534,17 @@ pub fn anexar_ao_zip(ficha: &str, dono: &Dono, arquivo: &Path, nome: &str) -> Re
 
 /// Uma ficha para receber um arquivo de `total` bytes (0: não informado).
 pub fn criar_envio(total: u64) -> Res<String> {
+    criar_envio_de(total, Dono::Painel)
+}
+
+/// Uma ficha para `dono` enviar um arquivo de `total` bytes aos pedaços. O Baiacu pelo navegador
+/// e o Modo Cliente mandam assim, pela própria conexão, o certificado, a planilha ou um pedido
+/// grande (um lote importado): uma mensagem só tem teto, o arquivo não (só o espaço em disco).
+pub fn criar_envio_de(total: u64, dono: Dono) -> Res<String> {
     let (resultado, vencidas) = com_fichas(|f| {
         let vencidas = f.varrer(Instant::now());
         let resultado = (|| {
-            f.conferir_limites(&Dono::Painel)?;
+            f.conferir_limites(&dono)?;
             fs::create_dir_all(&f.pasta)?;
             let ficha = nova_ficha();
             let caminho = f.caminho(&ficha);
@@ -551,7 +558,7 @@ pub fn criar_envio(total: u64) -> Res<String> {
                     tamanho: 0,
                     total,
                     etiqueta: String::new(),
-                    dono: Dono::Painel,
+                    dono,
                     tipo: Tipo::Envio,
                     ultimo_uso: Instant::now(),
                     em_uso: 0,
@@ -564,6 +571,50 @@ pub fn criar_envio(total: u64) -> Res<String> {
     });
     apagar(vencidas);
     resultado
+}
+
+/// Grava o pedaço do envio de `dono` que começa em `inicio` e devolve (recebido, total). Fora de
+/// ordem (depois de uma queda), o erro `EnvioFora` diz o que já chegou, para continuar dali.
+pub fn gravar_envio(ficha: &str, dono: &Dono, inicio: u64, dados: &[u8]) -> Res<(u64, u64)> {
+    let total = com_fichas(|f| {
+        f.todas.get(ficha).filter(|r| r.tipo == Tipo::Envio && r.dono == *dono).map(|r| r.total)
+    })
+    .ok_or_else(vencida)?;
+    if total > 0 && inicio.saturating_add(dados.len() as u64) > total {
+        return Err(Erro::valor("O arquivo enviado passou do tamanho anunciado."));
+    }
+    if let Some(e) = sem_espaco() {
+        return Err(e);
+    }
+    let mut uso = match abrir_envio(ficha, inicio) {
+        Ok(uso) => uso,
+        Err(Some(recebido)) => {
+            return Err(Erro::novo("EnvioFora", "O envio do arquivo continua de onde parou.")
+                .com_dados(json!({"recebido": recebido})));
+        }
+        Err(None) => return Err(vencida()),
+    };
+    uso.gravar(dados)?;
+    uso.concluir()?;
+    drop(uso);
+    Ok(situacao_envio(ficha).unwrap_or((inicio + dados.len() as u64, total)))
+}
+
+/// O envio de `dono`, completo: a ficha sai e o arquivo passa a ser de quem chamou.
+pub fn tirar_envio(ficha: &str, dono: &Dono) -> Res<PathBuf> {
+    com_fichas(|f| {
+        let r = f
+            .todas
+            .get(ficha)
+            .filter(|r| r.tipo == Tipo::Envio && r.dono == *dono && r.em_uso == 0)
+            .ok_or_else(vencida)?;
+        if r.total > 0 && r.tamanho != r.total {
+            return Err(Erro::valor("O arquivo não chegou inteiro ao servidor. Envie de novo."));
+        }
+        let r = f.todas.remove(ficha).ok_or_else(vencida)?;
+        registro::info("servidor", &format!("transferencia=envio_usado ficha={} tamanho={}", curta(ficha), r.tamanho));
+        Ok(r.caminho)
+    })
 }
 
 /// Quanto do envio já chegou (e o total anunciado); recomeça o relógio.
@@ -708,6 +759,35 @@ mod testes {
         let caminho = pasta.join(nome);
         fs::write(&caminho, (0..tamanho).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
         caminho
+    }
+
+    /// Envio aos pedaços pela conexão (navegador e Modo Cliente): só o dono grava e tira, fora
+    /// de ordem diz o que chegou, incompleto não sai, e o arquivo volta inteiro.
+    #[test]
+    fn envio_da_sessao_aos_pedacos() {
+        let pasta = tempfile::tempdir().unwrap();
+        com_fichas(|f| {
+            if f.pasta.as_os_str().is_empty() {
+                f.pasta = pasta.path().to_path_buf();
+            }
+        });
+        let ficha = criar_envio_de(10, sessao(71)).unwrap();
+        assert_eq!(gravar_envio(&ficha, &sessao(71), 0, b"abcd").unwrap(), (4, 10));
+        // Outra sessão não grava nem tira.
+        assert!(gravar_envio(&ficha, &sessao(72), 4, b"efgh").is_err());
+        assert!(tirar_envio(&ficha, &sessao(72)).is_err());
+        // Pedaço repetido (depois de uma queda): o erro diz o que já chegou.
+        let e = gravar_envio(&ficha, &sessao(71), 0, b"abcd").unwrap_err();
+        assert_eq!(e.tipo, "EnvioFora");
+        // Incompleto não sai; passar do anunciado é recusado.
+        assert!(tirar_envio(&ficha, &sessao(71)).is_err());
+        assert!(gravar_envio(&ficha, &sessao(71), 4, b"efghijk").is_err());
+        assert_eq!(gravar_envio(&ficha, &sessao(71), 4, b"efghij").unwrap(), (10, 10));
+        let caminho = tirar_envio(&ficha, &sessao(71)).unwrap();
+        assert_eq!(fs::read(&caminho).unwrap(), b"abcdefghij");
+        let _ = fs::remove_file(caminho);
+        // A ficha saiu: tirar de novo falha.
+        assert!(tirar_envio(&ficha, &sessao(71)).is_err());
     }
 
     #[test]

@@ -178,19 +178,57 @@ struct Evento {
 }
 
 struct LoteEvento {
+    /// Os clientes que mudaram (nenhum = só os pagamentos mudaram). `None` = a lista inteira.
     linhas: Option<Vec<Value>>,
+    /// As conexões que mudaram os pagamentos do prestador.
+    pagamentos: Vec<u32>,
     primeira: Instant,
 }
 
-fn publicar_alteracao(estado: &Estado, prestador: String, linha: Option<Value>) {
+impl LoteEvento {
+    /// Os avisos para um computador. Quem mudou os pagamentos já os recarrega com a própria resposta.
+    fn quadros(&self, prestador: &str, conexao: u32) -> Vec<Value> {
+        let mut quadros = Vec::new();
+        match self.linhas.as_deref() {
+            Some([]) => {}
+            Some([linha]) => quadros.push(json!({"evento":"tomador_alterado", "linha":linha, "prestador":prestador})),
+            Some(linhas) => quadros.push(json!({"evento":"tomadores_alterados", "linhas":linhas, "prestador":prestador})),
+            None => quadros.push(json!({"evento":"recarregar"})),
+        }
+        if self.pagamentos.iter().any(|c| *c != conexao) {
+            quadros.push(json!({"evento":"pagamentos_alterados", "prestador":prestador}));
+        }
+        quadros
+    }
+}
+
+/// Junta a mudança às outras do prestador que saem na mesma janela.
+fn no_lote(estado: &Estado, prestador: String, mudar: impl FnOnce(&mut LoteEvento)) {
     let mut pendentes = estado
         .pendentes
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let lote = pendentes.entry(prestador).or_insert_with(|| LoteEvento {
+    mudar(pendentes.entry(prestador).or_insert_with(|| LoteEvento {
         linhas: Some(Vec::new()),
+        pagamentos: Vec::new(),
         primeira: Instant::now(),
+    }));
+    estado.avisar_eventos.notify_one();
+}
+
+fn publicar_pagamentos(estado: &Estado, prestador: String, conexao: u32) {
+    no_lote(estado, prestador, |lote| {
+        if !lote.pagamentos.contains(&conexao) {
+            lote.pagamentos.push(conexao);
+        }
     });
+}
+
+fn publicar_alteracao(estado: &Estado, prestador: String, linha: Option<Value>) {
+    no_lote(estado, prestador, |lote| juntar_cliente(lote, linha));
+}
+
+fn juntar_cliente(lote: &mut LoteEvento, linha: Option<Value>) {
     if linha.is_none() {
         lote.linhas = None;
     } else if let (Some(linhas), Some(linha)) = (lote.linhas.as_mut(), linha) {
@@ -205,7 +243,6 @@ fn publicar_alteracao(estado: &Estado, prestador: String, linha: Option<Value>) 
             lote.linhas = None;
         }
     }
-    estado.avisar_eventos.notify_one();
 }
 
 async fn distribuir_alteracoes(estado: Arc<Estado>) {
@@ -842,6 +879,11 @@ async fn conectar(
                         let p = crate::texto::only_doc(p);
                         publicar_alteracao(&banco, p, None);
                     }
+                    if aplicativo::muda_pagamentos(metodo_app, &resposta)
+                        && let Some(p) = entrada.args["parametros"]["prestador"].as_str()
+                    {
+                        publicar_pagamentos(&banco, crate::texto::only_doc(p), c.0);
+                    }
                     json!({"id": id, "conexao": c.0, "resposta": resposta})
                 });
                 continue;
@@ -1006,12 +1048,9 @@ async fn conectar(
                     }
                     continue;
                 }
-                let quadro = match evento.lote.linhas.as_deref() {
-                    Some([linha]) => json!({"evento":"tomador_alterado", "linha":linha, "prestador":evento.prestador}),
-                    Some(linhas) => json!({"evento":"tomadores_alterados", "linhas":linhas, "prestador":evento.prestador}),
-                    None => json!({"evento":"recarregar"}),
-                };
-                enviar(&mut socket, &quadro).await?;
+                for quadro in evento.lote.quadros(&evento.prestador, conexao.0) {
+                    enviar(&mut socket, &quadro).await?;
+                }
                 debug(format_args!("conexao={} fase=evento linhas={} duracao_us={}", conexao.0,
                    evento.lote.linhas.as_ref().map_or(0, Vec::len), evento.lote.primeira.elapsed().as_micros()));
             }
@@ -1114,6 +1153,9 @@ async fn executar_pedido(
             // guarda as respostas dos pedidos que ficaram no caminho (`resultados`).
             "tolerancia_queda": crate::servidor_regras::tolerancia_queda().as_secs(),
             "resultados": true,
+            // Depois da 1.1.1.2: o módulo Pagamentos, Vincular pagamento e a data de emissão. A tela
+            // esconde o que o servidor não diz que tem.
+            "recursos": if estado.postgres.is_none() { vec!["pagamentos"] } else { Vec::new() },
         }});
     }
     if matches!(entrada.metodo, Metodo::Desconhecido) {

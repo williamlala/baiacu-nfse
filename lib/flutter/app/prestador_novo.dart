@@ -705,7 +705,7 @@ void abrirNovoPrestador(App app) {
           [
             CampoTexto(
               controle: nome,
-              rotulo: 'Razão social / Nome',
+              rotulo: 'Nome / Razão social',
               aoMudar: (_) => documentoDoNomeAutomatico = null,
               largura: TamanhosPrestadores.campoRazaoSocialNome.largura,
               altura: TamanhosPrestadores.campoRazaoSocialNome.altura,

@@ -796,6 +796,11 @@ pub fn procuradores_info(prestador: &str) -> Res<Vec<Value>> {
 /// Dias de antecedência do aviso de certificado vencendo, quando a tela não diz outro.
 pub const DIAS_AVISO_CERTIFICADO: i64 = 30;
 
+/// Parcelas fora da base de cálculo (IPTU, condomínio…) por unidade imobiliária: o XSD 1.02 em
+/// uso aceita até 10 (`gAjusteBCLocImoveis`, maxOccurs="10"), embora a tabela da NT 009 diga 1000.
+/// Vale o esquema que valida a DPS. A tela usa o mesmo limite (cliente_form.dart).
+pub const MAX_AJUSTES_POR_UNIDADE: usize = 10;
+
 /// Os certificados (próprios e de procuradores) dos `prestadores` que vencem em até `dias` dias
 /// ou já venceram, do mais urgente para o menos. Um certificado que não abre fica de fora: quem
 /// avisa dele é o cartão do certificado e a emissão.
@@ -1429,6 +1434,7 @@ pub fn delete_tomador(prestador: &str, tomador: &str) -> Res<()> {
         "DELETE FROM config WHERE arquivo=?1 AND secao='membros' AND opcao=?2",
         rusqlite::params![crate::caminhos::chave_logica(&grupos_file(prestador)), doc],
     )?;
+    crate::pagamentos::servico_excluido_em(&tx, prestador, &doc, None)?;
     tx.commit()?;
     Ok(())
 }
@@ -1479,6 +1485,7 @@ pub(crate) fn salvar_dados_tomador(
         mover_tomador_em(&tx, prestador, anterior, &documento)?;
         esperada = banco::revisao_tomador(&tx, &chave(&documento))?;
     }
+    crate::pagamentos::cliente_alterado_em(&tx, prestador, &documento, &documento, Some(&form.xNome))?;
     let nova = banco::gravar_tomador_em(&tx, &chave(&documento), &ini, esperada.as_deref())?;
     if let Some(grupo) = grupo {
         alterar_grupos_em(&tx, prestador, |ini| mudar_grupo(ini, &documento, grupo))?;
@@ -1518,7 +1525,8 @@ pub(crate) fn excluir_tomador_versionado(
         revisao,
         |con| {
             autorizar(con)?;
-            conferir_tomador_sem_emissao(con, prestador, &documento)
+            conferir_tomador_sem_emissao(con, prestador, &documento)?;
+            crate::pagamentos::servico_excluido_em(con, prestador, &documento, None)
         },
     )
 }
@@ -1548,6 +1556,9 @@ pub fn save_tomador_form(prestador: &str, form: &TomadorForm) -> Res<String> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AjusteDaLocacao {
+    /// Nome dado na tela ("IPTU", "Água"), só para a pessoa reconhecer a parcela: fica em
+    /// [gui.unidades] e nunca vai na DPS.
+    pub nome: String,
     /// 01 tributos, 02 emolumento, 03 condomínio, 04 redutor social, 99 outras.
     pub tipo: String,
     /// Só quando o tipo é 99.
@@ -1559,6 +1570,9 @@ pub struct AjusteDaLocacao {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UnidadeImob {
+    /// Nome dado na tela ("Apto 101"), só para organizar o cadastro: fica em [gui.unidades] e
+    /// nunca vai na DPS. Vazio = "Unidade N".
+    pub nome: String,
     pub inscImobFisc: String,
     pub cCIB: String,
     pub CEP: String,
@@ -1570,6 +1584,16 @@ pub struct UnidadeImob {
 }
 
 impl UnidadeImob {
+    /// Como a unidade aparece nas mensagens: "Unidade 2" ou "Unidade 2 (Apto 101)".
+    fn rotulo(&self, numero: usize) -> String {
+        let nome = aparar(&self.nome);
+        if nome.is_empty() {
+            format!("Unidade {numero}")
+        } else {
+            format!("Unidade {numero} ({nome})")
+        }
+    }
+
     fn tem_endereco(&self) -> bool {
         [&self.CEP, &self.xLgr, &self.nro, &self.xCpl, &self.xBairro]
             .iter()
@@ -2095,19 +2119,19 @@ impl ServicoForm {
             ));
         }
         for (i, u) in self.loc_unidades.iter().enumerate() {
-            let n = i + 1;
+            let n = u.rotulo(i + 1);
             let cib = aparar(&u.cCIB);
             match (cib.is_empty(), u.tem_endereco()) {
                 (true, false) => p.push(format!(
-                    "Unidade {n}: informe o código CIB ou o endereço do imóvel."
+                    "{n}: informe o código CIB ou o endereço do imóvel."
                 )),
                 (false, true) => p.push(format!(
-                    "Unidade {n}: informe o código CIB ou o endereço, não os dois."
+                    "{n}: informe o código CIB ou o endereço, não os dois."
                 )),
                 (false, false) => {
                     if !crate::texto::cib_valido(cib) {
                         p.push(format!(
-                            "Unidade {n}: código CIB inválido. Ele tem 7 caracteres e o dígito verificador (ex.: A3N8Z4F-Y); confira no Sinter (E0933)."
+                            "{n}: código CIB inválido. Ele tem 7 caracteres e o dígito verificador (ex.: A3N8Z4F-Y); confira no Sinter (E0933)."
                         ));
                     }
                 }
@@ -2116,44 +2140,65 @@ impl ServicoForm {
                         || aparar(&u.xLgr).is_empty()
                         || aparar(&u.nro).is_empty()
                     {
-                        p.push(format!("Unidade {n}: complete CEP, logradouro e número."));
+                        p.push(format!("{n}: complete CEP, logradouro e número."));
                     }
                 }
             }
             if !com_parcelas {
                 continue;
             }
-            if u.ajustes.len() > 1000 {
+            if u.ajustes.len() > MAX_AJUSTES_POR_UNIDADE {
                 p.push(format!(
-                    "Unidade {n}: no máximo 1000 parcelas fora da base de cálculo."
+                    "{n}: no máximo {MAX_AJUSTES_POR_UNIDADE} parcelas fora da base de cálculo por unidade."
                 ));
             }
             for a in &u.ajustes {
-                if !["01", "02", "03", "04", "99"].contains(&a.tipo.as_str()) {
-                    p.push(format!(
-                        "Unidade {n}: escolha o tipo da parcela fora da base de cálculo."
-                    ));
-                }
                 if a.tipo == "04" && nbs != "110021000" {
-                    p.push(format!("Unidade {n}: o redutor social só vale para locação residencial (NBS 1.1002.10.00)."));
-                }
-                if a.tipo == "99" && aparar(&a.descricao).is_empty() {
-                    p.push(format!(
-                        "Unidade {n}: descreva a parcela do tipo \"outras\"."
-                    ));
+                    p.push(format!("{n}: o redutor social só vale para locação residencial (NBS 1.1002.10.00)."));
                 }
                 if a.tipo != "99" && !aparar(&a.descricao).is_empty() {
-                    p.push(format!("Unidade {n}: a descrição da parcela só deve ser informada no tipo 99 (outras)."));
+                    p.push(format!("{n}: a descrição da parcela só deve ser informada no tipo 99 (outras)."));
                 }
-                if !is_decimal(&a.valor)
-                    || norm_decimal(&a.valor)
-                        .parse::<f64>()
-                        .map(|v| v <= 0.0)
-                        .unwrap_or(true)
-                {
-                    p.push(format!(
-                        "Unidade {n}: valor inválido na parcela fora da base de cálculo."
-                    ));
+            }
+        }
+        if com_parcelas {
+            p.extend(self.problemas_das_parcelas());
+        }
+        p
+    }
+
+    /// Parcelas fora da base do IBS/CBS incompletas: sem tipo, sem valor ou, no tipo 99, sem
+    /// descrição. É a única parte do serviço que também barra o salvamento (`save_servico`): uma
+    /// parcela sem valor não sai na nota e passa por cadastrada (pedido do usuário, 19/12/2026).
+    /// A tela tem a mesma regra, para levar até o campo (`servico_extras.dart`).
+    pub fn problemas_das_parcelas(&self) -> Vec<String> {
+        let mut p: Vec<String> = Vec::new();
+        if !leiaute::e_imovel(&self.cTribNac) {
+            return p; // só a locação de imóvel tem parcelas
+        }
+        for (i, u) in self.loc_unidades.iter().enumerate() {
+            for (j, a) in u.ajustes.iter().enumerate() {
+                let nome = match aparar(&a.nome) {
+                    "" => format!("Parcela {}", j + 1),
+                    nome => nome.to_string(),
+                };
+                let mut faltam: Vec<&str> = Vec::new();
+                if !["01", "02", "03", "04", "99"].contains(&a.tipo.as_str()) {
+                    faltam.push("escolha o tipo");
+                }
+                if a.tipo == "99" && aparar(&a.descricao).is_empty() {
+                    faltam.push("descreva a parcela");
+                }
+                // Redutor social sem valor: o Baiacu calcula na emissão (o que cabe no mês para
+                // o imóvel, descontado o que outras notas já usaram).
+                let automatico = a.tipo == "04" && aparar(&a.valor).is_empty();
+                let positivo = is_decimal(&a.valor)
+                    && norm_decimal(&a.valor).parse::<f64>().is_ok_and(|v| v > 0.0);
+                if !automatico && !positivo {
+                    faltam.push("informe o valor");
+                }
+                if !faltam.is_empty() {
+                    p.push(format!("{nome}, em {}: {}.", u.rotulo(i + 1), faltam.join(" e ")));
                 }
             }
         }
@@ -2350,6 +2395,35 @@ impl ServicoForm {
                         par("dVencOrig", aparar(&self.loc_dVencOrig)),
                     ],
                 ));
+            }
+            // Os nomes das unidades e das parcelas são só da tela: [gui.unidades], fora da DPS.
+            let mut da_tela = Vec::new();
+            if self.loc_unidades.iter().any(|u| !aparar(&u.nome).is_empty()) {
+                let nomes: Vec<&str> = self.loc_unidades.iter().map(|u| aparar(&u.nome)).collect();
+                da_tela.push(par(
+                    "nomes",
+                    serde_json::to_string(&nomes).unwrap_or_else(|_| "[]".into()),
+                ));
+            }
+            if locacao
+                && self
+                    .loc_unidades
+                    .iter()
+                    .flat_map(|u| &u.ajustes)
+                    .any(|a| !aparar(&a.nome).is_empty())
+            {
+                let parcelas: Vec<Vec<&str>> = self
+                    .loc_unidades
+                    .iter()
+                    .map(|u| u.ajustes.iter().map(|a| aparar(&a.nome)).collect())
+                    .collect();
+                da_tela.push(par(
+                    "parcelas",
+                    serde_json::to_string(&parcelas).unwrap_or_else(|_| "[]".into()),
+                ));
+            }
+            if !da_tela.is_empty() {
+                secoes.push(("gui.unidades".into(), da_tela));
             }
             for (i, u) in self.loc_unidades.iter().enumerate() {
                 let base = format!("IBSCBS.imovel.gUnidImob.{}", i + 1);
@@ -2678,6 +2752,11 @@ impl ServicoForm {
     pub fn from_config(ini: &Ini) -> ServicoForm {
         let ou = |v: String, padrao: &str| if v.is_empty() { padrao.to_string() } else { v };
         let dest_cpf = ini.val("IBSCBS.dest", "CPF", "");
+        // Nomes das unidades, na ordem das gUnidImob (só da tela; ver `secoes_da_locacao`).
+        let nomes_das_unidades: Vec<String> =
+            serde_json::from_str(&ini.val("gui.unidades", "nomes", "[]")).unwrap_or_default();
+        let nomes_das_parcelas: Vec<Vec<String>> =
+            serde_json::from_str(&ini.val("gui.unidades", "parcelas", "[]")).unwrap_or_default();
         ServicoForm {
             nome: ou(ini.val("gui.servico", "nome", ""), "Serviço 1"),
             cLocPrestacao: ini.val("serv.locPrest", "cLocPrestacao", ""),
@@ -2740,7 +2819,9 @@ impl ServicoForm {
             venc_meses: ini.val("gui.vencimento", "meses", "1").parse().unwrap_or(1),
             loc_unidades: numeradas(ini, "IBSCBS.imovel.gUnidImob")
                 .into_iter()
-                .map(|base| UnidadeImob {
+                .enumerate()
+                .map(|(i, base)| UnidadeImob {
+                    nome: nomes_das_unidades.get(i).cloned().unwrap_or_default(),
                     inscImobFisc: ini.val(&base, "inscImobFisc", ""),
                     cCIB: ini.val(&base, "cCIB", ""),
                     CEP: ini.val(&format!("{base}.end"), "CEP", ""),
@@ -2750,7 +2831,13 @@ impl ServicoForm {
                     xBairro: ini.val(&format!("{base}.end"), "xBairro", ""),
                     ajustes: numeradas(ini, &format!("{base}.gAjusteBCLocImoveis"))
                         .into_iter()
-                        .map(|a| AjusteDaLocacao {
+                        .enumerate()
+                        .map(|(j, a)| AjusteDaLocacao {
+                            nome: nomes_das_parcelas
+                                .get(i)
+                                .and_then(|u| u.get(j))
+                                .cloned()
+                                .unwrap_or_default(),
                             tipo: ini.val(&a, "tpAjusteBCLocImoveis", ""),
                             descricao: ini.val(&a, "xTpAjusteBCLocImoveis", ""),
                             valor: ini.val(&a, "vAjusteBCLocImoveis", ""),
@@ -2816,8 +2903,16 @@ fn numeradas(ini: &Ini, base: &str) -> Vec<String> {
     numeros.into_iter().map(|n| format!("{base}.{n}")).collect()
 }
 
-/// Prazo do Ato Conjunto RFB/CGIBS 4/2026, com as alterações do Ato nº 7/2026.
-/// O grupo continua opcional antes do prazo e na homologação.
+/// Prazo do Ato Conjunto RFB/CGIBS nº 4/2026 (art. 1º, III), com as alterações dos Atos nº 7 e
+/// nº 27/2026, como no cronograma da Receita de 23/12/2026:
+/// - 01/10/2026: serviços com ISS;
+/// - 01/01/2027: os demais fornecimentos (sem ISS e fora dos códigos 99);
+/// - 01/03/2027: plataformas digitais, subitens 1.03, 1.05, 1.09 e 16.01, bens imateriais, locação e
+///   condomínio (códigos 99) e o Simples Nacional. Quem é do Simples e optou pelo regime regular do
+///   IBS/CBS segue o prazo da operação: o cadastro não tem essa opção, e o grupo pode ir antes.
+///
+/// O grupo continua opcional antes do prazo e na homologação. Os códigos 99 só existem no leiaute do
+/// IBS/CBS: neles, `ServicoForm::validate` pede o grupo em qualquer data.
 pub fn rtc_required(
     prestador: &str,
     form: &ServicoForm,
@@ -2832,10 +2927,12 @@ pub fn rtc_required(
     let Some(subitem) = codigo.get(..4) else { return Ok(false) };
     let sujeito_iss = matches!(form.tribISSQN.trim(), "" | "1");
     let inicio = if form.rtc_plataforma_digital
+        || simples
+        || codigo.starts_with("99")
         || sujeito_iss && matches!(subitem, "0103" | "0105" | "0109" | "1601")
     {
         NaiveDate::from_ymd_opt(2027, 3, 1)
-    } else if codigo.starts_with("99") || simples || !sujeito_iss {
+    } else if !sujeito_iss {
         NaiveDate::from_ymd_opt(2027, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(2026, 10, 1)
@@ -2905,6 +3002,25 @@ pub fn list_servicos(prestador: &str, tomador: &str) -> Res<Vec<ServicoInfo>> {
     Ok(out)
 }
 
+/// Os serviços de todos os clientes do prestador, numa consulta só: (cliente, código, nome).
+pub(crate) fn servicos_em(
+    con: &rusqlite::Connection,
+    prestador: &str,
+) -> Res<Vec<(String, String, String)>> {
+    let base = format!("{}/tomador", prestador_dir(prestador));
+    let mut out = Vec::new();
+    for (chave, nome) in banco::listar_com_opcao(con, &base, ".ini", "gui.servico", "nome")? {
+        let mut partes = chave.rsplit('/');
+        let arquivo = partes.next().and_then(|a| a.strip_suffix(".ini"));
+        if let (Some(codigo), Some("servicos"), Some(tomador)) = (arquivo, partes.next(), partes.next())
+            && codigo.starts_with("serv")
+        {
+            out.push((tomador.to_string(), codigo.to_string(), nome));
+        }
+    }
+    Ok(out)
+}
+
 pub fn get_servico(prestador: &str, tomador: &str, servico: &str) -> Res<ServicoForm> {
     let cfg = ler(&servico_file(prestador, tomador, servico))?;
     form_do_servico(&cfg)
@@ -2940,18 +3056,33 @@ pub fn save_servico(
     form: &ServicoForm,
 ) -> Res<String> {
     // Cadastro pode ser parcial. A prévia e a emissão continuam validando o formulário inteiro.
+    // A exceção é a parcela fora da base: sem tipo ou sem valor, não é gravada.
+    let parcelas = form.problemas_das_parcelas();
+    if !parcelas.is_empty() {
+        return Err(Erro::valor(parcelas.join(" ")));
+    }
     let caminho = servico_file(prestador, tomador, servico);
     let mut secoes = form.to_sections();
     // Preserva também campos ainda sem o grupo fiscal selecionado, sem inferir valores ao reabrir.
     if let Some((_, opcoes)) = secoes.iter_mut().find(|(s, _)| s == "gui.servico") {
         opcoes.push(par("form_cadastro", serde_json::to_string(form)?));
     }
-    gravar_secoes(&caminho, &secoes)?;
+    let ini = ini_de_secoes(&secoes)?;
+    let mut con = banco::conn()?;
+    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    banco::gravar_ini(&tx, &crate::caminhos::chave_logica(&caminho), &ini)?;
+    crate::pagamentos::servico_salvo_em(&tx, prestador, tomador, servico, &form.nome)?;
+    tx.commit()?;
     Ok(caminho)
 }
 
 pub fn delete_servico(prestador: &str, tomador: &str, servico: &str) -> Res<()> {
-    banco::delete_ini(&servico_file(prestador, tomador, servico))
+    let mut con = banco::conn()?;
+    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    banco::delete_ini_em(&tx, &servico_file(prestador, tomador, servico))?;
+    crate::pagamentos::servico_excluido_em(&tx, prestador, tomador, Some(servico))?;
+    tx.commit()?;
+    Ok(())
 }
 
 const TOMADOR_EM_MAIUSCULAS: [(&str, &str); 8] = [
@@ -3257,7 +3388,7 @@ const DPS_PADRAO: [(&str, &str); 10] = [
     ("versao", "{auto}"),
     ("tpAmb", AMBIENTE_PRODUCAO),
     ("dhEmi", "{auto}"),
-    ("verAplic", "emissor-proprio-1.0"),
+    ("verAplic", crate::config_dps::EMISSOR),
     ("serie", "00001"),
     ("nDPS", "{auto}"),
     ("dCompet", "{auto}"),
@@ -3959,6 +4090,7 @@ fn mover_tomador_em(
         &tomador_dir(prestador, antigo),
         &tomador_dir(prestador, novo),
     )?;
+    crate::pagamentos::cliente_alterado_em(con, prestador, antigo, novo, None)?;
     alterar_grupos_em(con, prestador, |ini| {
         let grupo = ini.val("membros", antigo, "");
         ini.remover_opcao("membros", antigo);

@@ -21,6 +21,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../estilo.dart';
+import '../icones.dart';
 import '../kit/basico.dart';
 import '../kit/campo.dart';
 import '../kit/svg_suave.dart';
@@ -357,6 +358,10 @@ const metaAnimacaoLogin = 'ui.animacao_login';
 String chaveAnimacaoLogin(int usuarioId, {String? base}) =>
     chaveDoUsuario(metaAnimacaoLogin, usuarioId, base: base);
 
+/// Preferência do aviso "AMBIENTE: PRODUÇÃO" na faixa do topo ("0" = faixa lisa; padrão: à mostra).
+/// É de cada usuário, como a da animação. O aviso de homologação aparece sempre.
+const metaTarjaProducao = 'ui.tarja_producao';
+
 /// Chave de uma preferência do usuário [usuarioId] guardada neste computador ([prefixo], como
 /// `ui.animacao_login`). No modo cliente, leva um resumo da base do servidor.
 String chaveDoUsuario(String prefixo, int usuarioId, {String? base}) {
@@ -594,9 +599,25 @@ Widget _reflexoNaCoroa(Widget coroa, double t) {
   );
 }
 
+/// O dia que decide a touca (os testes trocam).
+DateTime Function() relogioDaTouca = DateTime.now;
+
+/// O baiacu usa touca de Papai Noel na semana do Natal de 2026, até o dia 26 inclusive.
+bool get _comTouca {
+  final agora = relogioDaTouca();
+  return !agora.isBefore(DateTime(2026, 12, 21)) && agora.isBefore(DateTime(2026, 12, 27));
+}
+
+/// O quadro da touca é um quadrado da largura do baiacu, que começa esta fração acima dele.
+const _acimaDoBaiacu = 192 / 512;
+
+/// A touca, para pôr por cima do baiacu; com [coroa], a que vai atrás da coroa do servidor.
+Widget _touca({bool coroa = false}) =>
+    SvgPicture.asset('assets/images/puffer_touca${coroa ? '_coroa' : ''}.svg');
+
 /// O baiacu solto, sem moldura. Com [espinhos] (0 a 1), desenha as duas camadas: os espinhos
 /// saem para fora conforme o valor e o corpo estufa um pouco. Com [coroa], é o do servidor:
-/// a coroa fica por cima e sobe um pouco junto com os espinhos.
+/// a coroa fica por cima e sobe um pouco junto com os espinhos. A touca do Natal faz o mesmo.
 class _MarcaBaiacu extends StatelessWidget {
   const _MarcaBaiacu({
     this.tamanho = 132,
@@ -622,8 +643,31 @@ class _MarcaBaiacu extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!coroa) return _baiacu();
+    // O que o baiacu usa na cabeça sobe um pouco enquanto os espinhos saem.
     final t = espinhos;
+    Widget naCabeca(Widget desenho) => t == null
+        ? desenho
+        : AnimatedBuilder(
+            animation: t,
+            builder: (context, filho) => Transform.translate(
+              offset: Offset(0, -0.05 * tamanho * t.value),
+              child: filho,
+            ),
+            child: desenho,
+          );
+    // Sai para cima do quadro do baiacu: a tela fica com as mesmas medidas com e sem ela.
+    Widget touca(double topo) => Positioned(
+      left: 0,
+      top: topo - tamanho * _acimaDoBaiacu,
+      width: tamanho,
+      height: tamanho,
+      child: naCabeca(_touca(coroa: coroa)),
+    );
+    if (!coroa) {
+      return _comTouca
+          ? Stack(clipBehavior: Clip.none, children: [_baiacu(), touca(0)])
+          : _baiacu();
+    }
     final b = brilho;
     final svgCoroa = SvgPicture.asset(
       'assets/images/puffer_coroa.svg',
@@ -674,21 +718,8 @@ class _MarcaBaiacu extends StatelessWidget {
             height: tamanho,
             child: _baiacu(),
           ),
-          Positioned(
-            left: 0,
-            top: 0,
-            width: tamanho,
-            child: t == null
-                ? desenhoCoroa
-                : AnimatedBuilder(
-                    animation: t,
-                    builder: (context, filho) => Transform.translate(
-                      offset: Offset(0, -0.05 * tamanho * t.value),
-                      child: filho,
-                    ),
-                    child: desenhoCoroa,
-                  ),
-          ),
+          if (_comTouca) touca(tamanho * _topoDoBaiacu),
+          Positioned(left: 0, top: 0, width: tamanho, child: naCabeca(desenhoCoroa)),
         ],
       ),
     );
@@ -814,6 +845,16 @@ class _MarcaClienteServidorState extends State<MarcaClienteServidor>
   static Widget _baiacu(double tamanho) =>
       IconeSvgSuave('assets/images/puffer.svg', tamanho: tamanho);
 
+  /// A touca do Natal de um baiacu que começa em ([esquerda], [topo]).
+  static Widget _toucaEm(double esquerda, double topo, double tamanho, {bool coroa = false}) =>
+      Positioned(
+        left: esquerda,
+        top: topo - tamanho * _acimaDoBaiacu,
+        width: tamanho,
+        height: tamanho,
+        child: _touca(coroa: coroa),
+      );
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, limites) {
@@ -837,13 +878,9 @@ class _MarcaClienteServidorState extends State<MarcaClienteServidor>
           if (dy != 0) Offset(largura * MarcaClienteServidor._juncao, boca),
           Offset(chegada, meio),
         ]);
-        peixes.add(
-          Positioned(
-            left: esquerda,
-            top: boca - cliente * MarcaClienteServidor._alturaBoca,
-            child: _baiacu(cliente),
-          ),
-        );
+        final topo = boca - cliente * MarcaClienteServidor._alturaBoca;
+        peixes.add(Positioned(left: esquerda, top: topo, child: _baiacu(cliente)));
+        if (_comTouca) peixes.add(_toucaEm(esquerda, topo, cliente));
       }
       return SizedBox(
         width: largura,
@@ -871,6 +908,7 @@ class _MarcaClienteServidorState extends State<MarcaClienteServidor>
                       top: servidor * _topoDoBaiacu,
                       child: _baiacu(servidor),
                     ),
+                    if (_comTouca) _toucaEm(0, servidor * _topoDoBaiacu, servidor, coroa: true),
                     Positioned(
                       left: 0,
                       top: 0,
@@ -2015,7 +2053,7 @@ class _PopupSenhaMestraState extends State<_PopupSenhaMestra> {
               children: [
                 BotaoInflavel(
                   rotulo: 'Anotei, entrar',
-                  icone: Icons.check,
+                  icone: Icones.confirmar,
                   aoApertar: widget.aoConcluir,
                   altura: TamanhosAcesso.botaoGeral4.altura,
                   largura: TamanhosAcesso.botaoGeral4.largura,

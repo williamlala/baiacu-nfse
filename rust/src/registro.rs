@@ -302,6 +302,10 @@ fn regras_mascara() -> &'static [(Regex, &'static str)] {
             ),
             // CPF formatado: ***.456.789-**
             (r"\b\d{3}\.(\d{3})\.(\d{3})-\d{2}\b", "***.$1.$2-**"),
+            // Os dois incompletos, como ficam num campo enquanto a pessoa apaga ou digita:
+            // "12.345.678/0001-9", "12.345.678/00", "123.456.789-0".
+            (r"\b([0-9A-Z]{2})\.[0-9A-Z]{3}\.[0-9A-Z]{3}/([0-9A-Z]{0,4})(?:-\d?)?", "$1.***.***/$2"),
+            (r"\b\d{3}\.(\d{3})\.(\d{3})-\d?", "***.$1.$2-"),
             // CNPJ e CPF só com números: em `mascarar_numeros`.
             // E-mail: j***@dominio.com.br
             (
@@ -629,7 +633,9 @@ fn fila() -> &'static SyncSender<Msg> {
                     Msg::Linha { texto, console } => {
                         g.gravar(&texto);
                         if console {
-                            eprintln!("{texto}");
+                            // Não é eprintln!: ele derruba a thread quando o console de quem abriu o
+                            // programa já fechou, e o log parava calado (18/12/2026).
+                            let _ = writeln!(std::io::stderr(), "{texto}");
                         }
                     }
                     Msg::Barreira(pronto) => {
@@ -897,6 +903,13 @@ mod testes {
             "Prestador 12.***.***/0001-** ok"
         );
         assert_eq!(mascarar("CPF 123.456.789-09."), "CPF ***.456.789-**.");
+        // Apagados pela metade (o campo da tela, na trilha): também saem mascarados.
+        assert_eq!(mascarar("12.345.678/0001-9"), "12.***.***/0001");
+        assert_eq!(mascarar("Exemplo 12.345.678/0001- |"), "Exemplo 12.***.***/0001 |");
+        assert_eq!(mascarar("12.345.678/00"), "12.***.***/00");
+        assert_eq!(mascarar("12.345.678/"), "12.***.***/");
+        assert_eq!(mascarar("123.456.789-0"), "***.456.789-");
+        assert_eq!(mascarar("R$ 12.345.678,00"), "R$ 12.345.678,00");
         assert_eq!(mascarar("doc=12345678000190;"), "doc=12******0001**;");
         assert_eq!(mascarar("tomador 12345678909"), "tomador ***456789**");
         assert_eq!(

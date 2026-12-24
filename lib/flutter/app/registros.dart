@@ -313,7 +313,7 @@ void abrirHistoricoRegistros(App app) {
               ),
               CampoTexto(
                 controle: busca,
-                rotulo: 'Buscar no texto',
+                rotulo: 'Pesquisar no texto',
                 largura: TamanhosRegistros.campoBuscarNoTexto.largura,
                 denso: true,
                 aoEnviar: (_) => buscar(),

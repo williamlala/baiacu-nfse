@@ -8,7 +8,7 @@ use rust_decimal::{Decimal, RoundingStrategy};
 use crate::erro::{Erro, Res};
 use crate::ini::Ini;
 use crate::texto::aparar;
-use crate::{banco, caminhos, pyfmt};
+use crate::{banco, caminhos, pyfmt, reforma, registro};
 
 pub const PISCOFINS: &str = "valores.trib.tribFed.piscofins";
 pub const TRIB_FED: &str = "valores.trib.tribFed";
@@ -25,6 +25,11 @@ const GUI_SERVICO: &str = "gui.servico";
 /// montador trata toda seção sem ponto como filho de <infDPS> — um [email] que sobrasse viraria
 /// uma tag <email> inválida no XML.
 const SO_DO_PROGRAMA: [&str; 1] = ["email"];
+
+/// Nome com que o Baiacu se identifica como emissor: o `verAplic` da DPS e dos eventos e o
+/// User-Agent das consultas (decisão do usuário, 19/12/2026; antes era "emissor-proprio-1.0"). O
+/// XSD aceita de 1 a 20 caracteres, com espaço no meio.
+pub const EMISSOR: &str = "Baiacu NFS-e";
 
 /// Valores forçados por quem chama: ((seção, opção), valor), na ordem.
 pub type Forcados = Vec<((String, String), String)>;
@@ -352,22 +357,100 @@ fn auto_vret_irrf(ini: &mut Ini, ctx: &Contexto) -> Res<String> {
     Ok(dinheiro_texto(parte_percentual(base, percentual)))
 }
 
+/// O vRetCSLL soma só as contribuições que o tipo de retenção diz retidas (`reforma::retidas`).
 fn auto_vret_csll(ini: &mut Ini, ctx: &Contexto) -> Res<String> {
-    if let Some(cheio) = retencao_sobre_o_valor_cheio(ini)? {
-        let pis = parte_percentual(cheio, decimal_da_config(ini, PISCOFINS, "pAliqPis")?);
-        let cofins = parte_percentual(cheio, decimal_da_config(ini, PISCOFINS, "pAliqCofins")?);
-        let percentual = percentual_auxiliar(ini, ctx, "pCSLL", "csll")?;
-        return Ok(dinheiro_texto(
-            pis + cofins + parte_percentual(cheio, percentual),
-        ));
+    let retidas = reforma::retidas(&valor(ini, PISCOFINS, "tpRetPisCofins"));
+    let cheio = retencao_sobre_o_valor_cheio(ini)?;
+    let mut total = Decimal::ZERO;
+    if let Some(cheio) = cheio {
+        if retidas.pis {
+            total += parte_percentual(cheio, decimal_da_config(ini, PISCOFINS, "pAliqPis")?);
+        }
+        if retidas.cofins {
+            total += parte_percentual(cheio, decimal_da_config(ini, PISCOFINS, "pAliqCofins")?);
+        }
+    } else {
+        if retidas.pis {
+            total += valor_piscofins(ini, "vPis", auto_vpis)?;
+        }
+        if retidas.cofins {
+            total += valor_piscofins(ini, "vCofins", auto_vcofins)?;
+        }
     }
-    let base = base_piscofins(ini)?;
-    let v_pis = valor_piscofins(ini, "vPis", auto_vpis)?;
-    let v_cofins = valor_piscofins(ini, "vCofins", auto_vcofins)?;
-    let percentual = percentual_auxiliar(ini, ctx, "pCSLL", "csll")?;
-    Ok(dinheiro_texto(
-        v_pis + v_cofins + parte_percentual(base, percentual),
-    ))
+    if retidas.csll {
+        let base = match cheio {
+            Some(v) => v,
+            None => base_piscofins(ini)?,
+        };
+        total += parte_percentual(base, percentual_auxiliar(ini, ctx, "pCSLL", "csll")?);
+    }
+    Ok(dinheiro_texto(total))
+}
+
+/// A competência da nota (AAAA-MM-DD): a informada ou, no automático, hoje.
+fn competencia_da_nota(ini: &Ini) -> String {
+    let v = valor(ini, "dps", "dCompet");
+    let v = aparar(&v);
+    if v.is_empty() || e_auto(v) { hoje_iso() } else { v.to_string() }
+}
+
+/// Retenção digitada (CST 00) que é a soma de PIS, COFINS e CSLL pelos percentuais do serviço, como
+/// a tela gravava até 2026: devolve a parte da CSLL. None quando o valor é outro ou falta percentual.
+fn csll_da_retencao_somada(ini: &Ini, ctx: &Contexto, gravado: Decimal) -> Option<Decimal> {
+    let base = match retencao_sobre_o_valor_cheio(ini).ok()? {
+        Some(cheio) => cheio,
+        None => base_dos_tributos(ini).ok()?,
+    };
+    let oficial = |opcao: &str| decimal(&auto_tributo_oficial(ini, ctx, opcao).ok()?, opcao).ok();
+    let csll = parte_percentual(base, percentual_auxiliar(ini, ctx, "pCSLL", "csll").ok()?);
+    let soma = parte_percentual(base, oficial("pAliqPis")?)
+        + parte_percentual(base, oficial("pAliqCofins")?)
+        + csll;
+    (soma == gravado && soma != csll).then_some(csll)
+}
+
+/// Nota com competência a partir de 01/03/2027 (`reforma::INICIO_CBS`): sem apuração própria de
+/// PIS/COFINS (CST 00, sem base, alíquotas nem valores) e, na retenção, só a CSLL (tipo 8). O
+/// serviço continua gravado como está: uma nota de competência anterior emitida depois sai com as
+/// regras dela. O IRRF não muda.
+fn sem_pis_cofins(ini: &mut Ini, ctx: &Contexto) -> Res<()> {
+    let competencia = competencia_da_nota(ini);
+    if !reforma::sem_pis_cofins(&competencia) || !ini.tem_secao(PISCOFINS) {
+        return Ok(());
+    }
+    let tipo = aparar(&valor(ini, PISCOFINS, "tpRetPisCofins")).to_string();
+    let gravado = aparar(&valor(ini, TRIB_FED, "vRetCSLL")).to_string();
+    let mudou = valor(ini, PISCOFINS, "CST") != "00" || !matches!(tipo.as_str(), "" | "0" | "8");
+    let csll = if gravado.is_empty() || !reforma::retidas(&tipo).csll {
+        String::new()
+    } else if e_auto(&gravado) {
+        // O mesmo cálculo de sempre, com o tipo que só retém a CSLL.
+        ini.por(PISCOFINS, "tpRetPisCofins", "8");
+        for opcao in ["vBCPisCofins", "vPis", "vCofins"] {
+            ini.remover_opcao(PISCOFINS, opcao);
+        }
+        auto_vret_csll(ini, ctx)?
+    } else {
+        let v = decimal(&gravado, &format!("[{TRIB_FED}] vRetCSLL"))?;
+        csll_da_retencao_somada(ini, ctx, v).map_or_else(|| gravado.clone(), dinheiro_texto)
+    };
+    let mudou = mudou || (!e_auto(&gravado) && csll != gravado);
+    for opcao in ["vBCPisCofins", "pAliqPis", "pAliqCofins", "vPis", "vCofins"] {
+        ini.remover_opcao(PISCOFINS, opcao);
+    }
+    ini.por(PISCOFINS, "CST", "00");
+    ini.por(PISCOFINS, "tpRetPisCofins", if csll.is_empty() { "0" } else { "8" });
+    ini.por(TRIB_FED, "vRetCSLL", &csll);
+    if mudou {
+        registro::info(
+            "config",
+            &format!(
+                "Competência {competencia}: sem PIS/COFINS (LC 214/2025); retenção das contribuições: {}.",
+                if csll.is_empty() { "nenhuma".to_string() } else { format!("só CSLL, R$ {csll}") }
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// Ordem em que os {auto} são resolvidos (uns dependem dos outros).
@@ -454,6 +537,23 @@ fn resolver_variaveis(ini: &mut Ini, ctx: &Contexto) -> Res<()> {
     Ok(())
 }
 
+/// Nota sem PIS/COFINS (competência de 01/03/2027 em diante) com uma retenção digitada bem maior que a
+/// CSLL: o valor foi mantido, mas quase sempre ainda é o de 2026 (4,65%).
+pub fn aviso_da_retencao_digitada(ini: &Ini) -> Option<String> {
+    if !reforma::sem_pis_cofins(&valor(ini, "dps", "dCompet")) {
+        return None;
+    }
+    let v = decimal(&valor(ini, TRIB_FED, "vRetCSLL"), "vRetCSLL").ok()?;
+    let base = base_dos_tributos(ini).ok()?;
+    // 1% da lei, com folga para uma alíquota própria um pouco maior.
+    (v > parte_percentual(base, Decimal::TWO)).then(|| {
+        format!(
+            "Retenção das contribuições de R$ {}: desde 01/03/2027 só a CSLL é retida (1%), sem PIS e COFINS. Confira o valor no serviço.",
+            dinheiro_texto(v).replace('.', ",")
+        )
+    })
+}
+
 /// Retenção zerada não vai na nota: a SEFIN recusa vRetIRRF, vRetCSLL e vRetCP com valor zero
 /// (E0700). Acontece com o IRRF retido a 0% (atividade sem alíquota de IRRF) e com valores tão
 /// pequenos que arredondam para R$ 0,00. Sem o campo, a nota sai sem aquela retenção.
@@ -463,6 +563,14 @@ fn sem_retencao_zerada(ini: &mut Ini) {
         if !aparar(&v).is_empty() && decimal(&v, opcao).is_ok_and(|d| d.is_zero()) {
             ini.por(TRIB_FED, opcao, "");
         }
+    }
+    // Sem o vRetCSLL, a nota não retém nenhuma das contribuições: a SEFIN só aceita a falta do
+    // campo com o tipo 0 ou 2 (E0724). O IRRF continua retido.
+    if ini.tem_secao(PISCOFINS)
+        && aparar(&valor(ini, TRIB_FED, "vRetCSLL")).is_empty()
+        && !matches!(aparar(&valor(ini, PISCOFINS, "tpRetPisCofins")), "" | "0" | "2")
+    {
+        ini.por(PISCOFINS, "tpRetPisCofins", "0");
     }
 }
 
@@ -512,7 +620,10 @@ pub fn parse_configs(
     for ((secao, opcao), v) in forcados {
         junto.por(secao, opcao, v);
     }
+    // O emissor é sempre o Baiacu: os cadastros antigos têm "emissor-proprio-1.0" gravado.
+    junto.por("dps", "verAplic", EMISSOR);
     regras_da_sefin(&mut junto);
+    sem_pis_cofins(&mut junto, ctx)?;
     resolver_variaveis(&mut junto, ctx)?;
     sem_retencao_zerada(&mut junto);
     // sem campos vazios

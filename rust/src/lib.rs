@@ -83,6 +83,8 @@ pub mod html_preview;
 pub mod ini;
 pub mod jsonpy;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod ibs_cbs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod leiaute;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lotes;
@@ -90,6 +92,8 @@ pub mod lotes;
 pub mod noticias;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod leitor_pdf;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pagamentos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod parametros_municipais;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,6 +106,8 @@ pub mod pyfmt;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod qr_danfse;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod redutor_social;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rede;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rede_tls;
@@ -110,6 +116,9 @@ pub mod registro;
 #[cfg(target_arch = "wasm32")]
 #[path = "registro_navegador.rs"]
 pub mod registro;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod relogio;
+pub mod reforma;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod registros;
 #[cfg(not(target_arch = "wasm32"))]

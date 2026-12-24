@@ -21,7 +21,8 @@ import '../app/logs.dart' show exportarLogsSuporte, diasLogsSuporte;
 import '../app/noticias.dart' show Noticias, metaNoticias;
 import '../app/prestador_novo.dart'
     show BotaoBusca, completarPeloCnpj, escolherIdentidadeA1, extensoesCertificadoA1, nomeDoSujeito, tiposDocumento;
-import '../acesso/acesso.dart' show chaveAnimacaoLogin, metaAnimacaoLogin;
+import '../acesso/acesso.dart'
+    show chaveAnimacaoLogin, chaveDoUsuario, metaAnimacaoLogin, metaTarjaProducao;
 import '../app/sistema.dart' show abrirEndereco, abrirCaminho;
 import '../editor/editor_rico.dart';
 import '../kit/arquivos.dart';
@@ -29,10 +30,13 @@ import '../kit/campo.dart';
 import '../kit/contorno_campo.dart' show PadraoControles;
 import '../kit/flet.dart';
 import '../kit/formatos.dart';
+import '../kit/tabela.dart' show estiloBotaoDaLinha;
 import '../kit/tamanhos_arquivo.dart';
 import '../nucleo.dart' show Nucleo, Preferencias;
 import '../tema.dart';
 import 'cofre.dart' show intervaloTexto;
+import 'conferencia_numeracao.dart';
+import 'municipios.dart';
 
 const _emailFontes = [
   'Arial',
@@ -194,6 +198,7 @@ class ConfigState extends State<TelaConfig> {
   late _CartaoAtualizacao _atualizacao;
   late _CartaoLogs _logs;
   late _CartaoTabelas _tabelas;
+  late _CartaoRedutor _redutor;
   late _CartaoApoio _apoio;
 
   @override
@@ -202,6 +207,7 @@ class ConfigState extends State<TelaConfig> {
     app.aoEntrar[3] = _entrar;
     app.retravarConfig = retravar;
     app.abrirCertificados = _abrirCertificados;
+    app.abrirAmbiente = _abrirAmbiente;
     // Quando é a primeira tela do programa (sem prestador ativo) ninguém "entra" nela: monta-se
     // sozinha, depois do primeiro quadro.
     if (app.navAtual == 3) {
@@ -214,6 +220,7 @@ class ConfigState extends State<TelaConfig> {
   @override
   void dispose() {
     if (app.abrirCertificados == _abrirCertificados) app.abrirCertificados = null;
+    if (app.abrirAmbiente == _abrirAmbiente) app.abrirAmbiente = null;
     for (final c in _cartoes) {
       c.descartar();
     }
@@ -231,6 +238,8 @@ class ConfigState extends State<TelaConfig> {
     }));
     if (_montada && _montadaPara == app.prestador) {
       unawaited(_inicializacao.ler());
+      // A emissão avança o próximo número com a tela guardada: ele é relido a cada entrada.
+      _ambiente?.reler();
       return;
     }
     unawaited(_lerEMontar());
@@ -287,16 +296,31 @@ class ConfigState extends State<TelaConfig> {
 
   static const _limiteAberturaMs = 300;
 
-  /// Controlador das abas principais (o aviso de certificado vencendo troca de aba por ele).
+  /// Controlador das abas principais (o aviso de certificado vencendo e a falha da emissão trocam
+  /// de aba por ele).
   TabController? _abasPrincipais;
   static const _abaCertificado = 1;
+  static const _abaAmbiente = 2;
 
   /// Vai para as Configurações, aba Certificado (do prestador ativo).
-  void _abrirCertificados() {
+  void _abrirCertificados() => _abrirAba(_abaCertificado);
+
+  /// Vai para as Configurações, aba Ambiente (a numeração do prestador ativo).
+  void _abrirAmbiente() => _abrirAba(_abaAmbiente);
+
+  /// Aba pedida pelo atalho enquanto a tela ainda lê os dados (a primeira entrada, ou outro
+  /// prestador): as abas novas nascem nela. Sem isso a montagem chegava depois da troca e a tela
+  /// abria em Prestador.
+  int? _abaPedida;
+
+  void _abrirAba(int aba) {
     app.irPara(3);
     if (app.navAtual != 3) return; // falta permissão: a janela de autorização cuida
+    _abaPedida = aba;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _temPrestador) _abasPrincipais?.animateTo(_abaCertificado);
+      if (!mounted || !_montada || _abaPedida != aba) return;
+      _abaPedida = null;
+      if (_temPrestador) _abasPrincipais?.animateTo(aba);
     });
   }
 
@@ -338,6 +362,7 @@ class ConfigState extends State<TelaConfig> {
     _atualizacao = _CartaoAtualizacao(this);
     _logs = _CartaoLogs(this);
     _tabelas = _CartaoTabelas(this);
+    _redutor = _CartaoRedutor(this);
     _apoio = _CartaoApoio(this);
     _cartoes = [
       ?_email,
@@ -359,6 +384,7 @@ class ConfigState extends State<TelaConfig> {
       _atualizacao,
       _logs,
       _tabelas,
+      _redutor,
       _apoio,
     ];
     _geracao++;
@@ -590,7 +616,7 @@ class ConfigState extends State<TelaConfig> {
         ),
         Botao(
           apagando ? 'Apagando…' : 'Sim, deletar tudo',
-          icone: Icons.delete_forever,
+          icone: Icones.excluir,
           fundo: vermelho,
           cor: Colors.white,
           desabilitado: apagando,
@@ -655,7 +681,7 @@ class ConfigState extends State<TelaConfig> {
         ),
         Botao(
           'Deletar definitivamente',
-          icone: Icons.delete_forever,
+          icone: Icones.excluir,
           fundo: vermelho,
           cor: Colors.white,
           desabilitado: apagando,
@@ -762,7 +788,7 @@ class ConfigState extends State<TelaConfig> {
           painel([_banco, _backupAuto, _protecao, _senhaMestra]),
           painel([_sincronizacao]),
           painel([_atualizacao]),
-          painel([_emissao, _tabelas]),
+          painel([_emissao, _tabelas, _redutor]),
           painel([_logs]),
         ], idLayout: 'Abas.config.geral',
       ),
@@ -781,10 +807,13 @@ class ConfigState extends State<TelaConfig> {
           // Instalações sem prestador também podem acessar as configurações gerais.
           child: Abas(
             key: ValueKey('config-$_geracao'),
-            inicial: tem ? 0 : 5,
+            inicial: tem ? (_abaPedida ?? 0) : 5,
             desabilitadas: tem ? const {} : const {0, 1, 2},
             aoMudar: aoMudar,
-            aoCriar: (c) => _abasPrincipais = c,
+            aoCriar: (c) {
+              _abasPrincipais = c;
+              _abaPedida = null;
+            },
             rotulos: const [
               ('Prestador', Icons.badge),
               ('Certificado', Icons.verified_user),
@@ -1110,7 +1139,7 @@ class _CartaoNoticias extends _Cartao {
     ),
     _nota(
       'Avisa sobre as publicações oficiais do portal gov.br/nfse, como Notas Técnicas, '
-      'mudanças de leiaute e novos documentos. Desligado, o portal não é consultado.',
+      'mudanças de layout e novos documentos. Desligado, o portal não é consultado.',
     ),
   ]);
 }
@@ -1215,7 +1244,7 @@ class _Edicao {
     if (!aberto)
       Botao.contorno(
         rotuloEditar,
-        icone: Icons.edit,
+        icone: Icones.editar,
         desabilitado: bloqueio != null,
         dica: bloqueio,
         aoClicar: () =>
@@ -1528,7 +1557,7 @@ class _CartaoPrestador extends _Cartao {
         [
           CampoTexto(
             controle: _nome,
-            rotulo: 'Razão social / Nome',
+            rotulo: 'Nome / Razão social',
             largura: TamanhosConfiguracoes.campoRazaoSocialNome.largura,
             desabilitado: t,
             altura: TamanhosConfiguracoes.campoRazaoSocialNome.altura,
@@ -1565,13 +1594,11 @@ class _CartaoPrestador extends _Cartao {
             altura: TamanhosConfiguracoes.campoEMail.altura,
             idLayout: 'TamanhosConfiguracoes.campoEMail',
           ),
-          CampoTexto(
-            controle: _locEmi,
-            rotulo: 'cLocEmi (município, IBGE)',
-            largura: TamanhosConfiguracoes.campoCLocEmiMunicipioIBGE.largura,
+          CampoMunicipio(
+            codigo: _locEmi,
+            rotulo: 'Cód. Muni. (cLocEmi)',
+            tamanho: TamanhosConfiguracoes.campoCLocEmiMunicipioIBGE,
             desabilitado: t,
-            altura: TamanhosConfiguracoes.campoCLocEmiMunicipioIBGE.altura,
-            idLayout: 'TamanhosConfiguracoes.campoCLocEmiMunicipioIBGE',
           ),
         ],
         quebra: true,
@@ -1614,7 +1641,7 @@ class _CartaoPrestador extends _Cartao {
         const Expanded(child: SizedBox()),
         Botao.contorno(
           'Deletar prestador',
-          icone: Icons.delete_forever,
+          icone: Icones.excluir,
           cor: Colors.red.shade700,
           dica:
               'Remove TODOS os dados deste prestador (clientes, grupos, certificado, '
@@ -1776,19 +1803,24 @@ class _CartaoTributos extends _Cartao {
         'No cadastro de cada serviço (Clientes) e na tela Emitir dá para usar outro '
         'percentual só naquele serviço.',
       ),
-      titulo('Percentuais de PIS/COFINS'),
+      titulo('Cálculo próprio de PIS/COFINS'),
+      _nota(
+        'Só em notas com competência até 28/02/2027. De março em diante o PIS e a COFINS saem da nota, '
+        'e a retenção das contribuições fica só com a CSLL. O IBS e a CBS não têm percentual aqui: '
+        'a SEFIN aplica as alíquotas oficiais na emissão.',
+      ),
       lin(
         [campo('pAliqPis'), campo('pAliqCofins')],
         quebra: true,
         idLayout: 'Grupo.config.lin.7',
       ),
-      titulo('Retenções (IRRF / Contribuições Sociais)'),
+      titulo('Retenções de IRRF/Contribuições Sociais'),
       lin(
         [campo('irrf'), campo('csll')],
         quebra: true,
         idLayout: 'Grupo.config.lin.8',
       ),
-      titulo('Totais aproximados dos tributos (Lei 12.741)'),
+      titulo('Totais aproximados dos tributos'),
       lin(
         [campo('pTotTribFed'), campo('pTotTribEst'), campo('pTotTribMun')],
         quebra: true,
@@ -2050,7 +2082,7 @@ class _CartaoCertificado extends _Cartao {
         ),
         Botao(
           'Excluir certificado',
-          icone: Icons.delete_outline,
+          icone: Icones.excluir,
           fundo: vermelho,
           cor: Colors.white,
           aoClicar: excluir,
@@ -2130,7 +2162,7 @@ class _CartaoCertificado extends _Cartao {
           ),
           lin(
             [
-              Icon(Icons.event_busy, color: cor, size: 16),
+              Icon(Icones.validade, color: cor, size: 16),
               Tx(
                 'Validade: $texto',
                 tam: Letra.apoio,
@@ -2214,7 +2246,7 @@ class _CartaoCertificado extends _Cartao {
           [
             Botao.contorno(
               'Excluir certificado',
-              icone: Icons.delete_outline,
+              icone: Icones.excluir,
               cor: Colors.red.shade700,
               desabilitado: !t,
               aoClicar: _excluir,
@@ -2819,6 +2851,11 @@ class _CartaoAmbiente extends _Cartao {
     _prox.text = n.proximo == null ? '' : '${n.proximo}';
   }
 
+  /// Relê a série e o próximo número do ambiente gravado (fora da edição).
+  void reler() {
+    if (_travado && !_salvando) unawaited(_carregar(_amb.valor));
+  }
+
   /// Puxa a série/numeração do ambiente selecionado (antes de salvar).
   Future<void> _carregar(String? ambiente) async {
     final leitura = ++_leitura;
@@ -2939,59 +2976,8 @@ class _CartaoAmbiente extends _Cartao {
     String ambiente,
     Map<String, dynamic> r,
   ) {
-    final quantidade = (r['quantidade_devolvida'] as num?)?.toInt() ?? 0;
-    // Sem o campo (núcleo antigo), vale a quantidade devolvida.
-    final muda = r['muda'] as bool? ?? quantidade > 0;
-    final jaDevolvidos = '${r['ja_devolvidos'] ?? ''}';
-    final retirados = '${r['retirados'] ?? ''}';
-    final serie = '${r['serie'] ?? ''}';
-    final daSerie = (r['dps_com_nota_na_serie'] as num?)?.toInt() ?? 0;
-    final porSerie = (r['notas_por_serie'] as Map?) ?? const {};
-    final outras = porSerie.entries
-        .where((e) => e.key != serie)
-        .map((e) => '${e.key} (${e.value})')
-        .join(', ');
-    String lista(Object? v) => ((v as List?) ?? const []).join(', ');
-    final incertas = lista(r['dps_incertas']);
-    final confirmadas = lista(r['canceladas_conferidas_pelo_cofre']);
-    final livres = '${r['livres_abaixo'] ?? ''}';
-    final linhas = <String>[
-      '${ambRotulos[ambiente]}, série $serie. Cofre em dia desde '
-          '${dataHora('${r['cofre_em_dia_desde'] ?? ''}')}.',
-      daSerie == 0
-          ? 'Nenhuma nota desta série no Cofre.'
-          : '$daSerie nota(s) desta série no Cofre. A maior DPS com nota é a '
-                '${r['maior_dps_com_nota']}.',
-      if (outras.isNotEmpty)
-        'Notas de outras séries, que não contam aqui: $outras.',
-      if (incertas.isNotEmpty)
-        'Continuam com o número, porque ainda podem ter chegado à SEFIN: DPS $incertas.',
-      if (confirmadas.isNotEmpty)
-        'Envios cancelados que o Cofre confirma que não viraram nota: DPS $confirmadas.',
-      if (!muda) ...[
-        'A numeração já confere com o Cofre: nenhum número novo a devolver.',
-        if (jaDevolvidos.isNotEmpty)
-          'Já devolvidos, à espera de uso: $jaDevolvidos. Eles são usados antes dos números '
-              'novos.',
-        'Último número reservado: ${r['contador_antes']}. Próxima DPS: ${r['proximo_antes']}.',
-      ] else ...[
-        if (quantidade > 0) 'Voltam $quantidade número(s): ${r['devolvidos']}.',
-        if (jaDevolvidos.isNotEmpty)
-          'Continuam devolvidos, à espera de uso: $jaDevolvidos.',
-        if (retirados.isNotEmpty)
-          'Saem dos devolvidos, porque viraram nota ou ainda podem ter chegado à SEFIN: '
-              '$retirados.',
-        'Último número reservado: ${r['contador_antes']} → ${r['contador_depois']}. '
-            'Próxima DPS: ${r['proximo_depois']}.',
-        if (livres.isNotEmpty)
-          'Os números sem nota abaixo da última DPS com nota ($livres) são usados primeiro.',
-      ],
-    ];
-    final fixo = app.ambienteFixo;
-
-    void devolver() {
-      app.fecharDialogo();
-      final h = app.toastProgresso('Devolvendo os números…');
+    void ajustar() {
+      final h = app.toastProgresso('Ajustando a numeração…');
       app.emSegundoPlano(() async {
         try {
           final feito = await chamar<Map<String, dynamic>>(
@@ -3003,13 +2989,12 @@ class _CartaoAmbiente extends _Cartao {
             'ambiente=$ambiente devolvidos=${feito['quantidade_devolvida']})',
           );
           final voltaram = (feito['quantidade_devolvida'] as num?)?.toInt() ?? 0;
-          app.toastFim(
-            h,
-            voltaram > 0
-                ? 'Numeração ajustada: $voltaram número(s) voltaram. '
-                      'Próxima DPS: ${feito['proximo_depois']}.'
-                : 'Numeração ajustada. Próxima DPS: ${feito['proximo_depois']}.',
-          );
+          final volta = switch (voltaram) {
+            0 => '',
+            1 => ' 1 número volta a ser usado.',
+            _ => ' $voltaram números voltam a ser usados.',
+          };
+          app.toastFim(h, 'Numeração ajustada.$volta Próxima DPS: ${feito['proximo_depois']}.');
           if (_vivo && _travado && prestador == app.prestador) {
             await _carregar(_amb.valor ?? ambProducao);
           }
@@ -3019,68 +3004,15 @@ class _CartaoAmbiente extends _Cartao {
       });
     }
 
-    final d = Dialogo(
-      titulo: (_) => LinhaTitulo([
-        const Icon(Icons.fact_check_outlined),
-        textoTitulo('Conferir numeração'),
-      ], espaco: 10),
-      largura: 560,
-      conteudo: (_) => col(
-        [
-          for (final texto in linhas)
-            Tx(
-              texto,
-              largura: TamanhosConfiguracoes.rotuloConferenciaNumeracao.largura,
-              altura: TamanhosConfiguracoes.rotuloConferenciaNumeracao.altura,
-              idLayout: 'TamanhosConfiguracoes.rotuloConferenciaNumeracao',
-            ),
-          Tx(
-            'Nada é enviado à SEFIN: a conferência usa as notas que o Cofre já baixou. Se este '
-            'prestador emitiu notas por outro sistema depois da última sincronização, '
-            'sincronize o Cofre antes.',
-            tam: Letra.apoio,
-            cor: Colors.grey.shade700,
-            largura: TamanhosConfiguracoes.rotuloConferenciaNumeracaoNota.largura,
-            altura: TamanhosConfiguracoes.rotuloConferenciaNumeracaoNota.altura,
-            idLayout: 'TamanhosConfiguracoes.rotuloConferenciaNumeracaoNota',
-          ),
-        ],
-        justa: true,
-        espaco: 10,
-        idLayout: 'Grupo.config.col.conferirNumeracao',
+    app.mostrarDialogo(
+      janelaNumeracao(
+        app,
+        r,
+        ambiente: ambiente,
+        aoAjustar: ajustar,
+        impedido: app.ambienteFixo ? _ambienteFixo : null,
       ),
-      acoes: (_) => [
-        if (!muda)
-          Botao(
-            'Fechar',
-            aoClicar: app.fecharDialogo,
-            largura: TamanhosConfiguracoes.botaoCancelar.largura,
-            altura: TamanhosConfiguracoes.botaoCancelar.altura,
-            idLayout: 'TamanhosConfiguracoes.botaoCancelar',
-          )
-        else ...[
-          Botao.texto(
-            'Cancelar',
-            aoClicar: app.fecharDialogo,
-            largura: TamanhosConfiguracoes.botaoCancelar.largura,
-            altura: TamanhosConfiguracoes.botaoCancelar.altura,
-            idLayout: 'TamanhosConfiguracoes.botaoCancelar',
-          ),
-          Botao(
-            quantidade > 0 ? 'Devolver $quantidade número(s)' : 'Ajustar a numeração',
-            icone: Icons.undo,
-            desabilitado: fixo,
-            dica: fixo ? _ambienteFixo : null,
-            aoClicar: devolver,
-            largura: TamanhosConfiguracoes.botaoDevolverNumeros.largura,
-            altura: TamanhosConfiguracoes.botaoDevolverNumeros.altura,
-            idLayout: 'TamanhosConfiguracoes.botaoDevolverNumeros',
-          ),
-        ],
-      ],
-      idLayout: 'Janela.config.Dialogo.conferirNumeracao',
     );
-    app.mostrarDialogo(d);
   }
 
   /// Sai da edição SEM salvar (troca de aba/tela ou Esc): os campos voltam ao que está
@@ -3167,7 +3099,7 @@ class _CartaoAmbiente extends _Cartao {
         if (t)
           Botao.contorno(
             'Editar',
-            icone: Icons.edit,
+            icone: Icones.editar,
             desabilitado: app.prestador.isEmpty || fixo,
             dica: fixo ? _ambienteFixo : null,
             aoClicar: () => app.exigirPermissao('config.ambiente', _destravar),
@@ -3946,7 +3878,7 @@ class _Seletor {
                   idLayout: 'Grupo.config.col.9:$chave',
                 ),
               ],
-              espaco: 12,
+              espaco: Medida.espacoEntreCampos,
               idLayout: 'Grupo.config.lin.29:$chave',
             ),
             linha(
@@ -4042,6 +3974,27 @@ class _CartaoPersonalizacao extends _Cartao {
   /// O que está marcado durante a edição; Cancelar volta ao gravado.
   bool _animacaoEditada = true;
 
+  /// O aviso "AMBIENTE: PRODUÇÃO" na faixa do topo (o gravado está em [App.tarjaProducao]).
+  bool _tarjaEditada = true;
+
+  void _gravarTarja(bool mostrar) {
+    try {
+      Preferencias.gravarJa(
+        chaveDoUsuario(metaTarjaProducao, app.usuario.id),
+        mostrar ? '1' : '0',
+      );
+    } catch (e) {
+      app.toast('$e', erro: true);
+      return;
+    }
+    app.tarjaProducao = mostrar;
+    registrar(
+      'Aviso do ambiente de produção na faixa do topo ${mostrar ? 'à mostra' : 'escondido'} para '
+      'o usuário #${app.usuario.id}',
+    );
+    app.tiqueCasca.value++;
+  }
+
   bool _lerAnimacaoLogin() {
     try {
       final propria = Preferencias.lerJa(chaveAnimacaoLogin(app.usuario.id));
@@ -4120,6 +4073,7 @@ class _CartaoPersonalizacao extends _Cartao {
   void _destravar() {
     registrar('Edição da personalização (cores) liberada');
     _animacaoEditada = _animacaoLogin;
+    _tarjaEditada = app.tarjaProducao;
     aberto = true;
     redesenhar();
   }
@@ -4154,6 +4108,7 @@ class _CartaoPersonalizacao extends _Cartao {
     if (_animacaoEditada != _animacaoLogin) {
       _gravarAnimacaoLogin(_animacaoEditada);
     }
+    if (_tarjaEditada != app.tarjaProducao) _gravarTarja(_tarjaEditada);
     registrar(
       'Personalização salva (fundo=${salvo['fundo']} cartões=${salvo['cartoes']})',
     );
@@ -4220,6 +4175,19 @@ class _CartaoPersonalizacao extends _Cartao {
               },
               idLayout: 'Checkbox.config.animacaoLogin',
             ),
+            Marcar(
+              valor: t ? app.tarjaProducao : _tarjaEditada,
+              rotulo: 'Mostrar "AMBIENTE: PRODUÇÃO" na faixa do topo',
+              dica: 'Desmarcada, a faixa fica fina e lisa, num tom mais escuro da cor do fundo. Vale só para o seu '
+                  'usuário, neste computador. Em homologação o aviso aparece sempre.',
+              rente: true,
+              desabilitado: t,
+              aoMudar: (v) {
+                _tarjaEditada = v ?? false;
+                redesenhar();
+              },
+              idLayout: 'Checkbox.config.tarjaProducao',
+            ),
             Tx(
               'Temas prontos',
               tam: Letra.apoio,
@@ -4234,14 +4202,14 @@ class _CartaoPersonalizacao extends _Cartao {
                   _chip(nome, fundo, cartoes),
               ],
               quebra: true,
-              espaco: 8,
+              espaco: Medida.espacoEntreCampos,
               espacoLinhas: 8,
               idLayout: 'Grupo.config.lin.31',
             ),
             Builder(
               builder: (context) => lin(
                 [_fundo.construir(context), _cartoesSel.construir(context)],
-                espaco: 18,
+                espaco: Medida.espacoEntreCampos,
                 cruzado: CrossAxisAlignment.start,
                 idLayout: 'Grupo.config.lin.32',
               ),
@@ -4288,7 +4256,7 @@ class _CartaoPersonalizacao extends _Cartao {
                   if (t)
                     Botao.contorno(
                       'Editar',
-                      icone: Icons.edit,
+                      icone: Icones.editar,
                       aoClicar: () => app.exigirPermissao(
                         'config.personalizacao',
                         _destravar,
@@ -4308,8 +4276,8 @@ class _CartaoPersonalizacao extends _Cartao {
                     ),
                 ], idLayout: 'Grupo.config.lin.33'),
                 _nota(
-                  'A animação do baiacu ao entrar é escolha de cada usuário. Cores do fundo e '
-                  'dos cartões, '
+                  'A animação do baiacu ao entrar e o aviso do ambiente são escolha de cada '
+                  'usuário. Cores do fundo e dos cartões, '
                   '${Nucleo.modoCliente ? 'só neste computador' : 'para o sistema inteiro'}. '
                   'Clique em Editar para mexer: a tela acompanha na hora, e as mudanças só '
                   'ficam valendo depois de Salvar.',
@@ -4623,7 +4591,7 @@ class _CartaoBanco extends _Cartao {
               idLayout: 'TamanhosConfiguracoes.rotuloReiniciandoOAplicativo',
             ),
           ],
-          espaco: 14,
+          espaco: Medida.espacoEntreCampos,
           idLayout: 'Grupo.config.lin.34',
         ),
         idLayout: 'Janela.config.Dialogo.5',
@@ -4689,7 +4657,7 @@ class _CartaoBanco extends _Cartao {
               ),
             ),
           ],
-          espaco: 14,
+          espaco: Medida.espacoEntreCampos,
           justa: true,
           idLayout: 'Grupo.config.lin.35',
         ),
@@ -4953,7 +4921,7 @@ class _CartaoBanco extends _Cartao {
         ),
         Botao(
           'Anotei, trocar agora',
-          icone: Icons.check,
+          icone: Icones.confirmar,
           aoClicar: aplicar,
           largura: TamanhosConfiguracoes.botaoAnoteiTrocarAgora.largura,
           altura: TamanhosConfiguracoes.botaoAnoteiTrocarAgora.altura,
@@ -5884,6 +5852,262 @@ class _CartaoTabelas extends _Cartao {
             idLayout: 'Config.tabelas.ultimaVerificacao',
           ),
       ], quebra: true, idLayout: 'Grupo.config.lin.tabelas'),
+    ]);
+  }
+}
+
+// ------------------------------------------------------------------------------------------- //
+// Geral › Emissão: redutor social da locação residencial (valor do mês corrigido pelo IPCA)
+// ------------------------------------------------------------------------------------------- //
+class _CartaoRedutor extends _Cartao {
+  _CartaoRedutor(super.pai) {
+    _ler();
+  }
+
+  Map<String, dynamic> _s = const {};
+  bool _ocupado = false;
+
+  /// O mês (AAAA-MM) cujo valor oficial está sendo digitado na linha.
+  String? _editando;
+  final _oficial = TextEditingController();
+
+  @override
+  void descartar() {
+    _oficial.dispose();
+    super.descartar();
+  }
+
+  /// Em segundo plano. A consulta automática ao IBGE (no máximo a cada 12 h) sai daqui e da
+  /// emissão; enquanto ela corre, o cartão relê de 5 em 5 segundos (até 6 vezes).
+  void _ler([int vez = 0]) {
+    chamar<Map>('redutor.situacao').then((v) {
+      if (!_vivo) return;
+      _s = Map<String, dynamic>.from(v);
+      redesenhar();
+      if (_s['em_andamento'] == true && vez < 6) {
+        Timer(const Duration(seconds: 5), () {
+          if (_vivo) _ler(vez + 1);
+        });
+      }
+    }, onError: (Object e) {
+      registrar('Redutor social: não foi possível ler a tabela: $e', nivel: 'warning');
+    });
+  }
+
+  List<Map<String, dynamic>> get _meses => [
+    for (final m in (_s['meses'] as List?) ?? const []) Map<String, dynamic>.from(m as Map),
+  ];
+
+  static String _mes(Object? m) {
+    final t = '${m ?? ''}';
+    return t.length >= 7 ? '${t.substring(5, 7)}/${t.substring(0, 4)}' : t;
+  }
+
+  /// "R\$ 650,74" (decimalBrl já põe o símbolo).
+  static String _real(Object? v) => v == null ? '' : decimalBrl('$v');
+
+  /// "0,70" (o número vem com ponto; sempre duas casas).
+  static String _numero(Object? v) {
+    final n = double.tryParse('${v ?? ''}');
+    return n == null ? '${v ?? ''}' : n.toStringAsFixed(2).replaceAll('.', ',');
+  }
+
+  void _atualizar() {
+    if (!app.temPermissao('config.tabelas')) {
+      app.exigirPermissao('config.tabelas', _atualizar);
+      return;
+    }
+    _ocupado = true;
+    redesenhar();
+    final h = app.toastProgresso('Consultando o IPCA no IBGE…');
+    app.emSegundoPlano(() async {
+      try {
+        final v = await chamar<Map>('redutor.atualizar');
+        if (_vivo) _s = Map<String, dynamic>.from(v);
+        final atual = _s['atual'] as Map?;
+        app.toastFim(
+          h,
+          'IPCA atualizado até ${_mes(_s['ultimo_ipca'])}. Redutor social de '
+          '${_mes(atual?['mes'])}: ${_real(atual?['valor'])}.',
+        );
+      } catch (e) {
+        app.toastFim(h, '$e', erro: true);
+        _ler();
+      }
+      _ocupado = false;
+      redesenhar();
+    });
+  }
+
+  void _editar(Map<String, dynamic> m) {
+    if (!app.temPermissao('config.tabelas')) {
+      app.exigirPermissao('config.tabelas', () => _editar(m));
+      return;
+    }
+    _editando = '${m['mes']}';
+    _oficial.text = _real(m['oficial']);
+    redesenhar();
+  }
+
+  void _gravarOficial() {
+    final mes = _editando;
+    if (mes == null) return;
+    final valor = brlDecimal(_oficial.text);
+    _ocupado = true;
+    redesenhar();
+    app.emSegundoPlano(() async {
+      try {
+        final v = await chamar<Map>('redutor.definir_oficial', {'mes': mes, 'valor': valor});
+        if (_vivo) _s = Map<String, dynamic>.from(v);
+        _editando = null;
+        app.toast(
+          valor.isEmpty
+              ? 'Redutor social de ${_mes(mes)}: volta a valer o valor calculado.'
+              : 'Redutor social de ${_mes(mes)}: vale o valor oficial informado.',
+        );
+      } catch (e) {
+        app.toast('$e', erro: true);
+      }
+      _ocupado = false;
+      redesenhar();
+    });
+  }
+
+  Widget _celula(String t, Tamanho tam, {bool negrito = false, Color? cor, String? id}) => Tx(
+    t,
+    peso: negrito ? FontWeight.w600 : null,
+    cor: cor,
+    largura: tam.largura,
+    altura: tam.altura,
+    idLayout: id ?? '${tam.id}:$t',
+  );
+
+  Widget _linha(Map<String, dynamic> m) {
+    final mes = '${m['mes']}';
+    final ipca = m['ipca'] == null
+        ? 'sem reajuste'
+        : '${_mes(m['ipca_mes'])}: ${_numero(m['ipca'])}%'
+              '${m['proporcional'] == true ? ' (16 dias)' : ''}'
+              '${m['provisorio'] == true ? ' (média)' : ''}';
+    final editando = _editando == mes;
+    final cinza = Colors.grey.shade700;
+    return lin([
+      _celula(_mes(mes), TamanhosConfiguracoes.colunaRedutorMes, negrito: true, id: 'Config.redutor.mes:$mes'),
+      _celula(ipca, TamanhosConfiguracoes.colunaRedutorIpca, cor: cinza, id: 'Config.redutor.ipca:$mes'),
+      _celula(_real(m['calculado']), TamanhosConfiguracoes.colunaRedutorValor, id: 'Config.redutor.calculado:$mes'),
+      if (editando) ...[
+        // Enter grava; Esc desiste (como o X).
+        CallbackShortcuts(
+          bindings: {const SingleActivator(LogicalKeyboardKey.escape): _cancelarOficial},
+          child: CampoTexto(
+            controle: _oficial,
+            rotulo: 'Valor oficial',
+            largura: TamanhosConfiguracoes.campoRedutorOficial.largura!,
+            altura: TamanhosConfiguracoes.campoRedutorOficial.altura,
+            denso: true,
+            dicaMouse: 'Em branco, vale o valor calculado.',
+            focoInicial: true,
+            mascara: brlOuVazio,
+            aoEnviar: (_) => _gravarOficial(),
+            idLayout: TamanhosConfiguracoes.campoRedutorOficial.id,
+          ),
+        ),
+        BotaoIcone(
+          Icons.check,
+          dica: 'Gravar o valor oficial',
+          desabilitado: _ocupado,
+          estilo: estiloBotaoDaLinha,
+          aoClicar: _gravarOficial,
+          idLayout: 'Config.redutor.gravarOficial',
+        ),
+        BotaoIcone(
+          Icons.close,
+          dica: 'Cancelar',
+          desabilitado: _ocupado,
+          estilo: estiloBotaoDaLinha,
+          aoClicar: _cancelarOficial,
+          idLayout: 'Config.redutor.cancelarOficial',
+        ),
+      ] else ...[
+        _celula(
+          m['oficial'] == null ? (m['provisorio'] == true ? 'Provisório' : '—') : _real(m['oficial']),
+          TamanhosConfiguracoes.colunaRedutorValor,
+          negrito: m['oficial'] != null,
+          cor: m['oficial'] == null ? cinza : null,
+          id: 'Config.redutor.oficial:$mes',
+        ),
+        BotaoIcone(
+          Icones.editar,
+          dica: 'Informar o valor oficial de ${_mes(mes)}',
+          desabilitado: _ocupado || _editando != null,
+          estilo: estiloBotaoDaLinha,
+          aoClicar: () => _editar(m),
+          idLayout: 'Config.redutor.editarOficial',
+        ),
+      ],
+    ], idLayout: 'Grupo.config.redutor.linha');
+  }
+
+  void _cancelarOficial() {
+    if (_ocupado || _editando == null) return;
+    _editando = null;
+    redesenhar();
+  }
+
+  /// "Última consulta em 18/12/2026 às 10:02 (IBGE…)." ou o erro da última tentativa.
+  String? _ultima() {
+    final em = '${_s['consultado_em'] ?? ''}';
+    final erro = '${_s['ultimo_erro'] ?? ''}';
+    final fonte = '${_s['fonte'] ?? ''}';
+    final quando = em.length >= 16
+        ? '${em.substring(8, 10)}/${em.substring(5, 7)}/${em.substring(0, 4)} às ${em.substring(11, 16)}'
+        : '';
+    final base = quando.isEmpty
+        ? 'IPCA embutido no programa, até ${_mes(_s['ultimo_ipca'])}.'
+        : 'IPCA até ${_mes(_s['ultimo_ipca'])}, consultado em $quando. Fonte: $fonte.';
+    return erro.isEmpty ? base : '$base A última consulta falhou: $erro';
+  }
+
+  @override
+  Widget construir(BuildContext context) {
+    final meses = _meses;
+    return _moldura([
+      _tituloCartao('Redutor social da locação residencial'),
+      _nota(
+        'R\$ 600,00 por imóvel e por mês (LC 214/2025, art. 260), corrigidos todo mês pelo IPCA '
+        '(Ato Conjunto RFB/CGIBS nº 13/2026). Na nota de aluguel residencial, a parcela 04 com o '
+        'valor em branco recebe o que ainda cabe no mês para o imóvel, descontado o que outras '
+        'notas do mesmo aluguel já usaram. O valor publicado pela Receita prevalece sobre o '
+        'calculado: informe-o pelo lápis.',
+      ),
+      if (Nucleo.modoCliente)
+        _nota('A tabela fica no servidor e vale para todos os computadores conectados.'),
+      lin([
+        _celula('Mês', TamanhosConfiguracoes.colunaRedutorMes, negrito: true, id: 'Config.redutor.cabecalho.mes'),
+        _celula('IPCA aplicado', TamanhosConfiguracoes.colunaRedutorIpca, negrito: true, id: 'Config.redutor.cabecalho.ipca'),
+        _celula('Calculado', TamanhosConfiguracoes.colunaRedutorValor, negrito: true, id: 'Config.redutor.cabecalho.calculado'),
+        _celula('Oficial', TamanhosConfiguracoes.colunaRedutorValor, negrito: true, id: 'Config.redutor.cabecalho.oficial'),
+      ], idLayout: 'Grupo.config.redutor.cabecalho'),
+      if (meses.isEmpty) _nota('Carregando…'),
+      for (final m in meses) _linha(m),
+      lin([
+        Botao.contorno(
+          'Atualizar IPCA',
+          icone: Icons.sync,
+          desabilitado: _ocupado,
+          aoClicar: _atualizar,
+          largura: TamanhosConfiguracoes.botaoAtualizarRedutor.largura,
+          altura: TamanhosConfiguracoes.botaoAtualizarRedutor.altura,
+          idLayout: TamanhosConfiguracoes.botaoAtualizarRedutor.id,
+        ),
+        if (_s.isNotEmpty)
+          Tx(
+            _ultima()!,
+            tam: Letra.apoio,
+            cor: Colors.grey.shade700,
+            idLayout: 'Config.redutor.ultimaConsulta',
+          ),
+      ], quebra: true, idLayout: 'Grupo.config.lin.redutor'),
     ]);
   }
 }

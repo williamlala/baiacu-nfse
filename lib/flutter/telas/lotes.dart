@@ -8,6 +8,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import '../app/app.dart';
+import '../app/relogio.dart';
 import '../kit/arquivos.dart';
 import '../kit/campo.dart';
 import '../kit/contorno_campo.dart';
@@ -370,7 +371,7 @@ class _TelaLotesState extends State<TelaLotes> {
           ? null
           : (_) => Botao.contorno(
               'Excluir lote',
-              icone: Icons.delete_forever,
+              icone: Icones.excluir,
               cor: Colors.red.shade700,
               aoClicar: () {
                 app.fecharEsta(d);
@@ -397,7 +398,7 @@ class _TelaLotesState extends State<TelaLotes> {
       ),
       acaoEsquerda: (_) => Botao.contorno(
         'Excluir lote',
-        icone: Icons.delete_forever,
+        icone: Icones.excluir,
         cor: Colors.red.shade700,
         aoClicar: () {
           app.fecharEsta(d);
@@ -803,10 +804,11 @@ class _TelaLotesState extends State<TelaLotes> {
     );
     if (caminho == null || !mounted || prest != app.prestador) return;
     try {
+      // Sem teto: um lote grande sobe ao servidor aos pedaços (Modo Cliente e navegador).
       final dados = await lerArquivoEscolhido(
         caminho,
-        limite: 5 * 1024 * 1024,
-        excede: 'Lote maior que 5 MB.',
+        limite: 1 << 40,
+        excede: 'Lote grande demais para abrir.',
       );
       final doc = jsonDecode(utf8.decode(dados)) as Map;
       if (doc['formato'] != 'baiacu-lote' ||
@@ -913,6 +915,7 @@ class _TelaLotesState extends State<TelaLotes> {
     setState(() => ocupado = true);
     bool repetido;
     var avisos = <Map<String, dynamic>>[];
+    var avisosDaHora = const <String>[];
     try {
       repetido = await chamar<bool>('lotes.repetido_intervalo', {
         'prestador': prest,
@@ -930,6 +933,7 @@ class _TelaLotesState extends State<TelaLotes> {
         // A conferência é só orientação: uma falha nela não impede o envio.
         registrar('Falha ao conferir a tributação do lote: $e', nivel: 'warning');
       }
+      avisosDaHora = await app.relogio.antesDeEmitir();
     } catch (e) {
       if (mounted) app.toast('$e', erro: true);
       return;
@@ -942,7 +946,7 @@ class _TelaLotesState extends State<TelaLotes> {
         app.ambiente != amb) {
       return;
     }
-    _confirmarEnvio(modelo, prest, amb, repetido: repetido, avisos: avisos);
+    _confirmarEnvio(modelo, prest, amb, repetido: repetido, avisos: avisos, avisosDaHora: avisosDaHora);
   }
 
   void _confirmarEnvio(
@@ -951,6 +955,7 @@ class _TelaLotesState extends State<TelaLotes> {
     String amb, {
     required bool repetido,
     List<Map<String, dynamic>> avisos = const [],
+    List<String> avisosDaHora = const [],
   }) {
     final total = (modelo['linhas'] as List).length;
     final notas = total == 1 ? '1 nota' : '$total notas';
@@ -974,6 +979,7 @@ class _TelaLotesState extends State<TelaLotes> {
           Tx(
             'Deseja transmitir $notas do lote “${modelo['nome']}” em $ambiente?', idLayout: 'Texto.lotes.confirmarTransmissao',
           ),
+          for (final aviso in avisosDaHora) CaixaAvisoRelogio(aviso),
           if (avisos.isNotEmpty) ...[
             Tx(
               '${avisos.length == 1 ? '1 linha tem' : '${avisos.length} linhas têm'} combinação '
@@ -1078,7 +1084,7 @@ class _TelaLotesState extends State<TelaLotes> {
             app.prestador == prest &&
             lote == modelo &&
             app.ambiente == amb) {
-          _confirmarEnvio(modelo, prest, amb, repetido: true);
+          _confirmarEnvio(modelo, prest, amb, repetido: true, avisosDaHora: app.relogio.textos);
         } else if (app.usarAmbienteDoServidor(e, prest)) {
           app.toast('$e');
         } else {
@@ -1431,7 +1437,7 @@ class _TelaLotesState extends State<TelaLotes> {
               ),
           ],
           quebra: true,
-          espaco: 8,
+          espaco: Medida.espacoEntreCampos,
         ),
         const Tx('Documentos das notas emitidas', peso: FontWeight.w600, idLayout: 'Texto.lotes.documentos'),
         lin(
@@ -1457,7 +1463,7 @@ class _TelaLotesState extends State<TelaLotes> {
             ),
           ],
           quebra: true,
-          espaco: 8,
+          espaco: Medida.espacoEntreCampos,
         ),
       ], justa: true),
       acoes: (_) => [
@@ -1960,6 +1966,7 @@ class _TelaLotesState extends State<TelaLotes> {
     final naoEnviadas = <String>[];
     final avisos = <String>[];
     String? incerta;
+    Map? pendentes; // alguma nota tinha pagamentos vinculados: um aviso só, no fim
     var restantes = 0;
     final h = app.toastProgresso('Estornando as notas do lote (0 de $total)…');
     registrar(
@@ -1984,6 +1991,7 @@ class _TelaLotesState extends State<TelaLotes> {
               'x_motivo': xMotivo,
               'ambiente': nota['ambiente'] ?? ambiente,
             });
+            if (res['pagamentos_pendentes'] == true) pendentes = res;
             if (res['ok'] == true) {
               aceitas.add(n);
               final aviso = '${res['aviso'] ?? ''}';
@@ -2025,6 +2033,7 @@ class _TelaLotesState extends State<TelaLotes> {
             : 'Estorno do lote: ${aceitas.length} de $total nota(s) canceladas.',
         erro: !tudo,
       );
+      app.avisarPendencias(pendentes);
       if (mounted) {
         setState(() => ocupado = false);
         if (prest == app.prestador && execucao?['id'] == atual['id']) {
@@ -2284,7 +2293,7 @@ class _TelaLotesState extends State<TelaLotes> {
             children: [
               if (tratando) ...[
                 BotaoIcone(
-                  Icons.edit_outlined,
+                  Icones.editar,
                   dica: 'Editar dados desta emissão',
                   largura: Medida.botaoDaLinha,
                   altura: Medida.botaoDaLinha,
@@ -2294,7 +2303,7 @@ class _TelaLotesState extends State<TelaLotes> {
                   aoClicar: () => _editarRegistro(linha),
                 ),
                 BotaoIcone(
-                  Icons.delete_outline,
+                  Icones.excluir,
                   dica: 'Remover linha desta emissão',
                   largura: Medida.botaoDaLinha,
                   altura: Medida.botaoDaLinha,
@@ -2554,7 +2563,7 @@ class _TelaLotesState extends State<TelaLotes> {
                       ),
                       Botao(
                         'Concluir lote',
-                        icone: Icons.check,
+                        icone: Icones.confirmar,
                         idLayout: 'HistoricoLotes.finalizar',
                         desabilitado: ocupado,
                         aoClicar: _confirmarTratamento,
@@ -2770,7 +2779,7 @@ class _TelaLotesState extends State<TelaLotes> {
                             Row(
                               children: [
                                 BotaoIcone(
-                                  Icons.edit_outlined,
+                                  Icones.editar,
                                   dica: 'Editar serviço no lote',
                                   largura: 32,
                                   altura: 32,
@@ -2780,7 +2789,7 @@ class _TelaLotesState extends State<TelaLotes> {
                                   idLayout: 'Lotes.linha.editar',
                                 ),
                                 BotaoIcone(
-                                  Icons.delete_outline,
+                                  Icones.excluir,
                                   dica: 'Excluir linha do lote',
                                   largura: 32,
                                   altura: 32,
@@ -2927,7 +2936,7 @@ class _TelaLotesState extends State<TelaLotes> {
                 ),
                 if (editando)
                   BotaoIcone(
-                    Icons.edit_outlined,
+                    Icones.editar,
                     dica: 'Renomear ou excluir o lote',
                     aoClicar: () => _editarNome(renomear: true),
                     desabilitado: ocupado,
@@ -2936,7 +2945,7 @@ class _TelaLotesState extends State<TelaLotes> {
                 else
                   Botao(
                     'Criar lote',
-                    icone: Icons.add,
+                    icone: Icones.incluir,
                     aoClicar: criar,
                     desabilitado:
                         ocupado ||
@@ -2945,7 +2954,7 @@ class _TelaLotesState extends State<TelaLotes> {
                     idLayout: 'Lotes.criar',
                   ),
               ],
-              espaco: 12,
+              espaco: Medida.espacoEntreCampos,
               idLayout: 'Grupo.lotes.selecao',
             ),
             const SizedBox(height: 14),
@@ -2973,14 +2982,14 @@ class _TelaLotesState extends State<TelaLotes> {
                   if (editando)
                     Botao.contorno(
                       'Cancelar edição',
-                      icone: Icons.delete_outline,
+                      icone: Icones.excluir,
                       aoClicar: cancelarEdicao,
                       desabilitado: ocupado,
                       idLayout: 'Lotes.cancelar',
                     ),
                   Botao.contorno(
                     editando ? 'Salvar lote' : 'Editar lote',
-                    icone: editando ? Icons.save_outlined : Icons.edit_outlined,
+                    icone: editando ? Icons.save_outlined : Icones.editar,
                     desabilitado: ocupado,
                     aoClicar: () {
                       if (editando) {
@@ -3010,7 +3019,7 @@ class _TelaLotesState extends State<TelaLotes> {
                       idLayout: 'Lotes.emitir',
                     ),
                 ],
-                espaco: 12,
+                espaco: Medida.espacoEntreCampos,
                 quebra: editando,
                 espacoLinhas: 8,
                 altura: editando ? null : Medida.campo,

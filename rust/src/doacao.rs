@@ -108,16 +108,71 @@ pub fn registrar_emissao(e: &mut Estado, producao: bool) -> bool {
     mostrar
 }
 
-/// Chamado depois de cada NFS-e emitida.
+/// Segunda conferência, independente da marca do banco: a marca pode faltar numa base restaurada
+/// de um backup antigo ou recriada. Se o Cofre já guarda outra NFS-e de produção emitida por este
+/// programa (a recém-emitida também conta), esta não é a primeira.
+pub fn ja_houve_outra(emitidas_em_producao: u64) -> bool {
+    emitidas_em_producao >= 2
+}
+
+/// Chamado depois de cada NFS-e emitida. A janela com os fogos aparece uma vez só, na primeira
+/// NFS-e de produção: nem uma atualização, nem uma restauração a trazem de volta.
 pub fn apos_emissao(producao: bool) -> Res<bool> {
     if !producao {
         return Ok(false);
     }
     let mut e = ler()?;
-    let mostrar = registrar_emissao(&mut e, producao);
+    let mut mostrar = registrar_emissao(&mut e, producao);
+    if mostrar {
+        match crate::cofre::emitidas_em_producao() {
+            Ok(n) if ja_houve_outra(n) => {
+                mostrar = false;
+                crate::registro::info(
+                    "doacao",
+                    &format!(
+                        "Janela de agradecimento suprimida: o Cofre já tem {n} NFS-e de produção emitidas por este programa."
+                    ),
+                );
+            }
+            Ok(_) => {}
+            // Sem o Cofre, vale só a marca do banco.
+            Err(err) => crate::registro::aviso(
+                "doacao",
+                &format!("Não foi possível contar as notas de produção do Cofre: {err}"),
+            ),
+        }
+    }
     gravar(&e)?;
+    if mostrar {
+        crate::registro::info(
+            "doacao",
+            "Primeira NFS-e de produção: janela de agradecimento liberada (uma vez só).",
+        );
+    }
     Ok(mostrar)
 }
+
+/// Na restauração de um backup: a marca "já mostrada" da base atual não se perde (o backup pode
+/// ser de antes da primeira nota de produção). Devolve o texto a gravar no banco restaurado.
+pub fn juntar_na_restauracao(atual: &str, do_backup: &str) -> Option<String> {
+    let ler = |t: &str| -> Estado {
+        if t.trim().is_empty() {
+            Estado::default()
+        } else {
+            serde_json::from_str(t).unwrap_or_default()
+        }
+    };
+    let atual = ler(atual);
+    let mut junto = ler(do_backup);
+    if !atual.primeira_mostrada || junto.primeira_mostrada {
+        return None;
+    }
+    junto.primeira_mostrada = true;
+    junto.emissoes = junto.emissoes.max(atual.emissoes);
+    serde_json::to_string(&junto).ok()
+}
+
+pub(crate) const META: &str = CHAVE_META;
 
 #[cfg(test)]
 mod testes {
@@ -131,6 +186,29 @@ mod testes {
         assert!(!registrar_emissao(&mut e, true)); // depois, nunca mais
         assert!(!registrar_emissao(&mut e, true));
         assert_eq!(e.emissoes, 3);
+    }
+
+    #[test]
+    fn cofre_com_outra_nota_de_producao_suprime() {
+        // só a recém-emitida no Cofre: é a primeira
+        assert!(!ja_houve_outra(1));
+        // base restaurada ou recriada, mas o Cofre já tem notas de produção deste programa
+        assert!(ja_houve_outra(2));
+        assert!(ja_houve_outra(500));
+    }
+
+    #[test]
+    fn restauracao_mantem_a_marca() {
+        let atual = r#"{"primeira_mostrada":true,"emissoes":7}"#;
+        let antigo = r#"{"primeira_mostrada":false,"emissoes":0}"#;
+        let junto: Estado =
+            serde_json::from_str(&juntar_na_restauracao(atual, antigo).unwrap()).unwrap();
+        assert_eq!(junto, Estado { primeira_mostrada: true, emissoes: 7 });
+        // backup sem a chave (anterior à doação)
+        assert!(juntar_na_restauracao(atual, "").is_some());
+        // nada a juntar: a base atual nunca mostrou, ou o backup já tem a marca
+        assert!(juntar_na_restauracao("", antigo).is_none());
+        assert!(juntar_na_restauracao(atual, atual).is_none());
     }
 
     #[test]

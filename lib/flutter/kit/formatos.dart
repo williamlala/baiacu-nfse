@@ -51,6 +51,9 @@ String brlDigitos(String s) {
   return 'R\$ $grupos,${(n % BigInt.from(100)).toString().padLeft(2, '0')}';
 }
 
+/// [brlDigitos] para o campo que pode ficar em branco: apagar até o zero esvazia o campo.
+String brlOuVazio(String s) => RegExp('[1-9]').hasMatch(s) ? brlDigitos(s) : '';
+
 String brlDecimal(String s) {
   final d = s.replaceAll(RegExp(r'[^0-9]'), '');
   if (d.isEmpty) return '';

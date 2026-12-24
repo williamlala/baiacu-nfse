@@ -1048,6 +1048,50 @@ pub fn guardar_emitida(dono: &str, xml_bytes: &[u8]) -> Res<(String, &'static st
     Ok((i.chave, resultado))
 }
 
+/// Os XMLs das NFS-e emitidas pelo prestador no ambiente, com competência a partir de `desde`
+/// (AAAA-MM-DD), que continuam valendo (sem cancelamento nem substituição), menos a `exceto`
+/// (a nota sendo substituída). Só os que passam no `filtro`. Um XML ilegível fica de fora, com
+/// aviso no log (o redutor social não pode travar a emissão por uma nota antiga estragada).
+pub(crate) fn emitidas_validas_desde(
+    dono: &str,
+    amb: &str,
+    desde: &str,
+    exceto: &str,
+    filtro: impl Fn(&[u8]) -> bool,
+) -> Res<Vec<Vec<u8>>> {
+    let dono = so_doc(dono);
+    let con = conn()?;
+    let ids: Vec<i64> = {
+        let mut st = con.prepare(
+            "SELECT id FROM nota WHERE dono=?1 AND amb=?2 AND papel=?3 AND cancelada=0 \
+             AND subst_por='' AND dCompet>=?4 AND chave<>?5",
+        )?;
+        st.query_map(params![dono, amb, PAPEL_EMITIDA, desde, exceto], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        match xml_disponivel_em(&con, id) {
+            Ok(Some(x)) if filtro(&x) => out.push(x),
+            Ok(_) => {}
+            Err(e) => registro::aviso("cofre", &format!("nota {id} ignorada no redutor social: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Quantas NFS-e de PRODUÇÃO este programa já emitiu (origem 'local'), somando os prestadores.
+/// Notas que só vieram do ADN (emitidas por outro programa) não contam.
+pub fn emitidas_em_producao() -> Res<u64> {
+    let con = conn()?;
+    let n: i64 = con.query_row(
+        "SELECT COUNT(*) FROM nota WHERE amb=?1 AND papel=?2 AND origem='local'",
+        params![AMB_PRODUCAO, PAPEL_EMITIDA],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as u64)
+}
+
 /// A nota foi cancelada (estorno aceito pela SEFIN): guarda o XML do evento, se veio, e marca a
 /// nota. Uma transação.
 pub fn marcar_cancelada(dono: &str, chave: &str, evento_xml: Option<&[u8]>) -> Res<()> {
@@ -1069,6 +1113,17 @@ pub fn marcar_cancelada(dono: &str, chave: &str, evento_xml: Option<&[u8]>) -> R
         )?;
         Ok(())
     })
+}
+
+/// Quando a nota foi cancelada, pelo evento mais novo dela (`None` se ele ainda não chegou ao Cofre).
+pub(crate) fn data_do_cancelamento(dono: &str, chave: &str) -> Res<Option<String>> {
+    Ok(conn()?
+        .query_row(
+            "SELECT dh FROM evento WHERE dono=?1 AND chave=?2 AND dh<>'' ORDER BY dh DESC LIMIT 1",
+            params![so_doc(dono), chave],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// A nota `chave_antiga` foi substituída por `chave_nova` (a SEFIN a cancela por substituição):
@@ -3181,6 +3236,40 @@ pub fn xml_por_chave(dono: &str, chave: &str) -> Res<Vec<u8>> {
 pub fn xml_da_nota(nota_id: i64) -> Res<Vec<u8>> {
     let con = conn()?;
     xml_da_nota_em(&con, nota_id)
+}
+
+/// O total da nota com o IBS e a CBS (vTotNF, calculado pela SEFIN). None sem o grupo IBS/CBS.
+pub fn total_com_ibs_cbs(xml_nfse: &[u8]) -> Option<f64> {
+    let raiz = xml::ler(xml_nfse).ok()?;
+    let inf = raiz.achar("infNFSe")?;
+    let v = num(&t(Some(inf), &["IBSCBS", "totCIBS", "vTotNF"]));
+    (v > 0.0).then_some(v)
+}
+
+/// Quanto o cliente paga pela nota: até 28/02/2027, o valor líquido; com competência a partir de
+/// 01/03/2027, o total com o IBS e a CBS, que são cobrados por fora (vTotNF = vLiq + vCBS +
+/// vIBSTot). O vTotNF vem do XML guardado; sem ele, vale o líquido.
+pub(crate) fn valor_a_receber_em(con: &Connection, nota: &Nota) -> f64 {
+    if !crate::reforma::sem_pis_cofins(&nota.dCompet) {
+        return nota.vLiq;
+    }
+    match xml_disponivel_em(con, nota.id) {
+        Ok(x) => x.as_deref().and_then(total_com_ibs_cbs).unwrap_or(nota.vLiq),
+        Err(e) => {
+            registro::aviso(
+                "cofre",
+                &format!("NFS-e nº {}: o XML não abriu para ler o total com IBS/CBS ({}); vale o líquido.", nota.nNFSe, e.tipo),
+            );
+            nota.vLiq
+        }
+    }
+}
+
+pub fn valor_a_receber(nota: &Nota) -> Res<f64> {
+    if !crate::reforma::sem_pis_cofins(&nota.dCompet) {
+        return Ok(nota.vLiq);
+    }
+    Ok(valor_a_receber_em(&conn()?, nota))
 }
 
 /// Uma conexão por exportação, com as mesmas verificações de integridade por XML.

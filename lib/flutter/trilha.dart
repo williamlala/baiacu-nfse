@@ -290,7 +290,7 @@ abstract final class Trilha {
       if ((w is Offstage && w.offstage) || (w is Visibility && !w.visible)) return;
       if (_dicaDoMouse(w)) return;
       if (w is EditableText) {
-        final v = w.obscureText ? '' : _limpar(w.controller.text);
+        final v = w.obscureText ? '' : _doCampo(w.controller.text);
         if (v.isNotEmpty) {
           partes.add(v);
           total += v.length;
@@ -516,7 +516,7 @@ abstract final class Trilha {
         }
       } else if (w is EditableText) {
         final texto = w.controller.text;
-        final v = texto.isEmpty ? '' : (w.obscureText ? '[oculto]' : _limpar(texto));
+        final v = texto.isEmpty ? '' : (w.obscureText ? '[oculto]' : _doCampo(texto));
         if (v.isNotEmpty) {
           final r = _retangulo(e);
           if (r != null && r.overlaps(corte)) parte.pedacos.add(_Pedaco(v, r));
@@ -837,6 +837,22 @@ abstract final class Trilha {
     }
     return b.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
   }
+
+  /// CPF ou CNPJ incompleto, com ou sem pontos, a partir de 8 dígitos (a raiz do CNPJ já diz de quem é). Os
+  /// 9 dígitos de uma opção "código - descrição" (o NBS) e um valor ("11.222.333,44") não são.
+  static final _documentoIncompleto = RegExp(
+    r'(?<![0-9A-Za-z.,/-])(?:(?:\d{8,9}(?! - )|\d{10}|\d{12,13})(?![0-9A-Za-z])'
+    r'|(?:\d{2}\.\d{3}\.\d{3}|\d{3}\.\d{3}\.\d{2,3})(?![0-9A-Za-z.,/-]))',
+  );
+  static final _digito = RegExp(r'\d');
+
+  /// O que está escrito num campo. O núcleo mascara o CPF e o CNPJ completos; o que a pessoa ainda digita ou
+  /// já apagou pela metade é mascarado aqui, onde se sabe que é um campo (num texto qualquer, 13 dígitos
+  /// podem ser o número de uma nota).
+  static String _doCampo(String t) => _limpar(t).replaceAllMapped(
+    _documentoIncompleto,
+    (m) => m[0]!.substring(0, 2) + m[0]!.substring(2).replaceAll(_digito, '*'),
+  );
 
   static String _cortar(String t, int limite) =>
       t.length <= limite ? t : '${t.substring(0, limite)}…';

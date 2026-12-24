@@ -135,7 +135,26 @@ Future<String?> _dialogo(
 Future<String?> escolherArquivo({
   required String titulo,
   List<String> extensoes = const [],
-}) => _dialogo(false, titulo, '', extensoes);
+}) async {
+  final caminho = await _dialogo(false, titulo, '', extensoes);
+  final avisar = aoEscolherArquivoGrande;
+  if (caminho != null && avisar != null) {
+    try {
+      final tamanho = await File(caminho).length();
+      if (tamanho > arquivoGrande) avisar(caminho.split(RegExp(r'[\\/]')).last, tamanho);
+    } on FileSystemException {
+      // quem for ler o arquivo mostra o erro
+    }
+  }
+  return caminho;
+}
+
+/// A partir deste tamanho o arquivo é "grande": quem escolheu é avisado de que a leitura (ou o
+/// envio ao servidor, no Modo Cliente) pode demorar. Não há teto.
+const arquivoGrande = 10 * 1024 * 1024;
+
+/// Quem avisa do arquivo grande (a casca põe aqui o aviso na tela).
+void Function(String nome, int tamanho)? aoEscolherArquivoGrande;
 
 /// O caminho da pasta escolhida, ou nulo se o usuário desistiu.
 Future<String?> escolherPasta({String? pastaInicial}) =>

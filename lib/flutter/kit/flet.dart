@@ -14,13 +14,18 @@ import '../editor_layout.dart';
 import '../trilha.dart';
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart' show SchedulerPhase;
 
 import '../estilo.dart';
 import 'menu_suspenso.dart';
 import 'contorno_campo.dart';
+import 'sangria.dart';
 
 // Quem usa o kit enxerga os tamanhos (Letra, Medida).
 export '../estilo.dart';
+// E os ícones de papel fixo (calendário, lápis…): o mesmo objeto, o mesmo desenho.
+export '../icones.dart';
+export 'sangria.dart' show Sangria;
 export '../editor_layout.dart' show ElementoLayoutGenerico, editorLayoutAtivo;
 // E as marcas da trilha da tela (o que vai para o log).
 export '../trilha.dart' show ForaDaTrilha, SecaoNaTrilha, TituloNaTrilha, Trilha;
@@ -264,7 +269,7 @@ Widget lin(
   CrossAxisAlignment cruzado = CrossAxisAlignment.center,
   bool justa = false,
   bool quebra = false,
-  double espacoLinhas = Medida.espacoEntreCampos,
+  double espacoLinhas = Medida.espacoEntreLinhas,
   double? largura,
   double? altura,
   bool rolar = false,
@@ -342,7 +347,7 @@ Widget lin(
 Widget col(
   List<Widget> filhos, {
   String? idLayout,
-  double espaco = Medida.espacoEntreCampos,
+  double espaco = Medida.espacoEntreLinhas,
   MainAxisAlignment principal = MainAxisAlignment.start,
   CrossAxisAlignment cruzado = CrossAxisAlignment.start,
   bool justa = false,
@@ -350,6 +355,7 @@ Widget col(
   double? altura,
   bool rolar = false,
   ScrollController? controle,
+  double sangria = 0,
 }) {
   return Builder(
     key: idLayout == null ? null : ValueKey(idLayout),
@@ -371,7 +377,7 @@ Widget col(
               ),
       );
       if (rolar) {
-        w = Rolagem(direcao: Axis.vertical, controle: controle, child: w);
+        w = Rolagem(direcao: Axis.vertical, controle: controle, sangria: sangria, child: w);
       }
       final sized = comTamanho(
         w,
@@ -405,9 +411,22 @@ class Rolagem extends StatefulWidget {
     this.direcao = Axis.vertical,
     this.justa = false,
     this.controle,
+    this.folgaDaBarra = false,
+    this.sangria = 0,
   });
   final Widget child;
   final Axis direcao;
+
+  /// Quanto um painel de dentro ([Sangria]) pode passar das laterais sem ser cortado.
+  final double sangria;
+
+  /// Enquanto houver o que rolar, o conteúdo recua a largura da barra, para ela não ficar por
+  /// cima de um botão encostado na borda. Sem rolagem, o conteúdo usa a largura toda e segue
+  /// alinhado com o que está fora da área rolável.
+  final bool folgaDaBarra;
+
+  /// Largura reservada para a barra quando [folgaDaBarra] está ligado.
+  static const larguraDaBarra = 14.0;
 
   /// O conteúdo fica do tamanho que tem (não estica até a área visível).
   final bool justa;
@@ -420,6 +439,28 @@ class Rolagem extends StatefulWidget {
 class _RolagemState extends State<Rolagem> {
   ScrollController? _proprio;
   final _medidas = _Medidas();
+  var _rola = false;
+
+  bool _mediu(ScrollMetricsNotification n) {
+    // Só a rolagem desta área: os campos de texto de dentro têm rolagem própria e avisam também.
+    if (n.depth != 0 || n.metrics.axis != widget.direcao) return false;
+    final rola = n.metrics.maxScrollExtent > 0;
+    if (rola != _rola) {
+      void aplicar() {
+        if (mounted && _rola != rola) setState(() => _rola = rola);
+      }
+
+      // O aviso costuma chegar depois do quadro; se vier no meio do layout, espera o fim dele.
+      final fase = WidgetsBinding.instance.schedulerPhase;
+      if (fase == SchedulerPhase.persistentCallbacks || fase == SchedulerPhase.midFrameMicrotasks) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => aplicar());
+        WidgetsBinding.instance.scheduleFrame();
+      } else {
+        aplicar();
+      }
+    }
+    return false;
+  }
 
   ScrollController get _c =>
       widget.controle ?? (_proprio ??= ScrollController());
@@ -432,24 +473,45 @@ class _RolagemState extends State<Rolagem> {
 
   @override
   Widget build(BuildContext context) {
-    final rolavel = Scrollbar(
+    var conteudo = widget.child;
+    if (widget.folgaDaBarra) {
+      // O Padding fica sempre na árvore (só o valor muda): trocar a estrutura recriaria o
+      // conteúdo e tiraria o foco do campo em que a pessoa está digitando.
+      final folga = _rola ? Rolagem.larguraDaBarra : 0.0;
+      conteudo = Padding(
+        padding: widget.direcao == Axis.vertical
+            ? EdgeInsets.only(right: folga)
+            : EdgeInsets.only(bottom: folga),
+        child: conteudo,
+      );
+    }
+    Widget area = SingleChildScrollView(
+      controller: _c,
+      scrollDirection: widget.direcao,
+      clipBehavior: widget.sangria > 0 ? Clip.none : Clip.hardEdge,
+      child: widget.justa
+          ? conteudo
+          : _MinimoDeDentro(
+              medidas: _medidas,
+              direcao: widget.direcao,
+              child: conteudo,
+            ),
+    );
+    if (widget.sangria > 0) area = ClipRect(clipper: CorteComSangria(widget.sangria), child: area);
+    Widget rolavel = Scrollbar(
       thumbVisibility: true,
       controller: _c,
       child: ScrollConfiguration(
         behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-        child: SingleChildScrollView(
-          controller: _c,
-          scrollDirection: widget.direcao,
-          child: widget.justa
-              ? widget.child
-              : _MinimoDeDentro(
-                  medidas: _medidas,
-                  direcao: widget.direcao,
-                  child: widget.child,
-                ),
-        ),
+        child: area,
       ),
     );
+    if (widget.folgaDaBarra) {
+      rolavel = NotificationListener<ScrollMetricsNotification>(
+        onNotification: _mediu,
+        child: rolavel,
+      );
+    }
     return widget.justa
         ? rolavel
         : _LeitorDeFora(medidas: _medidas, child: rolavel);
@@ -666,6 +728,9 @@ class Ct extends StatelessWidget {
         onEnter: aoPairar != null ? (_) => aoPairar!(true) : null,
         onExit: aoPairar != null ? (_) => aoPairar!(false) : null,
         child: GestureDetector(
+          // A área toda é clicável, inclusive os vãos entre os textos (sem fundo, o padrão só
+          // pegava o clique em cima do que está desenhado).
+          behavior: aoClicar == null ? null : HitTestBehavior.opaque,
           onTap: aoClicar == null ? null : () => Diagnostico.acionar(
             context.getInheritedWidgetOfExactType<ItemLayoutScope>()?.chave, aoClicar),
           child: w,
@@ -811,8 +876,10 @@ class _RenderPonteiroTransparente extends RenderProxyBox {
 ButtonStyle estiloProprio({
   Color? cor,
   Color? fundo,
+  Color? borda,
   WidgetStateProperty<MouseCursor?>? cursor,
 }) => ButtonStyle(
+  side: borda == null ? null : WidgetStatePropertyAll(BorderSide(color: borda)),
   foregroundColor: cor == null ? null : WidgetStatePropertyAll(cor),
   backgroundColor: fundo == null ? null : WidgetStatePropertyAll(fundo),
   elevation: const WidgetStatePropertyAll(1.0),
@@ -849,7 +916,7 @@ class Botao extends StatelessWidget {
     this.foco,
     this.focoInicial = false,
     this.compacto = false,
-  });
+  }) : borda = null;
 
   const Botao.contorno(
     this.rotulo, {
@@ -865,6 +932,7 @@ class Botao extends StatelessWidget {
     this.altura,
     this.cor,
     this.fundo,
+    this.borda,
     this.cursorTravado = false,
     this.foco,
     this.focoInicial = false,
@@ -889,7 +957,8 @@ class Botao extends StatelessWidget {
     this.foco,
     this.focoInicial = false,
     this.compacto = false,
-  }) : tipo = TipoBotao.texto;
+  }) : tipo = TipoBotao.texto,
+       borda = null;
 
   final String? rotulo;
   final TipoBotao tipo;
@@ -904,9 +973,10 @@ class Botao extends StatelessWidget {
   final double? largura;
   final double? altura;
 
-  /// Cor do texto e do fundo: como um estilo próprio só com essas cores.
+  /// Cor do texto, do fundo e da borda (só no de contorno): como um estilo próprio só com essas cores.
   final Color? cor;
   final Color? fundo;
+  final Color? borda;
 
   /// Desabilitado mostra a seta normal em vez da mãozinha.
   final bool cursorTravado;
@@ -943,8 +1013,8 @@ class Botao extends StatelessWidget {
     final longo = ativo ? () {} : null;
     final void Function(bool)? paira = ativo ? (_) {} : null;
     final fundo = ajuste.fundo ?? this.fundo;
-    final base = cor != null || fundo != null
-        ? estiloProprio(cor: cor, fundo: fundo, cursor: cursorTrava)
+    final base = cor != null || fundo != null || borda != null
+        ? estiloProprio(cor: cor, fundo: fundo, borda: borda, cursor: cursorTrava)
         : ButtonStyle(mouseCursor: cursorTrava);
     final estiloTema = switch (tipo) {
       TipoBotao.cheio => FilledButtonTheme.of(context).style,
@@ -1683,6 +1753,7 @@ class Opcao {
     this.legado = false,
     this.desabilitada = false,
     this.naLista,
+    this.cor,
   });
   final String chave;
 
@@ -1696,6 +1767,10 @@ class Opcao {
   /// O que a lista aberta mostra, quando difere do texto do campo.
   final String? naLista;
 
+  /// Cor do texto na lista aberta: em verde, a opção que cria algo novo ("Incluir conta
+  /// manual…"); `null` = a do tema.
+  final Color? cor;
+
   @override
   bool operator ==(Object other) =>
       other is Opcao &&
@@ -1703,10 +1778,11 @@ class Opcao {
       other.texto == texto &&
       other.legado == legado &&
       other.desabilitada == desabilitada &&
-      other.naLista == naLista;
+      other.naLista == naLista &&
+      other.cor == cor;
 
   @override
-  int get hashCode => Object.hash(chave, texto, legado, desabilitada, naLista);
+  int get hashCode => Object.hash(chave, texto, legado, desabilitada, naLista, cor);
 }
 
 List<Opcao> opcoesDe(Iterable<(String, String)> pares) => [
@@ -1755,6 +1831,17 @@ class Suspensa extends ChangeNotifier {
     return '';
   }
 
+  /// A opção cujo texto é exatamente o que está escrito no campo; nulo se nenhuma for (ou mais de uma).
+  String? get escrita {
+    final escrito = (texto ?? '').trim();
+    if (escrito.isEmpty) return null;
+    final iguais = [
+      for (final o in _opcoes)
+        if (!o.desabilitada && o.texto.trim() == escrito) o.chave,
+    ];
+    return iguais.length == 1 ? iguais.first : null;
+  }
+
   /// Troca o valor e o texto mostrado (como quem escolhe um item).
   void por(String? valor) {
     _valor = (valor == null || valor.isEmpty) ? null : valor;
@@ -1790,6 +1877,7 @@ class ListaSuspensa extends StatefulWidget {
     this.filtrar = false,
     this.buscar = true,
     this.desabilitado = false,
+    this.comErro = false,
     this.alturaMenu = 200,
     this.larguraMenu,
     this.tamanhoTexto,
@@ -1805,19 +1893,32 @@ class ListaSuspensa extends StatefulWidget {
     this.padding,
     this.rotuloSemResultados,
     this.aoSemResultados,
+    this.pesquisar,
   });
 
   final String? rotuloSemResultados;
   final VoidCallback? aoSemResultados;
+
+  /// Para listas grandes demais (os municípios): o menu mostra o que esta pesquisa devolve para o
+  /// texto digitado, e as opções do [estado] guardam só a escolhida.
+  final List<Opcao> Function(String texto)? pesquisar;
   final Suspensa estado;
   final String? rotulo;
   final double largura;
+
+  /// Dá para escrever no campo, para pesquisar. A escolha só vale com o texto inteiro dela: apagar ou
+  /// mudar uma letra é procurar outra, e o [estado] fica sem valor (com [substituirAoFocar], a
+  /// anterior volta ao sair). Ao sair, o texto de uma opção escrito por inteiro vale como escolha;
+  /// quem tem regra própria para a saída passa [aoDesfocar].
   final bool editavel;
   final bool emTabela;
   final double? altura;
   final bool filtrar;
   final bool buscar;
   final bool desabilitado;
+
+  /// Borda e rótulo em vermelho: o valor tem erro (a mensagem vai no toast).
+  final bool comErro;
   final double? alturaMenu;
   final double? larguraMenu;
   final double? tamanhoTexto;
@@ -1852,6 +1953,32 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
   bool _itensInertes = false;
   List<ItemSuspenso> _itens = const [];
   int _chaveDosItens = 0;
+
+  // Lista de pesquisa: o último resultado (as setas e o redesenho não pesquisam de novo). Vale
+  // enquanto a opção escolhida for a mesma.
+  String? _pesquisado;
+  List<Opcao>? _pesquisadoCom;
+  List<Opcao> _achados = const [];
+  List<ItemSuspenso> _itensAchados = const [];
+
+  List<ItemSuspenso> _pesquisar(String texto) {
+    if (_pesquisado != texto || !identical(_pesquisadoCom, e.opcoes)) {
+      _pesquisado = texto;
+      _pesquisadoCom = e.opcoes;
+      _achados = widget.pesquisar!(texto);
+      _itensAchados = [
+        for (final o in _achados)
+          ItemSuspenso(
+            enabled: !o.desabilitada,
+            value: o.chave,
+            label: o.texto,
+            naLista: o.naLista,
+            cor: o.cor,
+          ),
+      ];
+    }
+    return _itensAchados;
+  }
 
   Suspensa get e => widget.estado;
 
@@ -1892,8 +2019,29 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
     if (_calado) return;
     if (_texto.text != e.texto) {
       e.texto = _texto.text;
+      if (widget.editavel &&
+          !widget.substituirAoFocar &&
+          e.valor != null &&
+          _texto.text != e.textoDe(e.valor)) {
+        _valor = null; // o texto fica: é a pesquisa
+        e.porValorCru(null);
+      }
       widget.aoTexto?.call(_texto.text);
     }
+  }
+
+  void _escolher(String? escolha) {
+    final texto = e.textoDe(escolha);
+    final lista = widget.rotulo ?? widget.dicaCampo ?? widget.idLayout ?? 'lista';
+    Trilha.acao(
+      context,
+      escolha == null
+          ? 'limpou a lista "$lista"'
+          : 'escolheu "${texto.isEmpty ? escolha : texto}" na lista "$lista"',
+    );
+    _valor = escolha;
+    e.porValorCru(escolha);
+    widget.aoSelecionar?.call(escolha);
   }
 
   void _porTexto(String t) {
@@ -1938,6 +2086,9 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
             e.avisar();
           }
         });
+      } else if (widget.editavel && widget.aoDesfocar == null && e.valor == null) {
+        final escrita = e.escrita;
+        if (escrita != null) _escolher(escrita);
       }
       widget.aoDesfocar?.call();
     }
@@ -1947,9 +2098,13 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
   Widget build(BuildContext context) {
     final tema = Theme.of(context);
     final ajuste = ajusteLayout(context, widget.idLayout);
+    final corErro = widget.comErro ? tema.colorScheme.error : null;
     final InputBorder contorno = widget.emTabela
         ? InputBorder.none
-        : ContornoCampo(densidade: MediaQuery.devicePixelRatioOf(context));
+        : ContornoCampo(
+            densidade: MediaQuery.devicePixelRatioOf(context),
+            borderSide: BorderSide(color: corErro ?? PadraoControles.borda),
+          );
     final inerte = widget.desabilitado || travado(context);
     if (!identical(_itensDe, e.opcoes) || _itensInertes != inerte) {
       _itensDe = e.opcoes;
@@ -1961,12 +2116,14 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
             value: o.chave,
             label: o.texto,
             naLista: o.naLista,
+            cor: o.cor,
           ),
       ];
       // Opções diferentes (valor ou texto) = lista suspensa nova, com o menu fechado.
-      _chaveDosItens = Object.hashAll(
-        _itens.map((o) => Object.hash(o.value, o.label)),
-      );
+      // Na lista de pesquisa as opções são só a escolhida: trocá-la não recomeça a lista.
+      _chaveDosItens = widget.pesquisar != null
+          ? 0
+          : Object.hashAll(_itens.map((o) => Object.hash(o.value, o.label)));
     }
     final opcoes = _itens;
     String? valor = e.valor;
@@ -2018,6 +2175,7 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
       initialSelection: valor,
       enableFilter: widget.filtrar,
       enableSearch: widget.buscar,
+      pesquisar: widget.pesquisar == null ? null : _pesquisar,
       menuHeight: widget.alturaMenu,
       label: widget.emTabela || ajuste.oculto || widget.rotulo == null
           ? null
@@ -2043,29 +2201,23 @@ class _ListaSuspensaState extends State<ListaSuspensa> {
         disabledBorder: contorno,
         errorBorder: contorno,
         focusedErrorBorder: contorno,
-        labelStyle: PadraoControles.rotulo,
+        labelStyle: PadraoControles.rotulo.copyWith(color: corErro),
         isDense: widget.denso || tema.inputDecorationTheme.isDense,
         contentPadding:
             widget.padding ??
             (widget.emTabela
                 ? const EdgeInsets.symmetric(horizontal: 6, vertical: 8)
                 : tema.inputDecorationTheme.contentPadding),
-        floatingLabelStyle: PadraoControles.rotuloFlutuante,
+        floatingLabelStyle: PadraoControles.rotuloFlutuante.copyWith(color: corErro),
       ).data,
       onSelected: inerte
           ? null
           : (String? escolha) {
-              final texto = e.textoDe(escolha);
-              final lista = widget.rotulo ?? widget.dicaCampo ?? widget.idLayout ?? 'lista';
-              Trilha.acao(
-                context,
-                escolha == null
-                    ? 'limpou a lista "$lista"'
-                    : 'escolheu "${texto.isEmpty ? escolha : texto}" na lista "$lista"',
-              );
-              _valor = escolha;
-              e.porValorCru(escolha);
-              widget.aoSelecionar?.call(escolha);
+              if (widget.pesquisar != null && escolha != null) {
+                final achado = _achados.where((o) => o.chave == escolha).firstOrNull;
+                if (achado != null) e.opcoes = [achado];
+              }
+              _escolher(escolha);
             },
       entries: opcoes,
     );
@@ -2125,11 +2277,15 @@ class Abas extends StatefulWidget {
     this.secundaria = false,
     this.desabilitadas = const {},
     this.calha = 0,
+    this.iconeAoLado = false,
     this.idLayout,
   });
 
   /// (rótulo, ícone opcional) de cada aba.
   final List<(String, IconData?)> rotulos;
+
+  /// O ícone à esquerda do rótulo, numa barra da altura das abas sem ícone (o normal é em cima dele).
+  final bool iconeAoLado;
   final List<Widget> paineis;
   final int inicial;
   final ValueChanged<int>? aoMudar;
@@ -2200,10 +2356,11 @@ class _AbasState extends State<Abas> with TickerProviderStateMixin {
     final abas = [
       for (final (i, (rotulo, icone)) in widget.rotulos.indexed)
         Tab(
-          height: comIcone ? 72 : 46,
+          height: comIcone && !widget.iconeAoLado ? 72 : 46,
           child: _ItemAba(
             rotulo: rotulo,
             icone: icone,
+            aoLado: widget.iconeAoLado,
             desabilitada: widget.desabilitadas.contains(i) || inerte,
           ),
         ),
@@ -2328,12 +2485,13 @@ class _ItemAba extends StatefulWidget {
   const _ItemAba({
     required this.rotulo,
     required this.icone,
+    required this.aoLado,
     required this.desabilitada,
   });
 
   final String rotulo;
   final IconData? icone;
-  final bool desabilitada;
+  final bool aoLado, desabilitada;
 
   @override
   State<_ItemAba> createState() => _ItemAbaState();
@@ -2366,6 +2524,15 @@ class _ItemAbaState extends State<_ItemAba> {
     );
     final conteudo = widget.icone == null
         ? rotulo
+        : widget.aoLado
+        ? Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: [
+              Icon(widget.icone, size: 18, color: desabilitada ? apagado : null),
+              rotulo,
+            ],
+          )
         : Column(
             mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,

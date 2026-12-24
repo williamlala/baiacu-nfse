@@ -51,6 +51,9 @@ abstract final class Letra {
 
   /// A senha mestra, mostrada grande para ser anotada.
   static const double senhaMestra = 20;
+
+  /// O número que decide a janela (a próxima DPS, em "Conferir numeração").
+  static const double numeroEmDestaque = 20;
 }
 
 /// Alturas que não saem do tamanho da letra.
@@ -59,8 +62,22 @@ abstract final class Medida {
   /// Substitui alturas individuais; caixas de várias linhas mantêm altura própria.
   static const double campo = 40;
 
-  /// Distância padrão entre campos e listas, nas linhas e entre linhas.
-  static const double espacoEntreCampos = 12;
+  /// Distância entre os objetos de uma MESMA linha (campos, listas, botões, cartões): 10 pontos
+  /// em todo o programa (regra do usuário, 18/12/2026; antes eram 12). Ficam de fora o ícone e o
+  /// texto de um mesmo objeto (6 a 8) e os botões só de ícone lado a lado (0 a 6).
+  static const double espacoEntreCampos = 10;
+
+  /// Distância entre uma linha de campos e a seguinte.
+  static const double espacoEntreLinhas = 12;
+
+  /// Campo de município, que mostra "4316808 - Santa Cruz do Sul/RS": cabem inteiros 97 em cada
+  /// 100 municípios (os outros têm a dica). O mesmo em todas as telas. Com o CEP ao lado, termina
+  /// junto com o Logradouro da linha de baixo (120 + 10 + 310 = 440).
+  static const double municipio = 310;
+
+  /// Quanto a cor de um painel passa do conteúdo, de cada lado ("Mais campos" do Emitir). Os
+  /// campos de dentro continuam alinhados com os de fora.
+  static const double sangriaDoPainel = 4;
 
   /// Tabelas de Clientes, Consultar e Cofre: altura de cada linha e do cabeçalho.
   static const double linhaDaTabela = 36;
@@ -223,6 +240,8 @@ abstract final class TamanhosClientes {
 
 /// Clientes - cadastro e dados.
 abstract final class TamanhosDadosCliente {
+  // Concordância visual: as linhas da identificação e do endereço terminam juntas, em 720.
+
   /// "Excluir o serviço '$nomeServ' deste cliente? "             'A exclusão é gravada ao Salvar o cadastro.'
   static const rotuloExcluirOServicoNomeServDesteClienteAExclusao = Tamanho(
     largura: null,
@@ -274,14 +293,14 @@ abstract final class TamanhosDadosCliente {
 
   /// Nome / Razão social
   static const campoNomeRazaoSocial = Tamanho(
-    largura: 560,
+    largura: 565,
     altura: null,
     id: 'TamanhosDadosCliente.campoNomeRazaoSocial',
   );
 
   /// Inscrição municipal
   static const campoInscricaoMunicipal = Tamanho(
-    largura: 170,
+    largura: 145,
     altura: null,
     id: 'TamanhosDadosCliente.campoInscricaoMunicipal',
   );
@@ -302,7 +321,7 @@ abstract final class TamanhosDadosCliente {
 
   /// Grupo
   static const campoGrupo = Tamanho(
-    largura: 240,
+    largura: 245,
     altura: null,
     id: 'TamanhosDadosCliente.campoGrupo',
   );
@@ -323,21 +342,21 @@ abstract final class TamanhosDadosCliente {
 
   /// Número
   static const campoNumero = Tamanho(
-    largura: 100,
+    largura: 90,
     altura: null,
     id: 'TamanhosDadosCliente.campoNumero',
   );
 
   /// Complemento
   static const campoComplemento = Tamanho(
-    largura: 220,
+    largura: 170,
     altura: null,
     id: 'TamanhosDadosCliente.campoComplemento',
   );
 
   /// Cidade
   static const campoCidade = Tamanho(
-    largura: 320,
+    largura: 300,
     altura: null,
     id: 'TamanhosDadosCliente.campoCidade',
   );
@@ -358,7 +377,7 @@ abstract final class TamanhosDadosCliente {
 
   /// Bairro
   static const campoBairro = Tamanho(
-    largura: 240,
+    largura: 170,
     altura: null,
     id: 'TamanhosDadosCliente.campoBairro',
   );
@@ -415,6 +434,10 @@ abstract final class TamanhosDadosCliente {
 
 /// Serviços e tributos - cadastro do cliente.
 abstract final class TamanhosServicosTributos {
+  // Concordância visual: a largura sai do conteúdo (o maior texto) e só então as linhas vizinhas
+  // se acertam, quando a diferença é pequena. Nunca estique um campo curto (Bairro, Número) só
+  // para terminar junto com a linha de cima.
+
   static const botaoRecarregarServicos = Tamanho(
     largura: null,
     altura: null,
@@ -423,7 +446,7 @@ abstract final class TamanhosServicosTributos {
 
   /// rotulo
   static const campoRotulo = Tamanho(
-    largura: 520,
+    largura: 525,
     altura: null,
     id: 'TamanhosServicosTributos.campoRotulo',
   );
@@ -437,21 +460,21 @@ abstract final class TamanhosServicosTributos {
 
   /// Município do imóvel (IBGE)
   static const campoMunicipioDoImovelIBGE = Tamanho(
-    largura: 230,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosServicosTributos.campoMunicipioDoImovelIBGE',
   );
 
   /// Copropriedade
   static const campoCopropriedade = Tamanho(
-    largura: 170,
+    largura: 140,
     altura: null,
     id: 'TamanhosServicosTributos.campoCopropriedade',
   );
 
   /// Vencimento original (AAAA-MM-DD)
   static const campoVencimentoOriginalAAAAMMDD = Tamanho(
-    largura: 290,
+    largura: 185,
     altura: null,
     id: 'TamanhosServicosTributos.campoVencimentoOriginalAAAAMMDD',
   );
@@ -471,8 +494,10 @@ abstract final class TamanhosServicosTributos {
   );
 
   /// Inscrição imobiliária (IPTU)
+  // IPTU + CIB terminam com o Logradouro (440). Os campos do endereço têm as larguras do
+  // endereço do cliente.
   static const campoInscricaoImobiliariaIPTU = Tamanho(
-    largura: 250,
+    largura: 440 - Medida.espacoEntreCampos - 160,
     altura: null,
     id: 'TamanhosServicosTributos.campoInscricaoImobiliariaIPTU',
   );
@@ -486,68 +511,68 @@ abstract final class TamanhosServicosTributos {
 
   /// CEP
   static const campoCEP = Tamanho(
-    largura: 140,
+    largura: 120,
     altura: null,
     id: 'TamanhosServicosTributos.campoCEP',
   );
 
   /// Logradouro
   static const campoLogradouro = Tamanho(
-    largura: 360,
+    largura: 440,
     altura: null,
     id: 'TamanhosServicosTributos.campoLogradouro',
   );
 
   /// Número
   static const campoNumero = Tamanho(
-    largura: 130,
+    largura: 90,
     altura: null,
     id: 'TamanhosServicosTributos.campoNumero',
   );
 
   /// Complemento
-  static const campoComplemento = Tamanho(
-    largura: 230,
+  static const campoComplementoUnidade = Tamanho(
+    largura: 170,
     altura: null,
-    id: 'TamanhosServicosTributos.campoComplemento',
+    id: 'TamanhosServicosTributos.campoComplementoUnidade',
   );
 
   /// Bairro
   static const campoBairro = Tamanho(
-    largura: 260,
+    largura: 170,
     altura: null,
     id: 'TamanhosServicosTributos.campoBairro',
   );
 
+  /// Nome da parcela (janela do lápis da parcela), como o da unidade.
+  static const campoNomeDaParcela = Tamanho(
+    largura: 400,
+    altura: null,
+    id: 'TamanhosServicosTributos.campoNomeDaParcela',
+  );
+
   /// Parcela fora da base do IBS/CBS
   static const campoParcelaForaDaBaseDoIBSCBS = Tamanho(
-    largura: 520,
+    largura: 480,
     altura: null,
     id: 'TamanhosServicosTributos.campoParcelaForaDaBaseDoIBSCBS',
   );
 
   /// Descrição da parcela
   static const campoDescricaoDaParcela = Tamanho(
-    largura: 300,
+    largura: 480,
     altura: null,
     id: 'TamanhosServicosTributos.campoDescricaoDaParcela',
   );
 
-  /// Valor (R$)
+  /// Valor da parcela fora da base, ao lado do tipo dela.
   static const campoValorR = Tamanho(
-    largura: 150,
+    largura: 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoValorR',
   );
 
-  /// Remover
-  static const botaoRemover = Tamanho(
-    largura: null,
-    altura: null,
-    id: 'TamanhosServicosTributos.botaoRemover',
-  );
-
-  /// Parcela fora da base (IPTU, condomínio…)
+  /// Adicionar parcela fora da base IBS/CBS
   static const botaoParcelaForaDaBaseIPTUCondominio = Tamanho(
     largura: null,
     altura: null,
@@ -561,6 +586,20 @@ abstract final class TamanhosServicosTributos {
     id: 'TamanhosServicosTributos.botaoAdicionarUnidade',
   );
 
+  /// Buscar CEP de cada unidade do imóvel (como o do endereço do cliente).
+  static const botaoBuscarCEPUnidade = Tamanho(
+    largura: 40,
+    altura: 40,
+    id: 'TamanhosServicosTributos.botaoBuscarCEPUnidade',
+  );
+
+  /// Nome da unidade (janela do lápis da unidade)
+  static const campoNomeDaUnidade = Tamanho(
+    largura: 400,
+    altura: null,
+    id: 'TamanhosServicosTributos.campoNomeDaUnidade',
+  );
+
   /// Tipo de cobrança
   static const campoTipoDeCobranca = Tamanho(
     largura: 330,
@@ -570,14 +609,14 @@ abstract final class TamanhosServicosTributos {
 
   /// Descrição da cobrança
   static const campoDescricaoDaCobranca = Tamanho(
-    largura: 300,
+    largura: 330 + Medida.espacoEntreCampos + 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoDescricaoDaCobranca',
   );
 
-  /// Valor (R$)
+  /// Valor
   static const campoValorR2 = Tamanho(
-    largura: 150,
+    largura: 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoValorR2',
   );
@@ -598,21 +637,21 @@ abstract final class TamanhosServicosTributos {
 
   /// Tipo de detalhe
   static const campoTipoDeDetalhe = Tamanho(
-    largura: 300,
+    largura: 330 - 28,
     altura: null,
     id: 'TamanhosServicosTributos.campoTipoDeDetalhe',
   );
 
   /// Descrição do detalhe
   static const campoDescricaoDoDetalhe = Tamanho(
-    largura: 260,
+    largura: 330 - 28 + Medida.espacoEntreCampos + 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoDescricaoDoDetalhe',
   );
 
   /// Valor do item (R$)
   static const campoValorDoItemR = Tamanho(
-    largura: 170,
+    largura: 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoValorDoItemR',
   );
@@ -640,21 +679,21 @@ abstract final class TamanhosServicosTributos {
 
   /// Tipo de desconto
   static const campoTipoDeDesconto = Tamanho(
-    largura: 260,
+    largura: 230,
     altura: null,
     id: 'TamanhosServicosTributos.campoTipoDeDesconto',
   );
 
   /// Descrição do desconto
   static const campoDescricaoDoDesconto = Tamanho(
-    largura: 330,
+    largura: 270,
     altura: null,
     id: 'TamanhosServicosTributos.campoDescricaoDoDesconto',
   );
 
-  /// Valor (R$)
+  /// Valor
   static const campoValorR3 = Tamanho(
-    largura: 150,
+    largura: 130,
     altura: null,
     id: 'TamanhosServicosTributos.campoValorR3',
   );
@@ -682,7 +721,7 @@ abstract final class TamanhosServicosTributos {
 
   /// NCM
   static const campoNCM = Tamanho(
-    largura: 140,
+    largura: 100,
     altura: null,
     id: 'TamanhosServicosTributos.campoNCM',
   );
@@ -696,7 +735,7 @@ abstract final class TamanhosServicosTributos {
 
   /// Quantidade
   static const campoQuantidade = Tamanho(
-    largura: 130,
+    largura: 100,
     altura: null,
     id: 'TamanhosServicosTributos.campoQuantidade',
   );
@@ -745,21 +784,21 @@ abstract final class TamanhosServicosTributos {
 
   /// Local prestação (cMun)
   static const campoLocalPrestacaoCMun = Tamanho(
-    largura: 200,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosServicosTributos.campoLocalPrestacaoCMun',
   );
 
   /// cTribMun
   static const campoCTribMun = Tamanho(
-    largura: 160,
+    largura: 185,
     altura: null,
     id: 'TamanhosServicosTributos.campoCTribMun',
   );
 
   /// Descrição do serviço
   static const campoDescricaoDoServico = Tamanho(
-    largura: 540,
+    largura: 720,
     altura: null,
     id: 'TamanhosServicosTributos.campoDescricaoDoServico',
   );
@@ -773,14 +812,14 @@ abstract final class TamanhosServicosTributos {
 
   /// Situação Tributária do PIS/COFINS (CST)
   static const campoSituacaoTributariaDoPISCOFINSCST = Tamanho(
-    largura: 430,
+    largura: 389,
     altura: null,
     id: 'TamanhosServicosTributos.campoSituacaoTributariaDoPISCOFINSCST',
   );
 
   /// Tipo de retenção do PIS/COFINS/CSLL
   static const campoTipoDeRetencaoDoPISCOFINSCSLL = Tamanho(
-    largura: 330,
+    largura: 321,
     altura: null,
     id: 'TamanhosServicosTributos.campoTipoDeRetencaoDoPISCOFINSCSLL',
   );
@@ -806,9 +845,23 @@ abstract final class TamanhosServicosTributos {
     id: 'TamanhosServicosTributos.rotuloOperacao99SemIssqn',
   );
 
+  /// Redução de 70% nas alíquotas do IBS e da CBS…
+  static const rotuloExplicacaoIbsCbs = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosServicosTributos.rotuloExplicacaoIbsCbs',
+  );
+
+  /// O PIS e a COFINS só vão até 28/02/2027…
+  static const rotuloSemPisCofins = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosServicosTributos.rotuloSemPisCofins',
+  );
+
   /// Destinatário é o próprio adquirente?
   static const campoDestinatarioEOProprioAdquirente = Tamanho(
-    largura: 370,
+    largura: 300,
     altura: null,
     id: 'TamanhosServicosTributos.campoDestinatarioEOProprioAdquirente',
   );
@@ -820,72 +873,74 @@ abstract final class TamanhosServicosTributos {
     id: 'TamanhosServicosTributos.campoIndicadorDaOperacaoCIndOp',
   );
 
+  // Destinatário: tipo 110 + documento 190 + nome 400 terminam com o Complemento (720); CEP 120
+  // + município 140 + bairro 160, com o Logradouro (440).
+  /// Tipo do documento do destinatário
+  static const campoTipoDoDestinatario = Tamanho(
+    largura: 110,
+    altura: null,
+    id: 'TamanhosServicosTributos.campoTipoDoDestinatario',
+  );
+
   /// Documento do destinatário
   static const campoDocumentoDoDestinatario = Tamanho(
-    largura: 200,
+    largura: 190,
     altura: null,
     id: 'TamanhosServicosTributos.campoDocumentoDoDestinatario',
   );
 
-  /// Número do documento
-  static const campoNumeroDoDocumento = Tamanho(
-    largura: 230,
-    altura: null,
-    id: 'TamanhosServicosTributos.campoNumeroDoDocumento',
-  );
-
   /// Nome do destinatário
   static const campoNomeDoDestinatario = Tamanho(
-    largura: 430,
+    largura: 400,
     altura: null,
     id: 'TamanhosServicosTributos.campoNomeDoDestinatario',
   );
 
   /// Município (IBGE)
   static const campoMunicipioIBGE = Tamanho(
-    largura: 180,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosServicosTributos.campoMunicipioIBGE',
   );
 
   /// CEP
   static const campoCEP2 = Tamanho(
-    largura: 140,
+    largura: 120,
     altura: null,
     id: 'TamanhosServicosTributos.campoCEP2',
   );
 
   /// Logradouro
   static const campoLogradouro2 = Tamanho(
-    largura: 360,
+    largura: 440,
     altura: null,
     id: 'TamanhosServicosTributos.campoLogradouro2',
   );
 
   /// Número
   static const campoNumero2 = Tamanho(
-    largura: 130,
+    largura: 90,
     altura: null,
     id: 'TamanhosServicosTributos.campoNumero2',
   );
 
   /// Complemento
   static const campoComplemento2 = Tamanho(
-    largura: 230,
+    largura: 170,
     altura: null,
     id: 'TamanhosServicosTributos.campoComplemento2',
   );
 
   /// Bairro
   static const campoBairro2 = Tamanho(
-    largura: 260,
+    largura: 160,
     altura: null,
     id: 'TamanhosServicosTributos.campoBairro2',
   );
 
   /// Situação tributária IBS/CBS (CST)
   static const campoSituacaoTributariaIBSCBSCST = Tamanho(
-    largura: 380,
+    largura: 400,
     altura: null,
     id: 'TamanhosServicosTributos.campoSituacaoTributariaIBSCBSCST',
   );
@@ -1207,6 +1262,41 @@ abstract final class TamanhosConfiguracoes {
     id: 'TamanhosConfiguracoes.botaoAtualizarTabelas',
   );
 
+  /// Redutor social (Geral › Emissão): coluna do mês de vigência
+  static const colunaRedutorMes = Tamanho(
+    largura: 90,
+    altura: null,
+    id: 'TamanhosConfiguracoes.colunaRedutorMes',
+  );
+
+  /// Redutor social: coluna do IPCA aplicado ("11/2026: 0,36%")
+  static const colunaRedutorIpca = Tamanho(
+    largura: 200,
+    altura: null,
+    id: 'TamanhosConfiguracoes.colunaRedutorIpca',
+  );
+
+  /// Redutor social: colunas de valor (calculado e oficial)
+  static const colunaRedutorValor = Tamanho(
+    largura: 120,
+    altura: null,
+    id: 'TamanhosConfiguracoes.colunaRedutorValor',
+  );
+
+  /// Redutor social: campo do valor oficial na linha em edição
+  static const campoRedutorOficial = Tamanho(
+    largura: 120,
+    altura: null,
+    id: 'TamanhosConfiguracoes.campoRedutorOficial',
+  );
+
+  /// Redutor social: botão Atualizar IPCA
+  static const botaoAtualizarRedutor = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.botaoAtualizarRedutor',
+  );
+
   /// Procurar versão nova sozinho
   static const marcarAtualizacaoAutomatica = Tamanho(
     largura: null,
@@ -1388,7 +1478,7 @@ abstract final class TamanhosConfiguracoes {
 
   /// cLocEmi (município, IBGE)
   static const campoCLocEmiMunicipioIBGE = Tamanho(
-    largura: 240,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosConfiguracoes.campoCLocEmiMunicipioIBGE',
   );
@@ -1670,7 +1760,21 @@ abstract final class TamanhosConfiguracoes {
     id: 'TamanhosConfiguracoes.botaoConferirNumeracao',
   );
 
-  /// Janela "Conferir numeração": cada linha do resultado
+  /// Janela "Conferir numeração"
+  static const janelaNumeracao = Tamanho(
+    largura: 480,
+    altura: null,
+    id: 'TamanhosConfiguracoes.janelaNumeracao',
+  );
+
+  /// Janela "Conferir numeração": Ver detalhes
+  static const botaoDetalhesNumeracao = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosConfiguracoes.botaoDetalhesNumeracao',
+  );
+
+  /// Janela "Conferir numeração": o que muda, em uma frase
   static const rotuloConferenciaNumeracao = Tamanho(
     largura: null,
     altura: null,
@@ -1684,7 +1788,7 @@ abstract final class TamanhosConfiguracoes {
     id: 'TamanhosConfiguracoes.rotuloConferenciaNumeracaoNota',
   );
 
-  /// Devolver os números
+  /// Janela "Conferir numeração": Ajustar numeração
   static const botaoDevolverNumeros = Tamanho(
     largura: null,
     altura: null,
@@ -2678,11 +2782,18 @@ abstract final class TamanhosEmitir {
     id: 'TamanhosEmitir.rotuloNFSENoNumeroEmitida',
   );
 
-  /// Chave de acesso:\n$chave
+  /// A chave de acesso, em Emissão concluída
   static const rotuloChaveDeAcessoNChave = Tamanho(
     largura: null,
     altura: null,
     id: 'TamanhosEmitir.rotuloChaveDeAcessoNChave',
+  );
+
+  /// Copiar, ao lado da chave de acesso
+  static const botaoCopiarChaveAoLado = Tamanho(
+    largura: 24,
+    altura: 24,
+    id: 'TamanhosEmitir.botaoCopiarChaveAoLado',
   );
 
   /// Esta NFS-e JÁ EXISTIA na SEFIN com o nº $numero (envio anterior). Os '                   'dados acima vieram do XML ofic
@@ -2774,6 +2885,14 @@ abstract final class TamanhosEmitir {
     largura: null,
     altura: null,
     id: 'TamanhosEmitir.rotuloT',
+  );
+
+  /// Campos de data de "Dados da emissão" (competência, emissão e vencimento original): a mesma
+  /// largura nos três, para alinharem. 185 é o que "Vencimento original" pede com o calendário.
+  static const campoData = Tamanho(
+    largura: 185,
+    altura: null,
+    id: 'TamanhosEmitir.campoData',
   );
 
   /// Dados da emissão
@@ -2884,9 +3003,13 @@ abstract final class TamanhosEmitir {
 
 /// Serviços e tributos - expansão da emissão.
 abstract final class TamanhosTributosEmissao {
+  // Concordância visual: a largura sai do conteúdo (o maior texto) e só então as linhas vizinhas
+  // se acertam, quando a diferença é pequena. Nunca estique um campo curto (Bairro, Número) só
+  // para terminar junto com a linha de cima.
+
   /// rotulo
   static const campoRotulo = Tamanho(
-    largura: 520,
+    largura: 525,
     altura: null,
     id: 'TamanhosTributosEmissao.campoRotulo',
   );
@@ -2900,28 +3023,28 @@ abstract final class TamanhosTributosEmissao {
 
   /// Local de prestação (cMun)
   static const campoLocalDePrestacaoCMun = Tamanho(
-    largura: 200,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosTributosEmissao.campoLocalDePrestacaoCMun',
   );
 
   /// cTribMun
   static const campoCTribMun = Tamanho(
-    largura: 210,
+    largura: 185,
     altura: null,
     id: 'TamanhosTributosEmissao.campoCTribMun',
   );
 
   /// Situação Tributária do PIS/COFINS (CST)
   static const campoSituacaoTributariaDoPISCOFINSCST = Tamanho(
-    largura: 430,
+    largura: 389,
     altura: null,
     id: 'TamanhosTributosEmissao.campoSituacaoTributariaDoPISCOFINSCST',
   );
 
   /// Tipo de retenção do PIS/COFINS/CSLL
   static const campoTipoDeRetencaoDoPISCOFINSCSLL = Tamanho(
-    largura: 330,
+    largura: 321,
     altura: null,
     id: 'TamanhosTributosEmissao.campoTipoDeRetencaoDoPISCOFINSCSLL',
   );
@@ -2947,9 +3070,23 @@ abstract final class TamanhosTributosEmissao {
     id: 'TamanhosTributosEmissao.rotuloOperacao99SemIssqn',
   );
 
+  /// Redução de 70% nas alíquotas do IBS e da CBS…
+  static const rotuloExplicacaoIbsCbs = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosTributosEmissao.rotuloExplicacaoIbsCbs',
+  );
+
+  /// O PIS e a COFINS só vão até 28/02/2027…
+  static const rotuloSemPisCofins = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosTributosEmissao.rotuloSemPisCofins',
+  );
+
   /// Destinatário é o próprio adquirente?
   static const campoDestinatarioEOProprioAdquirente = Tamanho(
-    largura: 370,
+    largura: 300,
     altura: null,
     id: 'TamanhosTributosEmissao.campoDestinatarioEOProprioAdquirente',
   );
@@ -2961,72 +3098,74 @@ abstract final class TamanhosTributosEmissao {
     id: 'TamanhosTributosEmissao.campoIndicadorDaOperacaoCIndOp',
   );
 
+  // Destinatário: tipo 110 + documento 190 + nome 400 terminam com o Complemento (720); CEP 120
+  // + município 140 + bairro 160, com o Logradouro (440).
+  /// Tipo do documento do destinatário
+  static const campoTipoDoDestinatario = Tamanho(
+    largura: 110,
+    altura: null,
+    id: 'TamanhosTributosEmissao.campoTipoDoDestinatario',
+  );
+
   /// Documento do destinatário
   static const campoDocumentoDoDestinatario = Tamanho(
-    largura: 200,
+    largura: 190,
     altura: null,
     id: 'TamanhosTributosEmissao.campoDocumentoDoDestinatario',
   );
 
-  /// Número do documento
-  static const campoNumeroDoDocumento = Tamanho(
-    largura: 230,
-    altura: null,
-    id: 'TamanhosTributosEmissao.campoNumeroDoDocumento',
-  );
-
   /// Nome do destinatário
   static const campoNomeDoDestinatario = Tamanho(
-    largura: 430,
+    largura: 400,
     altura: null,
     id: 'TamanhosTributosEmissao.campoNomeDoDestinatario',
   );
 
   /// Município (IBGE)
   static const campoMunicipioIBGE = Tamanho(
-    largura: 180,
+    largura: Medida.municipio,
     altura: null,
     id: 'TamanhosTributosEmissao.campoMunicipioIBGE',
   );
 
   /// CEP
   static const campoCEP = Tamanho(
-    largura: 140,
+    largura: 120,
     altura: null,
     id: 'TamanhosTributosEmissao.campoCEP',
   );
 
   /// Logradouro
   static const campoLogradouro = Tamanho(
-    largura: 360,
+    largura: 440,
     altura: null,
     id: 'TamanhosTributosEmissao.campoLogradouro',
   );
 
   /// Número
   static const campoNumero = Tamanho(
-    largura: 130,
+    largura: 90,
     altura: null,
     id: 'TamanhosTributosEmissao.campoNumero',
   );
 
   /// Complemento
   static const campoComplemento = Tamanho(
-    largura: 230,
+    largura: 170,
     altura: null,
     id: 'TamanhosTributosEmissao.campoComplemento',
   );
 
   /// Bairro
   static const campoBairro = Tamanho(
-    largura: 260,
+    largura: 160,
     altura: null,
     id: 'TamanhosTributosEmissao.campoBairro',
   );
 
   /// Situação tributária IBS/CBS (CST)
   static const campoSituacaoTributariaIBSCBSCST = Tamanho(
-    largura: 380,
+    largura: 400,
     altura: null,
     id: 'TamanhosTributosEmissao.campoSituacaoTributariaIBSCBSCST',
   );
@@ -3273,6 +3412,78 @@ abstract final class TamanhosGrupos {
   );
 }
 
+/// Os pagamentos de uma nota, nas abas Recebidos e Agendados: Vincular pagamento (tela Emitir) e Editar
+/// (Pagamentos).
+abstract final class TamanhosVincularPagamento {
+  /// A janela: tudo de um pagamento numa linha só. 22 (número) + forma 178 + valor 130 + data 146 +
+  /// identificador + ✓ e lixeira 64 + 5 espaços de 10 = 590; para o identificador sobram 250, e 236
+  /// com os 14 da barra de rolagem (o rótulo dele precisa de 232).
+  static const janela = Tamanho(largura: 840, id: 'TamanhosVincularPagamento.janela');
+
+  /// Altura do conteúdo com até três linhas na aba mais cheia; daí em diante cresce com elas até a máxima,
+  /// e então a lista rola. Trocar de aba não muda a altura. Numa tela baixa a janela encolhe.
+  static const alturaConteudo = 480.0;
+  static const alturaMaxima = 654.0;
+
+  /// A bolinha com o número da linha.
+  static const numero = 22.0;
+
+  /// Cabe "Cartão de crédito" e "Transferência" inteiros (a opção mais longa).
+  static const forma = Tamanho(largura: 178, id: 'TamanhosVincularPagamento.forma');
+  static const valor = Tamanho(largura: 130, id: 'TamanhosVincularPagamento.valor');
+
+  /// A Data do pagamento e o Vencimento do agendamento.
+  static const data = Tamanho(largura: 146, id: 'TamanhosVincularPagamento.data');
+  static const excluir = Tamanho(largura: 400, id: 'TamanhosVincularPagamento.excluir');
+}
+
+/// Módulo Pagamentos (contas a receber).
+abstract final class TamanhosPagamentos {
+  /// Cabe "Pesquisar cliente, conta ou nota"; em janela estreita, cede espaço aos filtros.
+  static const busca = Tamanho(largura: 320, id: 'TamanhosPagamentos.busca');
+  static const situacao = Tamanho(largura: 140, id: 'TamanhosPagamentos.situacao');
+  static const periodo = Tamanho(largura: larguraFiltroPeriodo, id: 'TamanhosPagamentos.periodo');
+  static const ambiente = Tamanho(largura: 170, id: 'TamanhosPagamentos.ambiente');
+
+  /// Abaixo disto a tabela perde a coluna Recebido (ela está na janela da conta).
+  static const larguraTabelaInteira = 910.0;
+
+  /// A conta e os seus lançamentos. Tem a largura da janela Vincular pagamento, e na coluna NFS-e cabe
+  /// "Competência: 12/2026  ·  crédito: R$ 1.120,00".
+  static const janelaConta = Tamanho(largura: 840, id: 'TamanhosPagamentos.janelaConta');
+  static const alturaConta = 502.0;
+
+  /// Cabe "Pesquisar nota, nome, valor ou pagamento" com a lupa.
+  static const buscaNaConta = Tamanho(largura: 330, id: 'TamanhosPagamentos.buscaNaConta');
+
+  /// O lançamento, Dar baixa e o nome da conta. Valor, a data e a Forma, somados aos dois espaços entre
+  /// campos, fecham na largura da janela (150 + 172 + 178 + 20 = 520); a Forma é a do Vincular pagamento
+  /// (TamanhosVincularPagamento.forma).
+  static const janelaLancamento = Tamanho(largura: 520, id: 'TamanhosPagamentos.janelaLancamento');
+  static const contaValor = Tamanho(largura: 150, id: 'TamanhosPagamentos.contaValor');
+  static const contaVencimento = Tamanho(largura: 172, id: 'TamanhosPagamentos.contaVencimento');
+  static const lancamentoForma = Tamanho(largura: 178, id: 'TamanhosPagamentos.lancamentoForma');
+
+  /// As PENDÊNCIAS de um cliente e a exclusão em lote.
+  static const janelaPendencias = Tamanho(largura: 640, id: 'TamanhosPagamentos.janelaPendencias');
+  static const alturaLote = 460.0;
+
+  /// O histórico de uma conta ou de um cliente.
+  static const janelaHistorico = Tamanho(largura: 720, id: 'TamanhosPagamentos.janelaHistorico');
+
+  /// Gerenciar clientes: a largura da janela da conta, e o campo Cliente do Emitir.
+  static const janelaClientes = Tamanho(largura: 840, id: 'TamanhosPagamentos.janelaClientes');
+
+  /// Gerenciar crédito: o valor, os botões e o histórico, com a data, o valor e o crédito que ficou.
+  static const janelaCredito = Tamanho(largura: 720, id: 'TamanhosPagamentos.janelaCredito');
+  static const janelaMotivo = Tamanho(largura: 440, id: 'TamanhosPagamentos.janelaMotivo');
+
+  /// "Digite 'delete' para confirmar": como o de excluir um serviço (TamanhosDadosCliente).
+  static const palavraDaExclusao = Tamanho(largura: 300, id: 'TamanhosPagamentos.palavraDaExclusao');
+
+  static const janelaAjuda = Tamanho(largura: 560, id: 'TamanhosPagamentos.janelaAjuda');
+}
+
 /// Seleção de período.
 abstract final class TamanhosPeriodo {
   /// ${widget.dia.day}
@@ -3476,6 +3687,14 @@ abstract final class TamanhosNavegacao {
     id: 'TamanhosNavegacao.campoPrestador',
   );
 
+  /// Faixa do topo em produção, sem o aviso: fina, só uma linha de cor. Com o aviso (e em
+  /// homologação) ela tem a altura do texto.
+  static const faixaLisa = Tamanho(
+    largura: null,
+    altura: 12,
+    id: 'TamanhosNavegacao.faixaLisa',
+  );
+
   /// AMBIENTE: ${producao ? 'PRODUÇÃO' : 'HOMOLOGAÇÃO'}
   static const rotuloAMBIENTEProducaoPRODUCAOHOMOLOGACAO = Tamanho(
     largura: null,
@@ -3582,6 +3801,44 @@ abstract final class TamanhosAvisoCertificado {
     largura: null,
     altura: null,
     id: 'TamanhosAvisoCertificado.botaoFechar',
+  );
+}
+
+/// Aviso de data e hora erradas: a faixa abaixo da do ambiente e a caixa nas confirmações.
+abstract final class TamanhosAvisoRelogio {
+  /// O relógio deste computador está … atrasado …
+  static const rotuloFaixa = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoRelogio.rotuloFaixa',
+  );
+
+  /// Acertar a hora (na faixa)
+  static const botaoAcertar = Tamanho(
+    largura: null,
+    altura: 32,
+    id: 'TamanhosAvisoRelogio.botaoAcertar',
+  );
+
+  /// Conferir de novo (na faixa)
+  static const botaoConferir = Tamanho(
+    largura: null,
+    altura: 32,
+    id: 'TamanhosAvisoRelogio.botaoConferir',
+  );
+
+  /// Dispensar (o "X" da faixa)
+  static const botaoDispensar = Tamanho(
+    largura: 32,
+    altura: 32,
+    id: 'TamanhosAvisoRelogio.botaoDispensar',
+  );
+
+  /// O aviso nas confirmações de emissão (Emitir e lote)
+  static const rotuloConfirmacao = Tamanho(
+    largura: null,
+    altura: null,
+    id: 'TamanhosAvisoRelogio.rotuloConfirmacao',
   );
 }
 
@@ -4196,8 +4453,8 @@ abstract final class TamanhosAcesso {
   static const enderecoRemotoCliente = Tamanho(largura: 230);
   static const servidorWtsCliente = Tamanho(largura: 230);
 
-  /// Nome da conexão + 12 + endereço.
-  static const codigoCliente = Tamanho(largura: 462);
+  /// Nome da conexão (220) + espaço entre campos + endereço (230).
+  static const codigoCliente = Tamanho(largura: 450 + Medida.espacoEntreCampos);
   static const usuarioWtsCliente = Tamanho(largura: 220);
   static const senhaWtsCliente = Tamanho(largura: 230);
   static const seletorCliente = Tamanho(largura: 232);
@@ -4391,7 +4648,7 @@ abstract final class TamanhosPainelServidor {
   static const opcaoDatabase = Tamanho(largura: 248, altura: null);
 
   /// Janela das configurações sem database: só os dois botões grandes, lado a lado.
-  static const primeiraConfiguracao = Tamanho(largura: 2 * 248 + 12);
+  static const primeiraConfiguracao = Tamanho(largura: 2 * 248 + Medida.espacoEntreCampos);
 
   /// Folga à direita das abas das configurações: a barra de rolagem fica nela, fora dos
   /// cartões.

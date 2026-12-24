@@ -367,6 +367,101 @@ pub fn criar_tabelas(con: &Connection) -> Res<()> {
             competencia TEXT NOT NULL, ambiente TEXT NOT NULL, lote TEXT NOT NULL, linha TEXT NOT NULL,
             PRIMARY KEY (prestador, tomador, servico, competencia, ambiente)
         );
+        -- Pagamentos, ver pagamentos.rs. A conta de pagamento (receber_grupo) é de um cliente: a de um
+        -- serviço tem servico_nome (servico, o código, fica em branco se ele saiu do cadastro); a de
+        -- controle, feita à mão, não. Com credito = 1 (e sem nome) não é conta: guarda o crédito do
+        -- cliente. Cada linha de receber_conta é um lançamento. Valores em centavos; o saldo é
+        -- calculado (valor menos os pagamentos não estornados), nunca guardado.
+        CREATE TABLE IF NOT EXISTS receber_grupo (
+            id INTEGER PRIMARY KEY,
+            prestador TEXT NOT NULL,
+            tomador TEXT NOT NULL DEFAULT '',
+            tomador_nome TEXT NOT NULL DEFAULT '',
+            servico TEXT NOT NULL DEFAULT '',
+            servico_nome TEXT NOT NULL DEFAULT '',
+            nome TEXT NOT NULL,
+            credito INTEGER NOT NULL DEFAULT 0,
+            criado_em TEXT NOT NULL,
+            criado_por TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS receber_grupo_cliente ON receber_grupo (prestador, tomador);
+        -- O índice que deixa cada serviço em uma conta só vem depois das bases antigas arrumadas
+        -- (pagamentos::atualizar_tabelas). ambiente: o da nota vinculada ('1' produção, '2'
+        -- homologação); em branco, sem nota, o lançamento vale nos dois. pendencia: por que a nota dele
+        -- perdeu o efeito (pagamentos::PENDENCIAS); em branco, nenhuma. tipo: sem nota, saldo 'devedor'
+        -- ou 'credito' de cliente (receber_pagamento.credito aponta o crédito que pagou). registro: no
+        -- saldo devedor com mais de um vencimento, o id do primeiro lançamento dele (0: é ele mesmo). É
+        -- sempre menor que o das outras partes: se ele sair, o número não volta a ser usado enquanto
+        -- houver uma delas. tomador e servico (e os nomes) ficaram em receber_grupo: aqui só existem nos
+        -- lançamentos anteriores a ele.
+        CREATE TABLE IF NOT EXISTS receber_conta (
+            id INTEGER PRIMARY KEY,
+            prestador TEXT NOT NULL,
+            tomador TEXT NOT NULL DEFAULT '',
+            tomador_nome TEXT NOT NULL DEFAULT '',
+            servico TEXT NOT NULL DEFAULT '',
+            servico_nome TEXT NOT NULL DEFAULT '',
+            descricao TEXT NOT NULL,
+            referencia TEXT NOT NULL DEFAULT '',
+            valor INTEGER NOT NULL CHECK (valor > 0),
+            vencimento TEXT NOT NULL,
+            origem TEXT NOT NULL,
+            serie TEXT NOT NULL DEFAULT '',
+            parcela INTEGER NOT NULL DEFAULT 0,
+            parcelas INTEGER NOT NULL DEFAULT 0,
+            nota_chave TEXT NOT NULL DEFAULT '',
+            nota_numero TEXT NOT NULL DEFAULT '',
+            observacao TEXT NOT NULL DEFAULT '',
+            ambiente TEXT NOT NULL DEFAULT '',
+            cancelada INTEGER NOT NULL DEFAULT 0,
+            motivo_cancelamento TEXT NOT NULL DEFAULT '',
+            criado_em TEXT NOT NULL,
+            criado_por TEXT NOT NULL DEFAULT '',
+            alterado_em TEXT NOT NULL DEFAULT '',
+            pendencia TEXT NOT NULL DEFAULT '',
+            pendencia_em TEXT NOT NULL DEFAULT '',
+            tipo TEXT NOT NULL DEFAULT 'devedor',
+            registro INTEGER NOT NULL DEFAULT 0
+        );
+        -- O pedido de pagamentos da nota que está sendo emitida (sai assim que ela tem resposta).
+        CREATE TABLE IF NOT EXISTS receber_vinculo (
+            prestador TEXT NOT NULL,
+            protocolo TEXT NOT NULL,
+            tomador TEXT NOT NULL,
+            servico TEXT NOT NULL,
+            ambiente TEXT NOT NULL,
+            pedido TEXT NOT NULL,
+            criado_em TEXT NOT NULL,
+            PRIMARY KEY (prestador, protocolo)
+        );
+        CREATE INDEX IF NOT EXISTS receber_conta_vencimento
+            ON receber_conta (prestador, cancelada, vencimento);
+        -- Uma nota pode ter vários lançamentos (o recebido e um por agendamento).
+        DROP INDEX IF EXISTS receber_conta_nota;
+        CREATE INDEX IF NOT EXISTS receber_conta_da_nota
+            ON receber_conta (prestador, nota_chave) WHERE nota_chave <> '';
+        CREATE TABLE IF NOT EXISTS receber_pagamento (
+            id INTEGER PRIMARY KEY,
+            conta INTEGER NOT NULL REFERENCES receber_conta (id),
+            prestador TEXT NOT NULL,
+            data TEXT NOT NULL,
+            forma TEXT NOT NULL,
+            valor INTEGER NOT NULL CHECK (valor > 0),
+            id_transacao TEXT NOT NULL DEFAULT '',
+            observacao TEXT NOT NULL DEFAULT '',
+            nota_chave TEXT NOT NULL DEFAULT '',
+            nota_numero TEXT NOT NULL DEFAULT '',
+            estornado INTEGER NOT NULL DEFAULT 0,
+            estornado_em TEXT NOT NULL DEFAULT '',
+            estornado_por TEXT NOT NULL DEFAULT '',
+            motivo_estorno TEXT NOT NULL DEFAULT '',
+            criado_em TEXT NOT NULL,
+            criado_por TEXT NOT NULL DEFAULT '',
+            credito INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS receber_pagamento_conta ON receber_pagamento (conta);
+        CREATE INDEX IF NOT EXISTS receber_pagamento_nota
+            ON receber_pagamento (prestador, nota_chave) WHERE nota_chave <> '';
         UPDATE pendente AS p SET situacao='lote'
         WHERE p.situacao='fila' AND EXISTS (
             SELECT 1 FROM lote_envio e
@@ -375,7 +470,23 @@ pub fn criar_tabelas(con: &Connection) -> Res<()> {
         );
         ",
     )?;
-    Ok(())
+    preparar_contas_a_receber(con)
+}
+
+/// As tabelas de Pagamentos dos formatos anteriores. Ou tudo ou nada: uma queda no meio recomeça do
+/// zero na próxima abertura.
+fn preparar_contas_a_receber(con: &Connection) -> Res<()> {
+    if !crate::pagamentos::tabelas_antigas(con)? {
+        return Ok(());
+    }
+    con.execute_batch("SAVEPOINT contas_a_receber")?;
+    let r = crate::pagamentos::atualizar_tabelas(con);
+    con.execute_batch(if r.is_ok() {
+        "RELEASE contas_a_receber"
+    } else {
+        "ROLLBACK TO contas_a_receber; RELEASE contas_a_receber"
+    })?;
+    r
 }
 
 /// Garante o arquivo do banco e o schema (uma vez por processo).
@@ -607,13 +718,10 @@ pub(crate) fn gravar_ini(con: &Connection, chave: &str, ini: &Ini) -> Res<()> {
     Ok(())
 }
 
-pub fn delete_ini(caminho: &str) -> Res<()> {
+pub(crate) fn delete_ini_em(con: &Connection, caminho: &str) -> Res<()> {
     let chave = caminhos::chave_logica(caminho);
-    let mut con = conn()?;
-    let tx = con.transaction()?;
-    tx.execute("DELETE FROM config WHERE arquivo = ?1", [&chave])?;
-    tx.execute("DELETE FROM arquivo WHERE nome = ?1", [&chave])?;
-    tx.commit()?;
+    con.execute("DELETE FROM config WHERE arquivo = ?1", [&chave])?;
+    con.execute("DELETE FROM arquivo WHERE nome = ?1", [&chave])?;
     Ok(())
 }
 
@@ -993,6 +1101,7 @@ pub(crate) fn preparar_restauracao(
         None => get_meta(META_CHAVE_NOTAS)?,
     };
     let permissoes = get_meta(crate::permissoes::META)?;
+    let doacao_atual = get_meta(crate::doacao::META)?;
     let copia = ArquivoCopia::novo("dados-origem")?;
     fs::copy(origem, &copia.0)?;
     let (chave_b, sal_b) = chave_do_backup(&copia.0, senha_mestra)?;
@@ -1019,6 +1128,15 @@ pub(crate) fn preparar_restauracao(
             con.execute(
                 "INSERT OR REPLACE INTO meta (chave, valor) VALUES (?1, ?2)",
                 params![META_CHAVE_NOTAS, chave_notas],
+            )?;
+        }
+        // A janela da primeira nota de produção, já vista nesta instalação, não volta por causa de
+        // um backup feito antes dela.
+        let doacao_backup = get_meta_em(&con, crate::doacao::META)?;
+        if let Some(junto) = crate::doacao::juntar_na_restauracao(&doacao_atual, &doacao_backup) {
+            con.execute(
+                "INSERT OR REPLACE INTO meta (chave, valor) VALUES (?1, ?2)",
+                params![crate::doacao::META, junto],
             )?;
         }
         crate::chaves::preparar_arquivo_acesso(&con, acesso)?;

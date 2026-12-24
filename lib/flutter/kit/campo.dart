@@ -55,9 +55,11 @@ class CampoTexto extends StatefulWidget {
     this.prefixo,
     this.iconePrefixo,
     this.sufixo,
+    this.sufixoAtivo = false,
     this.textoSufixo,
     this.dicaMouse,
     this.erro,
+    this.comErro = false,
     this.aoFocar,
     this.aoDesfocar,
     this.selecionarAoFocar = false,
@@ -101,6 +103,11 @@ class CampoTexto extends StatefulWidget {
   final String? prefixo;
   final Widget? iconePrefixo;
   final Widget? sufixo;
+
+  /// Com o campo [desabilitado] (apagado), o [sufixo] continua clicável: o lápis que libera um
+  /// valor travado, como a Data de emissão. O resto do campo segue sem reagir ao mouse. Numa
+  /// região `Travar` o sufixo também trava.
+  final bool sufixoAtivo;
   final Widget? textoSufixo;
 
   /// Dica do mouse (o balãozinho escuro).
@@ -108,6 +115,9 @@ class CampoTexto extends StatefulWidget {
 
   /// Mensagem de erro sob o campo.
   final String? erro;
+
+  /// Borda e rótulo em vermelho, sem mensagem sob o campo (ela vai no toast).
+  final bool comErro;
   final VoidCallback? aoFocar;
   final VoidCallback? aoDesfocar;
   final bool selecionarAoFocar;
@@ -195,9 +205,13 @@ class _CampoTextoState extends State<CampoTexto> {
     if (mascara != null) {
       final novo = mascara(texto);
       if (novo != texto) {
+        // Do mesmo tamanho (maiúsculas, por exemplo), o cursor fica onde estava.
+        final antes = widget.controle.selection;
         widget.controle.value = TextEditingValue(
           text: novo,
-          selection: TextSelection.collapsed(offset: novo.length),
+          selection: novo.length == texto.length && antes.isValid
+              ? antes
+              : TextSelection.collapsed(offset: novo.length),
         );
         texto = novo;
       }
@@ -210,11 +224,38 @@ class _CampoTextoState extends State<CampoTexto> {
   Widget build(BuildContext context) {
     _ouvir();
     final ajuste = ajusteLayout(context, widget.idLayout);
-    final inerte = widget.desabilitado || travado(context);
+    final regiaoTravada = travado(context);
+    final inerte = widget.desabilitado || regiaoTravada;
     final clicavel = widget.aoTocar != null;
+    // O campo apagado ignora o mouse inteiro (padrão do Flutter); com sufixoAtivo, o clique
+    // chega ao sufixo. Seleção desligada: o texto apagado não reage a arrastar.
+    final soSufixo =
+        widget.desabilitado && widget.sufixoAtivo && widget.sufixo != null && !regiaoTravada;
+    // O campo apagado pinta o sufixo com a cor de desabilitado (IconTheme e IconButtonTheme do
+    // decorador); o sufixo ativo volta às cores da tela, para não parecer desabilitado. O
+    // TAMANHO continua o do decorador (18 no campo denso, 24 no normal): com o tema da tela o
+    // lápis da Data de emissão saía com 24, maior que o calendário dos campos ao lado.
+    final tamanhoIcone =
+        (widget.denso ?? Theme.of(context).inputDecorationTheme.isDense) ? 18.0 : 24.0;
+    final sufixo = soSufixo
+        ? IconButtonTheme(
+            data: IconButtonThemeData(
+              style: (IconButtonTheme.of(context).style ?? const ButtonStyle())
+                  .copyWith(iconSize: WidgetStatePropertyAll(tamanhoIcone)),
+            ),
+            child: IconTheme(
+              data: IconTheme.of(context).copyWith(size: tamanhoIcone),
+              child: widget.sufixo!,
+            ),
+          )
+        : widget.sufixo;
+    final corErro = widget.comErro ? Theme.of(context).colorScheme.error : null;
     final InputBorder contorno = widget.emTabela
         ? InputBorder.none
-        : ContornoCampo(densidade: MediaQuery.devicePixelRatioOf(context));
+        : ContornoCampo(
+            densidade: MediaQuery.devicePixelRatioOf(context),
+            borderSide: BorderSide(color: corErro ?? PadraoControles.borda),
+          );
     Widget? olho;
     if (widget.senha && widget.revelarSenha) {
       olho = MouseRegion(
@@ -277,7 +318,8 @@ class _CampoTextoState extends State<CampoTexto> {
       onTap: inerte ? null : widget.aoTocar,
       mouseCursor: clicavel && !inerte ? SystemMouseCursors.click : null,
       showCursor: clicavel && widget.somenteLeitura ? false : null,
-      enableInteractiveSelection: !(clicavel && widget.somenteLeitura),
+      enableInteractiveSelection: !soSufixo && !(clicavel && widget.somenteLeitura),
+      ignorePointers: soSufixo ? false : null,
       obscureText: widget.senha && !_revelada,
       obscuringCharacter: '•',
       textAlign: ajuste.alinhamento ?? widget.alinhamento,
@@ -311,11 +353,11 @@ class _CampoTextoState extends State<CampoTexto> {
         isDense: widget.denso,
         label: rotulo,
         labelStyle: PadraoControles.rotulo.copyWith(
-          color: widget.estiloRotulo?.color,
+          color: corErro ?? widget.estiloRotulo?.color,
           fontSize: widget.estiloRotulo?.fontSize,
         ),
         floatingLabelStyle: PadraoControles.rotuloFlutuante.copyWith(
-          color: widget.estiloRotulo?.color,
+          color: corErro ?? widget.estiloRotulo?.color,
           fontSize: widget.estiloRotulo?.fontSize,
         ),
         border: contorno,
@@ -333,7 +375,7 @@ class _CampoTextoState extends State<CampoTexto> {
         prefixText: widget.prefixo,
         prefixIcon: widget.iconePrefixo,
         suffixIcon:
-            widget.sufixo ??
+            sufixo ??
             (olho == null
                 ? null
                 : Padding(

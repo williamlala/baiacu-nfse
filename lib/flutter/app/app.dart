@@ -7,13 +7,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../acesso/acesso.dart';
 import '../diagnostico.dart';
+import '../kit/arquivos.dart' show aoEscolherArquivoGrande;
 import '../kit/campo.dart';
 import '../kit/flet.dart';
+import '../kit/menu_suspenso.dart' show menusAbertos;
 import '../kit/tamanhos_arquivo.dart';
 import '../nucleo.dart';
 import '../tema.dart';
@@ -21,6 +24,7 @@ import '../permissoes.dart';
 import 'codigo_autorizacao.dart' show tamanhoCodigo;
 import 'dialogo.dart';
 import 'reconexao.dart';
+import 'relogio.dart';
 
 export '../acesso/acesso.dart' show Usuario;
 export '../nucleo.dart' show ErroNucleo, Nucleo, SemEmbrulho, desembrulhar;
@@ -330,6 +334,12 @@ class App {
           evento['evento'] == 'reconectado') {
         unawaited(buscarTabelasDoServidor());
       }
+      // Outro computador mudou os pagamentos deste prestador (ou pode ter mudado, durante a queda).
+      if (evento['evento'] == 'pagamentos_alterados' ||
+          evento['evento'] == 'recarregar' ||
+          evento['evento'] == 'reconectado') {
+        pagamentosMudaram();
+      }
     });
     if (!_tabelasPedidas) {
       _tabelasPedidas = true;
@@ -354,6 +364,21 @@ class App {
   String prestador = '';
   String cert = '';
   String ambiente = ambProducao;
+
+  /// A faixa do topo diz "AMBIENTE: PRODUÇÃO" (Configurações › Personalização)? Sem isso ela fica
+  /// lisa, num tom mais escuro do fundo. A de homologação avisa sempre.
+  bool tarjaProducao = true;
+
+  /// A faixa do topo está lisa: em produção, para quem escolheu não ver o aviso.
+  bool get faixaLisa => !tarjaProducao && ambiente == ambProducao;
+
+  void _lerTarjaProducao() {
+    try {
+      tarjaProducao = Preferencias.lerJa(chaveDoUsuario(metaTarjaProducao, usuario.id)) != '0';
+    } catch (_) {
+      tarjaProducao = true;
+    }
+  }
   bool semPrestador = false;
   bool pdfNativo = true;
   bool minimizarAoFechar = false;
@@ -451,6 +476,19 @@ class App {
 
   /// A Emitir recarrega o serviço aberto (os percentuais herdados do prestador mudaram).
   VoidCallback? tributosDoPrestadorMudaram;
+
+  /// A Emitir abre com um cliente escolhido (o documento), se não houver nota começada nela.
+  ValueChanged<String>? emitirPara;
+
+  /// A nota de [resposta] (o resultado de uma chamada ou o erro dela) perdeu o efeito e tinha pagamentos
+  /// vinculados: diz onde eles ficaram.
+  void avisarPendencias(Object? resposta) {
+    final dados = resposta is ErroNucleo ? resposta.dados : resposta;
+    if (dados is! Map || dados['pagamentos_pendentes'] != true) return;
+    toast(
+      'Os pagamentos vinculados à nota foram para Pagamentos › PENDÊNCIAS. Decida lá o que fazer com eles.',
+    );
+  }
 
   /// Cor de fundo em PRÉVIA (Personalização, enquanto a barra é arrastada): só o fundo
   /// geral muda, sem trocar o tema. Nulo = a cor do tema.
@@ -608,8 +646,15 @@ class App {
     }
   }
 
+  /// Conferência da data e da hora (a faixa da casca e a confirmação da emissão leem daqui).
+  late final Relogio relogio = Relogio(this);
+
   /// Abre as Configurações na aba do certificado (registrado pela tela de Configurações).
   VoidCallback? abrirCertificados;
+
+  /// Abre as Configurações na aba Ambiente, a da numeração (registrado pela tela de
+  /// Configurações).
+  VoidCallback? abrirAmbiente;
 
   // ---- backup automático ------------------------------------------------------------ //
   /// Último clique, rolagem ou tecla no programa: o backup automático espera o programa parado.
@@ -708,6 +753,14 @@ class App {
   final List<VoidCallback> aoMudarNotas = [];
   void notasMudaram() {
     for (final f in List.of(aoMudarNotas)) {
+      f();
+    }
+  }
+
+  /// Os pagamentos do prestador mudaram em outro computador.
+  final List<VoidCallback> aoMudarPagamentos = [];
+  void pagamentosMudaram() {
+    for (final f in List.of(aoMudarPagamentos)) {
       f();
     }
   }
@@ -812,8 +865,15 @@ class App {
     String preferido, {
     List<String>? ordemInicial,
   }) {
+    // Arquivo grande escolhido: não há teto, mas quem escolheu fica sabendo que pode demorar. Aqui, e
+    // não em _iniciar, porque o Modo Cliente e o navegador entram por conectar().
+    aoEscolherArquivoGrande = (nome, tamanho) => toastAviso(
+      'Arquivo grande: $nome tem ${tamanhoArquivo(tamanho)}. '
+      '${kIsWeb || Nucleo.modoCliente ? 'O envio ao servidor pode levar alguns minutos.' : 'A leitura pode levar alguns instantes.'}',
+    );
     Permissoes.carregar(permissoes);
     aparenciaAtual = Aparencia(cores['fundo'] as String, cores['cartoes'] as String);
+    _lerTarjaProducao();
     prestador = ja<String>('cadastro.escolher_prestador_inicial', {
       'disponiveis': ordemInicial ?? [for (final p in lista) p['documento']],
       'preferido': preferido,
@@ -1188,9 +1248,6 @@ class App {
     return false;
   }
 
-  /// Rotas nativas abertas por cima (calendário, seletor): fecham antes de tudo.
-  int rotasNativas = 0;
-
   bool _tecla(KeyEvent e) {
     if (editorLayoutAtivo) return false;
     if (encerrada || e is! KeyDownEvent) return false;
@@ -1202,7 +1259,8 @@ class App {
               dialogos.last.marcador == marcadorReconexao)) {
         return false;
       }
-      if (rotasNativas > 0) return false;
+      // Menu aberto por cima (lista suspensa, ⋮): ele se fecha com este Esc, e só ele.
+      if (menusAbertos.isNotEmpty) return false;
       if (_escCancelouEdicao()) return false;
       fecharDialogo();
     } else if ((e.logicalKey == LogicalKeyboardKey.enter ||
@@ -1270,6 +1328,16 @@ class App {
     _redesenharAvisos();
     _agendarSumico(a, erro);
     _registroNovo(msg, erro);
+  }
+
+  /// Aviso que pede atenção (amarelo), sem ser erro.
+  void toastAviso(String msg) {
+    if (encerrada) return;
+    final a = Aviso(msg)..aviso = true;
+    avisos.add(a);
+    _redesenharAvisos();
+    _agendarSumico(a, false);
+    _registroNovo(msg, false);
   }
 
   /// Aviso de PROGRESSO (anel girando): fica até [toastFim].
@@ -1625,9 +1693,24 @@ class App {
 
   // ---- navegação ---------------------------------------------------------------- //
   /// Telas (índice de navegação): 0 Emitir, 1 Clientes, 2 Consultar, 3 Configurações,
-  /// 4 Cofre, 5 Lotes, 6 Dashboard. Configurações fica no rodapé do trilho.
-  static const trilhoNav = [navDashboard, 0, 5, 1, 2, 4];
+  /// 4 Cofre, 5 Lotes, 6 Dashboard, 7 Pagamentos. Configurações fica no rodapé do trilho.
+  static List<int> get trilhoNav => [
+    navDashboard,
+    0,
+    5,
+    1,
+    2,
+    4,
+    if (pagamentosDisponiveis) navPagamentos,
+  ];
   static const navDashboard = 6;
+  static const navPagamentos = 7;
+
+  /// Pagamentos (contas a receber) e os campos da Emitir que vieram com ele (Data de emissão, Vencimento
+  /// original e Vincular pagamento). No Modo Cliente e no navegador, só com um Baiacu Server que os tenha
+  /// (depois da 1.1.1.2): é ele que confere e grava.
+  static bool get pagamentosDisponiveis =>
+      !Nucleo.modoCliente || Nucleo.recursosServidor.contains('pagamentos');
   static const modulosNavegacao = [
     'emitir',
     'clientes',
@@ -1636,8 +1719,11 @@ class App {
     'cofre',
     'lotes',
     'dashboard',
+    'pagamentos',
   ];
-  static const navTrilho = {navDashboard: 0, 0: 1, 5: 2, 1: 3, 2: 4, 4: 5};
+  static Map<int, int> get navTrilho => {
+    for (final (i, n) in trilhoNav.indexed) n: i,
+  };
 
   /// Nome de cada tela (índice de navegação) como aparece no log.
   static const nomesTelas = [
@@ -1648,6 +1734,7 @@ class App {
     'Cofre',
     'Emitir em Lote',
     'Dashboard',
+    'Pagamentos',
   ];
 
   void irPara(int indice) {
@@ -1661,18 +1748,30 @@ class App {
     navAtual = indice;
     // A dica aberta na tela que sai some com uma animação, e a tela guardada fica com as
     // animações paradas (TickerMode): a dica ficava presa por cima da tela nova. Ela some agora,
-    // e a tela que sai segue com as animações ligadas até a dica terminar de sumir (75 ms).
+    // e a tela que sai segue com as animações ligadas até a dica terminar de sumir de fato
+    // (75 ms; um prazo fixo não bastava quando a tela nova demorava a montar).
     if (anterior != indice && Tooltip.dismissAllToolTips()) {
       navSaindo = anterior;
-      _saida?.cancel();
-      _saida = Timer(const Duration(milliseconds: 150), () {
-        navSaindo = null;
-        if (!encerrada) tiqueCasca.value++;
-      });
+      _esperarDicaSumir(0);
     }
     Trilha.tela = nomesTelas[indice];
     aoEntrar[indice]?.call();
     atualizar();
+  }
+
+  /// Confere de 100 em 100 ms (até 3 s) se a dica da tela que saiu já sumiu. Enquanto ela
+  /// some, `dismissAllToolTips` responde `true` e não faz mais nada.
+  void _esperarDicaSumir(int vez) {
+    _saida?.cancel();
+    _saida = Timer(const Duration(milliseconds: 100), () {
+      if (encerrada) return;
+      if (vez < 30 && Tooltip.dismissAllToolTips()) {
+        _esperarDicaSumir(vez + 1);
+        return;
+      }
+      navSaindo = null;
+      tiqueCasca.value++;
+    });
   }
 
   // ---- prestador ----------------------------------------------------------------- //

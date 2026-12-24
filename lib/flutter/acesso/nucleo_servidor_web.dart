@@ -14,6 +14,7 @@ import 'package:web/web.dart' as web;
 import '../canal_nucleo.dart';
 import '../kit/arquivos_web.dart' show arquivoEscolhido;
 import 'canal_servidor.dart';
+import 'envio_aos_pedacos.dart';
 
 class NucleoServidor implements ConexaoServidor {
   NucleoServidor._(this._canal) {
@@ -75,15 +76,22 @@ class NucleoServidor implements ConexaoServidor {
     final destino = argumentos['destino'];
     // O arquivo gerado fica no servidor e o navegador o baixa pelo endereço da ficha.
     final porFicha = destino is String && destino.isNotEmpty;
+    // Arquivo grande (sem teto): sobe antes, aos pedaços, e o pedido leva a ficha.
+    Future<Object?> servidor(String m, Map<String, Object?> a) => rpc<Object?>(m, a);
+    final fichaDoArquivo = arquivo != null && arquivo.length > maximoNoPedido
+        ? await enviarAosPedacos(servidor, arquivo, aoAvisar: aoAvisar)
+        : null;
+    final pedido = await pedidoQueCabe(servidor, {
+      'metodo': metodo,
+      'parametros': parametros,
+      if (arquivo != null && fichaDoArquivo == null) 'arquivo': base64Encode(arquivo),
+      'arquivo_ficha': ?fichaDoArquivo,
+      if (porFicha) 'transferencia': true,
+      if (porFicha) 'nome': _nomeDoArquivo(destino),
+    }, aoAvisar: aoAvisar);
     final resposta = await _canal.chamarAcompanhando<Map<String, dynamic>>(
       'aplicativo',
-      {
-        'metodo': metodo,
-        'parametros': parametros,
-        if (arquivo != null) 'arquivo': arquivo,
-        if (porFicha) 'transferencia': true,
-        if (porFicha) 'nome': _nomeDoArquivo(destino),
-      },
+      pedido,
       aoAvisar: aoAvisar,
     );
     return _receberArquivo(resposta, argumentos) as T;
@@ -108,17 +116,15 @@ const _entradas = {
   'clientes.importar_planilha': 'origem',
 };
 
-/// O conteúdo (base64) do arquivo que a operação leva, tirado dos parâmetros.
-String? _arquivoDaOperacao(String metodo, Map<String, Object?> parametros) {
+/// O conteúdo do arquivo que a operação leva, tirado dos parâmetros. Sem teto de tamanho: o
+/// grande sobe aos pedaços (envio_aos_pedacos.dart); a tela já avisou ao escolher.
+Uint8List? _arquivoDaOperacao(String metodo, Map<String, Object?> parametros) {
   final campo = _entradas[metodo];
   if (campo == null) return null;
   final nome = parametros.remove(campo);
   final dados = nome is String ? arquivoEscolhido(nome) : null;
   if (dados == null) throw ErroNucleo('ValueError', 'Selecione o arquivo.');
-  if (dados.length > 3 * 1024 * 1024) {
-    throw ErroNucleo('ValueError', 'O arquivo excede 3 MB, limite de envio ao servidor.');
-  }
-  return base64Encode(dados);
+  return dados;
 }
 
 /// Destino de um arquivo que a página guarda em vez de baixar, para juntar num .zip só

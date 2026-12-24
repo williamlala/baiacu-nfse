@@ -28,8 +28,12 @@ export '../acesso/nucleo_servidor_web.dart' show descartarGuardados;
 /// Escolher outro com o mesmo nome troca o conteúdo: vale o último escolhido.
 final _escolhidos = <String, Uint8List>{};
 
-/// Teto do que a página lê de uma vez (o servidor recebe até 3 MB por operação).
-const _maximo = 16 * 1024 * 1024;
+/// A partir deste tamanho o arquivo é "grande": quem escolheu é avisado de que o envio pode
+/// demorar (não há teto; o servidor recebe aos pedaços).
+const arquivoGrande = 10 * 1024 * 1024;
+
+/// Quem avisa do arquivo grande (a casca põe aqui o aviso na tela).
+void Function(String nome, int tamanho)? aoEscolherArquivoGrande;
 
 /// O conteúdo de um arquivo escolhido nesta página (nulo se o nome não veio do "Abrir").
 Uint8List? arquivoEscolhido(String nome) => _escolhidos[nome];
@@ -61,9 +65,7 @@ Future<String?> escolherArquivo({
   entrada.click();
   final arquivo = await escolha.future;
   if (arquivo == null) return null;
-  if (arquivo.size > _maximo) {
-    throw indisponivelNoNavegador('Abrir um arquivo maior que 16 MB');
-  }
+  if (arquivo.size > arquivoGrande) aoEscolherArquivoGrande?.call(arquivo.name, arquivo.size);
   final dados = (await arquivo.arrayBuffer().toDart).toDart.asUint8List();
   _escolhidos[arquivo.name] = dados;
   return arquivo.name;

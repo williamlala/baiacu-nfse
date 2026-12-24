@@ -5,7 +5,6 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 
 import '../app/app.dart';
 import '../app/prestador_novo.dart';
@@ -14,63 +13,8 @@ import '../kit/contorno_campo.dart';
 import '../kit/flet.dart';
 import '../kit/formatos.dart';
 import 'emitir.dart';
-import 'periodo.dart' show abrirVencimento;
-
-// Índice de municípios já normalizado (1x por execução): (nome sem acento, código, nome, UF).
-// A tela NUNCA monta uma lista suspensa com os ~5.570 municípios: a busca é em memória, por
-// digitação.
-List<(String, String, String, String)>? _municipios;
-Map<String, (String, String)>? _municipiosPorCodigo;
-
-(String, String, String, String) _municipio(Object? m) => (
-  termosBusca((m as List)[1] as String).join(' '),
-  m[0] as String,
-  m[1] as String,
-  m[2] as String,
-);
-
-List<(String, String, String, String)> municipiosBusca() => _municipios ??= [
-  for (final m in ja<List>('consulta.municipios')) _municipio(m),
-];
-
-/// código do IBGE -> (nome, UF), montado uma vez.
-Map<String, (String, String)> municipiosPorCodigo() => _municipiosPorCodigo ??=
-    {for (final m in municipiosBusca()) m.$2: (m.$3, m.$4)};
-
-bool _municipiosPedidos = false;
-
-/// Deixa o índice de municípios pronto antes de alguém abrir um cadastro: a lista é lida
-/// pelo núcleo fora da thread da tela e o índice é montado aos poucos, com a tela parada.
-/// (Sem isto, o primeiro cadastro aberto na sessão esperava a leitura inteira.)
-void aquecerMunicipios() {
-  if (_municipios != null || _municipiosPedidos) return;
-  _municipiosPedidos = true;
-  () async {
-    final List<Object?> bruto;
-    try {
-      bruto = await chamar<List>('consulta.municipios');
-    } catch (_) {
-      _municipiosPedidos = false; // quem precisar lê na hora, como sempre
-      return;
-    }
-    final saida = <(String, String, String, String)>[];
-    var i = 0;
-    void fatia() {
-      if (_municipios != null) return; // alguém precisou antes e já leu
-      final relogio = Stopwatch()..start();
-      while (i < bruto.length && relogio.elapsedMicroseconds < 2500) {
-        saida.add(_municipio(bruto[i++]));
-      }
-      if (i < bruto.length) {
-        SchedulerBinding.instance.scheduleTask<void>(fatia, Priority.idle);
-      } else {
-        _municipios = saida;
-      }
-    }
-
-    SchedulerBinding.instance.scheduleTask<void>(fatia, Priority.idle);
-  }();
-}
+import 'municipios.dart';
+import 'servico_extras.dart';
 
 int _numeroDoSlug(String slug) =>
     int.tryParse(slug.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
@@ -170,6 +114,12 @@ Future<void> abrirCliente(
   var docSalvo = editando ? soDoc(fs('documento')) : '';
   var revisaoTomador = form['revisao'] as String?;
   var abaAtual = emLote ? 1 : aba;
+  TabController? abas;
+  void irParaAba(int i) {
+    abas?.animateTo(i);
+    abaAtual = i;
+  }
+
   var carregandoServicos = false;
   var falhaServicos = false;
 
@@ -331,7 +281,7 @@ Future<void> abrirCliente(
         Botao.texto('Cancelar', aoClicar: () => app.fecharEsta(confirmacao), idLayout: 'ClienteForm.botaoCancelar'),
         Botao(
           'Remover',
-          icone: Icons.delete_outline,
+          icone: Icones.excluir,
           aoClicar: () {
             app.fecharEsta(confirmacao);
             remover();
@@ -412,7 +362,6 @@ Future<void> abrirCliente(
 
   final fCmun = d.texto(fs('cMun'));
   final fCep = d.texto(fs('CEP'));
-  final munBusca = municipiosBusca();
   final munPorCod = municipiosPorCodigo();
   final fCidade = d.texto(
     (fs('cMun').isNotEmpty && munPorCod.containsKey(fs('cMun')))
@@ -440,7 +389,7 @@ Future<void> abrirCliente(
     }
   }
 
-  var sugestoes = <(String, String, String)>[]; // (código, nome, UF)
+  var sugestoes = const <Municipio>[];
 
   // ---- campos do serviço (carregados/lidos por carregarServico/coletarServico) ------------ //
   final fServNome = d.texto();
@@ -451,11 +400,6 @@ Future<void> abrirCliente(
   d.aoDescartar(fTribNac.dd.dispose);
   d.aoDescartar(fNbs.dd.dispose);
   final fTribMun = d.texto();
-  var temIntermediario = false;
-  final ddIntermTipo = d.suspensa(valor: 'CNPJ', opcoes: tiposDocumento);
-  final fIntermDoc = d.texto();
-  final fIntermNome = d.texto();
-  final fIntermIm = d.texto();
   final fDesc = d.texto();
   final ddCst = d.suspensa(
     valor: cstOpcoes.first.$1,
@@ -503,26 +447,25 @@ Future<void> abrirCliente(
   final fMun = d.texto();
   var cbContrib = true;
   final ddServico = d.suspensa();
-  // Locação (só no leiaute novo da NFS-e, NT 009): imóvel (cTribNac 99.03.xx) e bens móveis
-  // (99.04.01). As listas crescem e encolhem com os botões da aba.
-  final fLocMun = d.texto();
-  final fLocCoprop = d.texto();
-  final fLocVenc = d.texto();
-  var vencAutomatico = false;
-  var vencDia = 10;
-  var vencMeses = 1;
-  var vencManualLoc = '';
-  var vencManualCond = '';
-  final unidades = <_Unidade>[];
-  final bens = <_Bem>[];
   bool eImovel() => (fTribNac.dd.valor ?? '').startsWith('9903');
   bool eBemMovel() => (fTribNac.dd.valor ?? '') == '990401';
   // Condomínio (cTribNac 99.05.01): usa o município e as unidades do imóvel; o valor da nota e
-  // os descontos são a soma das cobranças e dos descontos daqui.
-  final fCondVenc = d.texto();
-  final cobrancas = <_Cobranca>[];
-  final descontosCond = <_DescontoCond>[];
+  // os descontos são a soma das cobranças e dos descontos.
   bool eCondominio() => (fTribNac.dd.valor ?? '').startsWith('9905');
+  // Intermediário, locação de imóvel (99.03), condomínio (99.05) e bens móveis (99.04.01): o
+  // mesmo editor do "Mais campos" do Emitir (servico_extras.dart), só no leiaute novo (NT 009).
+  final extras = ExtrasServico(
+    app: app,
+    redesenhar: d.atualizar,
+    onde: 'cadastro do serviço',
+    // O município do imóvel e o local da operação são o mesmo.
+    aoMudarMunicipio: (m) {
+      if (eImovel() || eCondominio()) fLocPrest.text = m;
+    },
+  );
+  d.aoDescartar(extras.descartar);
+  final fLocMun = extras.fLocMun;
+  final fLocCoprop = extras.fLocCoprop;
   // Operações 99.xx (locação, cessão, condomínio) não têm ISSQN: a SEFIN só aceita
   // "4 - Não Incidência" sem retenção (E0532/E0580). A tela escolhe e trava os dois campos.
   bool semIssqn() => (fTribNac.dd.valor ?? '').startsWith('99');
@@ -597,7 +540,7 @@ Future<void> abrirCliente(
       contribZero = false;
     }
     if (!editaDados)
-      sugestoes = []; // sem sugestões clicáveis com os dados travados
+      sugestoes = const []; // sem sugestões clicáveis com os dados travados
     // Catálogos: lista inteira só com o serviço em edição.
     for (final c in [fTribNac, fNbs]) {
       if (editaServ && temServico() ? c.encher() : c.enxugar()) c.dd.avisar();
@@ -629,7 +572,17 @@ Future<void> abrirCliente(
 
   // Recalcula após mudanças nos campos ou quando o filtro limpa uma seleção.
   var avisosTributos = <String>[];
+
+  /// O que a classificação faz com as alíquotas do IBS e da CBS; '' sem ela.
+  var explicacaoIbsCbs = '';
   void recalcularAvisosTributos() {
+    try {
+      explicacaoIbsCbs = ja<String>('catalogo.explicacao_ibs_cbs', {
+        'cclasstrib': ddRtcClasse.valor ?? '',
+      });
+    } catch (_) {
+      explicacaoIbsCbs = '';
+    }
     try {
       avisosTributos = ja<List>('catalogo.avisos_correlacao', {
         ...tabelasRtc,
@@ -695,6 +648,7 @@ Future<void> abrirCliente(
     } catch (_) {
       compat = const {};
     }
+    if (fNbs.limitar(compativeis('nbs'))) fNbs.dd.avisar();
   }
 
   void filtrarTributos(String? classe) {
@@ -703,112 +657,6 @@ Future<void> abrirCliente(
     classes(classe);
   }
 
-
-  String vencimentoAutomaticoIso() =>
-      ja<String>('cadastro.calcular_vencimento', {
-        'referencia': DateTime.now().toIso8601String().substring(0, 10),
-        'dia': vencDia,
-        'meses': vencMeses,
-      });
-
-  void atualizarVencimentoVisual() {
-    if (vencAutomatico) {
-      if (vencDia < 1 || vencDia > 31 || vencMeses < 0 || vencMeses > 12) {
-        fLocVenc.clear();
-        fCondVenc.clear();
-        return;
-      }
-      final visual = dataIsoParaBr(vencimentoAutomaticoIso());
-      fLocVenc.text = visual;
-      fCondVenc.text = visual;
-    } else {
-      fLocVenc.text = dataIsoParaBr(vencManualLoc);
-      fCondVenc.text = dataIsoParaBr(vencManualCond);
-    }
-  }
-
-  void configurarVencimento() {
-    var ligado = vencAutomatico;
-    late final Dialogo config;
-    late final Suspensa dia;
-    late final Suspensa meses;
-    config = Dialogo(
-      titulo: (_) => textoTitulo('Configurar vencimento'),
-      largura: 460,
-      conteudo: (_) => col([
-        Marcar(
-          valor: ligado,
-          rotulo: 'Calcular vencimento automaticamente',
-          aoMudar: (v) {
-            ligado = v == true;
-            config.atualizar();
-          },
-          idLayout: 'Vencimento.automatico',
-        ),
-        ListaSuspensa(
-          estado: dia,
-          rotulo: 'Todo dia',
-          largura: 130,
-          desabilitado: !ligado,
-          idLayout: 'Vencimento.dia',
-        ),
-        ListaSuspensa(
-          estado: meses,
-          rotulo: 'Mês de vencimento',
-          largura: 400,
-          desabilitado: !ligado,
-          idLayout: 'Vencimento.meses',
-        ),
-        const Tx(
-          'A referência é o mês da competência do aluguel. Dias que não existirem serão ajustados ao último dia do mês.',
-          tam: Letra.apoio, idLayout: 'Texto.cliente_form.explicacaoReferencia',
-        ),
-      ], justa: true),
-      acoes: (_) => [
-        Botao.texto('Cancelar', aoClicar: () => app.fecharEsta(config), idLayout: 'ClienteForm.botaoCancelar3'),
-        Botao(
-          'Salvar',
-          icone: Icons.save,
-          aoClicar: () {
-            if (!vencAutomatico) {
-              vencManualLoc = dataBrParaIso(fLocVenc.text);
-              vencManualCond = dataBrParaIso(fCondVenc.text);
-            }
-            vencAutomatico = ligado;
-            vencDia = int.tryParse(dia.valor ?? '') ?? 10;
-            vencMeses = int.tryParse(meses.valor ?? '') ?? 1;
-            atualizarVencimentoVisual();
-            app.fecharEsta(config);
-            d.atualizar();
-          },
-          idLayout: 'ClienteForm.botaoSalvar2',
-        ),
-      ],
-      idLayout: 'Vencimento.configuracao',
-    );
-    dia = config.suspensa(
-      valor: '$vencDia',
-      opcoes: [for (var i = 1; i <= 31; i++) Opcao('$i', '$i')],
-    );
-    meses = config.suspensa(
-      valor: '$vencMeses',
-      opcoes: [
-        const Opcao('0', 'Do mesmo mês da competência'),
-        const Opcao('1', 'Do mês subsequente'),
-        for (var i = 2; i <= 12; i++)
-          Opcao('$i', '$i meses após a competência'),
-      ],
-    );
-    app.mostrarDialogo(config);
-  }
-
-  void escolherVencimento(bool locacao) {
-    final campo = locacao ? fLocVenc : fCondVenc;
-    abrirVencimento(app, lerDataDoCampo(campo.text) ?? DateTime.now(), (data) {
-      campo.text = diaBr(data);
-      d.atualizar();
-    });
-  }
 
   /// Preenche os campos de serviço + tributação a partir de um serviço.
   void carregarServico(Map<String, dynamic> sf) {
@@ -820,18 +668,6 @@ Future<void> abrirCliente(
     fLocPrest.text = s('cLocPrestacao');
     fTribNac.por(s('cTribNac'));
     fTribMun.text = s('cTribMun');
-    temIntermediario = [
-      s('interm_documento'),
-      s('interm_xNome'),
-      s('interm_IM'),
-    ].any((v) => v.trim().isNotEmpty);
-    ddIntermTipo.por(s('interm_tipo').isEmpty ? 'CNPJ' : s('interm_tipo'));
-    fIntermDoc.text = mascaraDocumento(
-      s('interm_documento'),
-      ddIntermTipo.valor,
-    );
-    fIntermNome.text = s('interm_xNome');
-    fIntermIm.text = s('interm_IM');
     fNbs.por(s('cNBS'));
     fDesc.text = ja<String>('texto.limpar_descricao', {
       'valor': _cima(s('xDescServ')),
@@ -870,40 +706,7 @@ Future<void> abrirCliente(
         temServico() &&
         (s('incluir_contrib').isEmpty ? '1' : s('incluir_contrib')).trim() !=
             '0';
-    fLocMun.text = s('loc_cMun');
-    fLocCoprop.text = copropriedadeVirgula(
-      s('loc_pCopropriedade').replaceAll('.', ','),
-    );
-    vencAutomatico = sf['venc_automatico'] == true;
-    vencDia = (sf['venc_dia'] as num?)?.toInt() ?? 10;
-    vencMeses = (sf['venc_meses'] as num?)?.toInt() ?? 1;
-    vencManualLoc = s('loc_dVencOrig');
-    vencManualCond = s('cond_dVencOrig');
-    unidades
-      ..clear()
-      ..addAll([
-        for (final u in (sf['loc_unidades'] as List?) ?? const [])
-          _Unidade(d, Map<String, dynamic>.from(u as Map)),
-      ]);
-    bens
-      ..clear()
-      ..addAll([
-        for (final x in (sf['bens_moveis'] as List?) ?? const [])
-          _Bem(d, Map<String, dynamic>.from(x as Map)),
-      ]);
-    atualizarVencimentoVisual();
-    cobrancas
-      ..clear()
-      ..addAll([
-        for (final x in (sf['cond_cobrancas'] as List?) ?? const [])
-          _Cobranca(d, Map<String, dynamic>.from(x as Map)),
-      ]);
-    descontosCond
-      ..clear()
-      ..addAll([
-        for (final x in (sf['cond_descontos'] as List?) ?? const [])
-          _DescontoCond(d, Map<String, dynamic>.from(x as Map)),
-      ]);
+    extras.carregar(sf);
     // Percentuais exibidos SEMPRE com vírgula (mesmo que a configuração use ponto).
     String pct(String sobra, String herdado) => !temServico()
         ? ''
@@ -946,10 +749,6 @@ Future<void> abrirCliente(
     f['cLocPrestacao'] = fLocPrest.text.trim();
     f['cTribNac'] = (fTribNac.dd.valor ?? '').trim();
     f['cTribMun'] = fTribMun.text.trim();
-    f['interm_tipo'] = ddIntermTipo.valor ?? 'CNPJ';
-    f['interm_documento'] = temIntermediario ? soDoc(fIntermDoc.text) : '';
-    f['interm_xNome'] = temIntermediario ? fIntermNome.text.trim() : '';
-    f['interm_IM'] = temIntermediario ? fIntermIm.text.trim() : '';
     f['xDescServ'] = _cima(fDesc.text);
     f['cNBS'] = (fNbs.dd.valor ?? '').trim();
     f['rtc_plataforma_digital'] = plataformaDigital;
@@ -986,22 +785,7 @@ Future<void> abrirCliente(
     f['vRetIRRF_manual'] = (atual?['vRetIRRF_manual'] as String?) ?? '';
     f['vRetCSLL_manual'] = (atual?['vRetCSLL_manual'] as String?) ?? '';
     f['ret_abate_desconto'] = (atual?['ret_abate_desconto'] as String?) ?? '1';
-    // O núcleo só guarda os dados de locação quando o código de tributação é de locação.
-    f['loc_cMun'] = fLocMun.text.trim();
-    f['loc_pCopropriedade'] = fLocCoprop.text.trim();
-    f['loc_dVencOrig'] = vencAutomatico
-        ? vencManualLoc
-        : dataBrParaIso(fLocVenc.text.trim());
-    f['venc_automatico'] = vencAutomatico;
-    f['venc_dia'] = vencDia;
-    f['venc_meses'] = vencMeses;
-    f['loc_unidades'] = [for (final u in unidades) u.mapa()];
-    f['bens_moveis'] = [for (final x in bens) x.mapa()];
-    f['cond_dVencOrig'] = vencAutomatico
-        ? vencManualCond
-        : dataBrParaIso(fCondVenc.text.trim());
-    f['cond_cobrancas'] = [for (final x in cobrancas) x.mapa()];
-    f['cond_descontos'] = [for (final x in descontosCond) x.mapa()];
+    extras.gravar(f);
     // Descontos da nota: como o valor, são da tela Emitir — aqui só se preserva o que havia.
     // No condomínio os três saem das listas acima (o núcleo soma): não vai valor avulso.
     final cond = eCondominio();
@@ -1181,7 +965,7 @@ Future<void> abrirCliente(
         ),
         Botao(
           'Excluir',
-          icone: Icons.delete_forever,
+          icone: Icones.excluir,
           cor: Colors.white,
           fundo: Colors.red.shade700,
           aoClicar: confirmar,
@@ -1213,7 +997,7 @@ Future<void> abrirCliente(
       if (((dados['uf'] as String?) ?? '').isNotEmpty)
         fUf.text = _cima(dados['uf'] as String);
     }
-    sugestoes = []; // preenchimento automático dispensa as sugestões
+    sugestoes = const []; // preenchimento automático dispensa as sugestões
   }
 
   void aplicarBusca(Map dados, bool cnpj, String esperado) {
@@ -1340,6 +1124,11 @@ Future<void> abrirCliente(
         return;
       }
       final form = coletarServico();
+      final faltas = parcelasIncompletas(form);
+      if (faltas.isNotEmpty) {
+        extras.mostrarIncompleta(faltas);
+        return;
+      }
       salvandoLote = true;
       try {
         final List erros;
@@ -1468,7 +1257,17 @@ Future<void> abrirCliente(
     }
     if (comServ) {
       if (temServico()) servicos[slugAtual] = coletarServico();
-      // O cadastro guarda o preenchimento parcial; a emissão faz a validação fiscal completa.
+      // O cadastro guarda o preenchimento parcial; a emissão faz a validação fiscal completa. Só
+      // a parcela fora da base incompleta não é salva, em nenhum serviço do cliente.
+      for (final s in [if (temServico()) slugAtual, ...ordem]) {
+        final faltas = parcelasIncompletas(servicos[s] ?? const {});
+        if (faltas.isEmpty || erros.isNotEmpty) continue;
+        if (s != slugAtual) trocarPara(s);
+        irParaAba(1);
+        d.atualizar();
+        extras.mostrarIncompleta(faltas);
+        return;
+      }
     }
     if (erros.isNotEmpty) {
       app.toast('Corrija: ${erros.join('; ')}', erro: true);
@@ -1815,27 +1614,7 @@ Future<void> abrirCliente(
               travado: t,
               mascara: _cima,
               aoMudar: (v) {
-                final termo = termosBusca(v).join(' ');
-                final achou = <(String, String, String)>[];
-                if (termo.length >= 2) {
-                  for (final (norm, cod, nome, uf) in munBusca) {
-                    // 1º: começa com o termo
-                    if (norm.startsWith(termo)) {
-                      achou.add((cod, nome, uf));
-                      if (achou.length >= 8) break;
-                    }
-                  }
-                  if (achou.length < 8) {
-                    for (final (norm, cod, nome, uf) in munBusca) {
-                      // 2º: contém o termo
-                      if (norm.contains(termo) && !norm.startsWith(termo)) {
-                        achou.add((cod, nome, uf));
-                        if (achou.length >= 8) break;
-                      }
-                    }
-                  }
-                }
-                sugestoes = achou;
+                sugestoes = v.trim().length < 2 ? const [] : pesquisarMunicipios(v, limite: 8);
                 d.atualizar();
               },
             ),
@@ -1851,7 +1630,7 @@ Future<void> abrirCliente(
             ),
             campo(
               fCmun,
-              'cMun (IBGE)',
+              'Cód. Muni. (cMun)',
               TamanhosDadosCliente.campoCMunIBGE,
               travado: t,
               mascara: soNumeros(7),
@@ -1876,7 +1655,7 @@ Future<void> abrirCliente(
             cor: Colors.white,
             child: col(
               [
-                for (final (cod, nome, uf) in sugestoes)
+                for (final (_, cod, nome, uf) in sugestoes)
                   Botao.texto(
                     null,
                     filho: Tx(
@@ -1891,7 +1670,7 @@ Future<void> abrirCliente(
                       fCidade.text = _cima(n);
                       fUf.text = u;
                       fCmun.text = cod;
-                      sugestoes = [];
+                      sugestoes = const [];
                       d.atualizar();
                     },
                     largura: TamanhosDadosCliente.botaoNull.largura,
@@ -2116,7 +1895,7 @@ Future<void> abrirCliente(
         if (!t)
           Botao.texto(
             'Adicionar contato',
-            icone: Icons.add,
+            icone: Icones.incluir,
             aoClicar: () {
               if (informacoes.any(
                 (c) => !c.principal && c.valor.text.trim().isEmpty,
@@ -2198,557 +1977,17 @@ Future<void> abrirCliente(
           }
         }
         atualizarCompatibilidade();
+        if (identical(c, fTribNac) && fNbs.fora) {
+          // Virou aluguel com o NBS de outro serviço, que a SEFIN recusa: escolhe-se de novo.
+          fNbs.por('');
+          fNbs.dd.avisar();
+          atualizarCompatibilidade();
+        }
         filtrarTributos(ddRtcClasse.valor);
         d.atualizar(); // o código de tributação decide se os blocos de locação aparecem
       },
     );
     final cinza = Colors.grey.shade600;
-    // Limite de tamanho SEM o contador embaixo do campo (ele desalinharia a linha).
-    String Function(String) ate(int n, {bool maiusculo = false}) => (s) {
-      final v = maiusculo ? s.toUpperCase() : s;
-      return v.length > n ? v.substring(0, n) : v;
-    };
-    // ---- locação de imóvel: uma faixa por unidade, com as parcelas que saem da base ---------- //
-    List<Widget> blocoImovel({required bool locacao}) => [
-      divisor(),
-      negrito(locacao ? 'Locação de imóvel' : 'Condomínio'),
-      Tx(
-        locacao
-            ? 'O valor total do aluguel sai do valor da nota e do percentual de copropriedade '
-                  '(100% quando há um só locador).'
-            : 'O valor da nota é a soma das cobranças abaixo; os descontos da nota, a soma dos '
-                  'descontos abaixo.',
-        tam: Letra.apoio,
-        cor: cinza,
-        largura: TamanhosServicosTributos
-            .rotuloLocacaoLeiauteNovoDaNFSENT009
-            .largura,
-        altura:
-            TamanhosServicosTributos.rotuloLocacaoLeiauteNovoDaNFSENT009.altura,
-        idLayout:
-            'TamanhosServicosTributos.rotuloLocacaoLeiauteNovoDaNFSENT009',
-      ),
-      lin(
-        [
-          campo(
-            fLocMun,
-            'Município do imóvel (IBGE)',
-            TamanhosServicosTributos.campoMunicipioDoImovelIBGE,
-            travado: t,
-            mascara: soNumeros(7),
-            aoMudar: (_) {
-              if (eImovel() || eCondominio()) {
-                fLocPrest.text = fLocMun.text.trim();
-              }
-            },
-          ),
-          if (locacao)
-            campo(
-              fLocCoprop,
-              'Copropriedade',
-              TamanhosServicosTributos.campoCopropriedade,
-              travado: t,
-              pct: true,
-              mascara: copropriedadeVirgula,
-              dica: '100,00',
-              dicaMouse:
-                  'Participação do locador: de 0 a 100%, com até duas casas decimais. Um único locador: 100%.',
-            ),
-          lin(
-            [
-              CampoTexto(
-                controle: locacao ? fLocVenc : fCondVenc,
-                rotulo: 'Vencimento original (dd/mm/aaaa)',
-                largura: TamanhosServicosTributos
-                    .campoVencimentoOriginalAAAAMMDD
-                    .largura,
-                altura: TamanhosServicosTributos
-                    .campoVencimentoOriginalAAAAMMDD
-                    .altura,
-                desabilitado: t || vencAutomatico,
-                somenteLeitura: true,
-                sufixo: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if ((locacao ? fLocVenc : fCondVenc).text.isNotEmpty &&
-                        !vencAutomatico)
-                      BotaoIcone(
-                        Icons.clear,
-                        dica: 'Limpar vencimento',
-                        desabilitado: t,
-                        aoClicar: () {
-                          (locacao ? fLocVenc : fCondVenc).clear();
-                          d.atualizar();
-                        },
-                        idLayout: 'ClienteForm.botaoIconeLimparVencimento',
-                      ),
-                    BotaoIcone(
-                      Icons.calendar_month,
-                      dica: 'Escolher no calendário',
-                      desabilitado: t || vencAutomatico,
-                      aoClicar: () => escolherVencimento(locacao),
-                      idLayout: 'ClienteForm.botaoIconeEscolherNoCalendario',
-                    ),
-                  ],
-                ),
-                idLayout:
-                    'TamanhosServicosTributos.campoVencimentoOriginalAAAAMMDD',
-                dicaMouse: locacao
-                    ? (vencAutomatico
-                          ? 'Vencimento automático pela competência do aluguel. Esta é uma prévia para o mês atual; a emissão usa a competência efetiva.'
-                          : 'Data limite original para pagar este aluguel. Ex.: aluguel de outubro vence em 10/11. Não é o fim do contrato.')
-                    : 'Data limite original para pagar esta cobrança do condomínio.',
-              ),
-              Botao.contorno(
-                'Config. venc.',
-                largura: 142,
-                icone: Icons.settings,
-                desabilitado: t,
-                aoClicar: configurarVencimento,
-                idLayout: 'Vencimento.abrirConfiguracao',
-              ),
-            ],
-            justa: true,
-            idLayout: 'Vencimento.campoEConfiguracao',
-          ),
-        ],
-        quebra: true,
-        idLayout: 'Grupo.cliente_form.lin.7',
-      ),
-      for (final (i, u) in unidades.indexed) ...[
-        lin([
-          negrito('Unidade ${i + 1}'),
-          Botao.texto(
-            'Remover unidade',
-            icone: Icons.delete_outline,
-            desabilitado: t,
-            aoClicar: () {
-              unidades.removeAt(i);
-              d.atualizar();
-            },
-            largura: TamanhosServicosTributos.botaoRemoverUnidade.largura,
-            altura: TamanhosServicosTributos.botaoRemoverUnidade.altura,
-            idLayout: 'TamanhosServicosTributos.botaoRemoverUnidade',
-          ),
-        ], idLayout: 'Grupo.cliente_form.lin.8'),
-        Tx(
-          'Identifique a unidade pelo código CIB ou pelo endereço (um dos dois).',
-          tam: Letra.apoio,
-          cor: cinza,
-          largura: TamanhosServicosTributos
-              .rotuloIdentifiqueAUnidadePeloCodigoCIBOuPelo
-              .largura,
-          altura: TamanhosServicosTributos
-              .rotuloIdentifiqueAUnidadePeloCodigoCIBOuPelo
-              .altura,
-          idLayout:
-              'TamanhosServicosTributos.rotuloIdentifiqueAUnidadePeloCodigoCIBOuPelo',
-        ),
-        lin(
-          [
-            campo(
-              u.insc,
-              'Inscrição imobiliária (IPTU)',
-              TamanhosServicosTributos.campoInscricaoImobiliariaIPTU,
-              travado: t,
-              mascara: ate(30),
-            ),
-            campo(
-              u.cib,
-              'Código CIB',
-              TamanhosServicosTributos.campoCodigoCIB,
-              travado: t,
-              dicaMouse:
-                  'Identificador nacional do imóvel no Cadastro Imobiliário Brasileiro (7 caracteres + dígito verificador, ex.: A3N8Z4F-Y). Não é a matrícula nem a inscrição do IPTU. Se não tiver CIB, use o endereço.',
-              // 9 = os 8 caracteres e o hífen opcional da máscara AAAAAAA-D; o núcleo remove o hífen.
-              mascara: ate(9, maiusculo: true),
-            ),
-          ],
-          quebra: true,
-          idLayout: 'Grupo.cliente_form.lin.9',
-        ),
-        lin(
-          [
-            campo(
-              u.cep,
-              'CEP',
-              TamanhosServicosTributos.campoCEP,
-              travado: t,
-              mascara: soNumeros(8),
-            ),
-            campo(
-              u.lgr,
-              'Logradouro',
-              TamanhosServicosTributos.campoLogradouro,
-              travado: t,
-              mascara: maiusculas,
-            ),
-            campo(
-              u.nro,
-              'Número',
-              TamanhosServicosTributos.campoNumero,
-              travado: t,
-            ),
-            campo(
-              u.cpl,
-              'Complemento',
-              TamanhosServicosTributos.campoComplemento,
-              travado: t,
-              mascara: maiusculas,
-            ),
-            campo(
-              u.bairro,
-              'Bairro',
-              TamanhosServicosTributos.campoBairro,
-              travado: t,
-              mascara: maiusculas,
-            ),
-          ],
-          quebra: true,
-          idLayout: 'Grupo.cliente_form.lin.10',
-        ),
-        if (locacao)
-          for (final (j, a) in u.ajustes.indexed)
-            lin(
-              [
-                lista(
-                  a.tipo,
-                  'Parcela fora da base do IBS/CBS',
-                  TamanhosServicosTributos.campoParcelaForaDaBaseDoIBSCBS,
-                  travado: t,
-                  aoSelecionar: (_) => d.atualizar(),
-                ),
-                if (a.tipo.valor == '99')
-                  campo(
-                    a.descricao,
-                    'Descrição da parcela',
-                    TamanhosServicosTributos.campoDescricaoDaParcela,
-                    travado: t,
-                    mascara: ate(150),
-                  ),
-                campo(
-                  a.valor,
-                  r'Valor (R$)',
-                  TamanhosServicosTributos.campoValorR,
-                  travado: t,
-                  mascara: pctVirgula,
-                ),
-                // Só o ícone: com o texto, o botão não cabia na linha e ia sozinho para a de
-                // baixo, onde parecia remover a unidade inteira.
-                BotaoIcone(
-                  Icons.delete_outline,
-                  dica: 'Remover parcela',
-                  desabilitado: t,
-                  aoClicar: () {
-                    u.ajustes.removeAt(j);
-                    d.atualizar();
-                  },
-                  idLayout: 'TamanhosServicosTributos.botaoRemover',
-                ),
-              ],
-              quebra: true,
-              idLayout: 'Grupo.cliente_form.lin.11',
-            ),
-        if (locacao)
-          Botao.texto(
-            'Parcela fora da base (IPTU, condomínio…)',
-            icone: Icons.add,
-            desabilitado: t || u.ajustes.length >= 1000,
-            aoClicar: () {
-              u.ajustes.add(_Ajuste(d, const {}));
-              d.atualizar();
-            },
-            largura: TamanhosServicosTributos
-                .botaoParcelaForaDaBaseIPTUCondominio
-                .largura,
-            altura: TamanhosServicosTributos
-                .botaoParcelaForaDaBaseIPTUCondominio
-                .altura,
-            idLayout:
-                'TamanhosServicosTributos.botaoParcelaForaDaBaseIPTUCondominio',
-          ),
-      ],
-      Botao.contorno(
-        'Adicionar unidade',
-        icone: Icons.add,
-        desabilitado: t || unidades.length >= 99,
-        aoClicar: () {
-          unidades.add(_Unidade(d, const {}));
-          d.atualizar();
-        },
-        largura: TamanhosServicosTributos.botaoAdicionarUnidade.largura,
-        altura: TamanhosServicosTributos.botaoAdicionarUnidade.altura,
-        idLayout: 'TamanhosServicosTributos.botaoAdicionarUnidade',
-      ),
-    ];
-    // ---- condomínio: cobranças (a soma é o valor da nota) e descontos ------------------------ //
-    List<Widget> blocoCobrancas() => [
-      negrito('Cobranças'),
-      for (final (i, x) in cobrancas.indexed) ...[
-        lin(
-          [
-            lista(
-              x.tipo,
-              'Tipo de cobrança',
-              TamanhosServicosTributos.campoTipoDeCobranca,
-              travado: t,
-              aoSelecionar: (_) {
-                x.acertarDetalhes();
-                d.atualizar();
-              },
-            ),
-            if (x.tipo.valor == '99')
-              campo(
-                x.descricao,
-                'Descrição da cobrança',
-                TamanhosServicosTributos.campoDescricaoDaCobranca,
-                travado: t,
-                mascara: ate(150),
-              ),
-            // Com detalhamento, o valor da cobrança é a soma dos itens: só se vê.
-            campo(
-              x.valor,
-              r'Valor (R$)',
-              TamanhosServicosTributos.campoValorR2,
-              travado: t || x.detalhes.isNotEmpty,
-              mascara: pctVirgula,
-              aoMudar: (_) => d.atualizar(),
-            ),
-            comDica(
-              'Opcional: reparte esta cobrança em itens (energia, água, IPTU…). O valor da cobrança '
-              'passa a ser a soma deles.',
-              Botao.texto(
-                'Detalhar',
-                icone: Icons.playlist_add,
-                desabilitado: t || x.detalhes.length >= 20,
-                aoClicar: () {
-                  x.detalhes.add(_Detalhe(d, const {}, x.tipo.valor));
-                  d.atualizar();
-                },
-                largura: TamanhosServicosTributos.botaoDetalhar.largura,
-                altura: TamanhosServicosTributos.botaoDetalhar.altura,
-                idLayout: 'TamanhosServicosTributos.botaoDetalhar',
-              ),
-            ),
-            Botao.texto(
-              'Remover',
-              icone: Icons.delete_outline,
-              desabilitado: t,
-              aoClicar: () {
-                cobrancas.removeAt(i);
-                d.atualizar();
-              },
-              largura: TamanhosServicosTributos.botaoRemover2.largura,
-              altura: TamanhosServicosTributos.botaoRemover2.altura,
-              idLayout: 'TamanhosServicosTributos.botaoRemover2',
-            ),
-          ],
-          quebra: true,
-          idLayout: 'Grupo.cliente_form.lin.12',
-        ),
-        for (final (j, y) in x.detalhes.indexed)
-          Ct(
-            padding: const EdgeInsets.only(left: 28),
-            child: lin(
-              [
-                lista(
-                  y.tipo,
-                  'Tipo de detalhe',
-                  TamanhosServicosTributos.campoTipoDeDetalhe,
-                  travado: t,
-                  aoSelecionar: (_) => d.atualizar(),
-                ),
-                if (y.tipo.valor == '999')
-                  campo(
-                    y.descricao,
-                    'Descrição do detalhe',
-                    TamanhosServicosTributos.campoDescricaoDoDetalhe,
-                    travado: t,
-                    mascara: ate(150),
-                  ),
-                campo(
-                  y.valor,
-                  r'Valor do item (R$)',
-                  TamanhosServicosTributos.campoValorDoItemR,
-                  travado: t,
-                  mascara: pctVirgula,
-                  aoMudar: (_) {
-                    x.somar();
-                    d.atualizar();
-                  },
-                ),
-                Botao.texto(
-                  'Remover item',
-                  icone: Icons.delete_outline,
-                  desabilitado: t,
-                  aoClicar: () {
-                    x.detalhes.removeAt(j);
-                    x.somar();
-                    d.atualizar();
-                  },
-                  largura: TamanhosServicosTributos.botaoRemoverItem.largura,
-                  altura: TamanhosServicosTributos.botaoRemoverItem.altura,
-                  idLayout: 'TamanhosServicosTributos.botaoRemoverItem',
-                ),
-              ],
-              quebra: true,
-              idLayout: 'Grupo.cliente_form.lin.13',
-            ),
-          ),
-      ],
-      lin(
-        [
-          Botao.contorno(
-            'Adicionar cobrança',
-            icone: Icons.add,
-            desabilitado: t || cobrancas.length >= 20,
-            aoClicar: () {
-              cobrancas.add(_Cobranca(d, const {}));
-              d.atualizar();
-            },
-            largura: TamanhosServicosTributos.botaoAdicionarCobranca.largura,
-            altura: TamanhosServicosTributos.botaoAdicionarCobranca.altura,
-            idLayout: 'TamanhosServicosTributos.botaoAdicionarCobranca',
-          ),
-          Tx(
-            'Valor da nota: ${decimalBrl(_somaDe(cobrancas.map((x) => x.valor.text)))}',
-            tam: Letra.apoio,
-            cor: cinza,
-            largura: TamanhosServicosTributos
-                .rotuloValorDaNotaDecimalBrlSomaDeCobrancasMapX
-                .largura,
-            altura: TamanhosServicosTributos
-                .rotuloValorDaNotaDecimalBrlSomaDeCobrancasMapX
-                .altura,
-            idLayout:
-                'TamanhosServicosTributos.rotuloValorDaNotaDecimalBrlSomaDeCobrancasMapX',
-          ),
-        ],
-        quebra: true,
-        idLayout: 'Grupo.cliente_form.lin.14',
-      ),
-      negrito('Descontos do condomínio'),
-      for (final (i, x) in descontosCond.indexed)
-        lin(
-          [
-            lista(
-              x.tipo,
-              'Tipo de desconto',
-              TamanhosServicosTributos.campoTipoDeDesconto,
-              travado: t,
-            ),
-            campo(
-              x.descricao,
-              'Descrição do desconto',
-              TamanhosServicosTributos.campoDescricaoDoDesconto,
-              travado: t,
-              mascara: ate(150),
-            ),
-            campo(
-              x.valor,
-              r'Valor (R$)',
-              TamanhosServicosTributos.campoValorR3,
-              travado: t,
-              mascara: pctVirgula,
-            ),
-            Botao.texto(
-              'Remover',
-              icone: Icons.delete_outline,
-              desabilitado: t,
-              aoClicar: () {
-                descontosCond.removeAt(i);
-                d.atualizar();
-              },
-              largura: TamanhosServicosTributos.botaoRemover3.largura,
-              altura: TamanhosServicosTributos.botaoRemover3.altura,
-              idLayout: 'TamanhosServicosTributos.botaoRemover3',
-            ),
-          ],
-          quebra: true,
-          idLayout: 'Grupo.cliente_form.lin.15',
-        ),
-      Botao.contorno(
-        'Adicionar desconto',
-        icone: Icons.add,
-        desabilitado: t || descontosCond.length >= 10,
-        aoClicar: () {
-          descontosCond.add(_DescontoCond(d, const {}));
-          d.atualizar();
-        },
-        largura: TamanhosServicosTributos.botaoAdicionarDesconto.largura,
-        altura: TamanhosServicosTributos.botaoAdicionarDesconto.altura,
-        idLayout: 'TamanhosServicosTributos.botaoAdicionarDesconto',
-      ),
-    ];
-    // ---- locação de bens móveis: uma linha por bem ------------------------------------------- //
-    List<Widget> blocoBens() => [
-      divisor(),
-      negrito('Bens móveis locados'),
-      Tx(
-        'Leiaute novo da NFS-e (NT 009). Informe cada bem locado.',
-        tam: Letra.apoio,
-        cor: cinza,
-        largura: TamanhosServicosTributos
-            .rotuloLeiauteNovoDaNFSENT009Informe
-            .largura,
-        altura:
-            TamanhosServicosTributos.rotuloLeiauteNovoDaNFSENT009Informe.altura,
-        idLayout:
-            'TamanhosServicosTributos.rotuloLeiauteNovoDaNFSENT009Informe',
-      ),
-      for (final (i, x) in bens.indexed)
-        lin(
-          [
-            campo(
-              x.ncm,
-              'NCM',
-              TamanhosServicosTributos.campoNCM,
-              travado: t,
-              mascara: soNumeros(8),
-            ),
-            campo(
-              x.descricao,
-              'Descrição do bem',
-              TamanhosServicosTributos.campoDescricaoDoBem,
-              travado: t,
-              mascara: ate(150),
-            ),
-            campo(
-              x.quantidade,
-              'Quantidade',
-              TamanhosServicosTributos.campoQuantidade,
-              travado: t,
-              mascara: soNumeros(3),
-            ),
-            Botao.texto(
-              'Remover',
-              icone: Icons.delete_outline,
-              desabilitado: t,
-              aoClicar: () {
-                bens.removeAt(i);
-                d.atualizar();
-              },
-              largura: TamanhosServicosTributos.botaoRemover4.largura,
-              altura: TamanhosServicosTributos.botaoRemover4.altura,
-              idLayout: 'TamanhosServicosTributos.botaoRemover4',
-            ),
-          ],
-          quebra: true,
-          idLayout: 'Grupo.cliente_form.lin.16',
-        ),
-      Botao.contorno(
-        'Adicionar bem',
-        icone: Icons.add,
-        desabilitado: t || bens.length >= 1000,
-        aoClicar: () {
-          bens.add(_Bem(d, const {}));
-          d.atualizar();
-        },
-        largura: TamanhosServicosTributos.botaoAdicionarBem.largura,
-        altura: TamanhosServicosTributos.botaoAdicionarBem.altura,
-        idLayout: 'TamanhosServicosTributos.botaoAdicionarBem',
-      ),
-    ];
     Widget pct(
       TextEditingController c,
       String rotulo,
@@ -2791,7 +2030,7 @@ Future<void> abrirCliente(
                 padding: const EdgeInsets.fromLTRB(0, 0, 18, 0),
                 child: Botao.contorno(
                   'Novo serviço',
-                  icone: Icons.add,
+                  icone: Icones.incluir,
                   aoClicar: novoServico,
                   largura: TamanhosServicosTributos.botaoNovoServico.largura,
                   altura: TamanhosServicosTributos.botaoNovoServico.altura,
@@ -2827,14 +2066,13 @@ Future<void> abrirCliente(
         negrito('Serviço'),
         lin(
           [
-            campo(
-              fLocPrest,
-              eImovel() || eCondominio()
-                  ? 'Local do imóvel (IBGE)'
-                  : 'Local prestação (IBGE)',
-              TamanhosServicosTributos.campoLocalPrestacaoCMun,
-              travado: t,
-              mascara: soNumeros(7),
+            CampoMunicipio(
+              codigo: fLocPrest,
+              rotulo: eImovel() || eCondominio()
+                  ? 'Local do imóvel (cMun)'
+                  : 'Local de prestação (cMun)',
+              tamanho: TamanhosServicosTributos.campoLocalPrestacaoCMun,
+              desabilitado: t,
               dicaMouse:
                   'Município onde a operação acontece. A cidade do prestador é só uma sugestão; na locação, use a cidade do imóvel.',
               aoMudar: (_) {
@@ -2846,10 +2084,9 @@ Future<void> abrirCliente(
             catalogo(fTribNac, 'Código de Tributação Nacional'),
             campo(
               fTribMun,
-              'Cód. Tribut. Mun. (cTribMun)',
+              'Cód. Trib. Mun. (cTribMun)',
               TamanhosServicosTributos.campoCTribMun,
               travado: t,
-              rotuloNaBorda: 'Trib. Mun. (cTribMun)',
               dicaMouse:
                   'Complemento municipal de 3 dígitos, quando fornecido pela prefeitura. Na locação sem ISSQN, deixe em branco. Não use 000.',
             ),
@@ -2885,77 +2122,14 @@ Future<void> abrirCliente(
               'TamanhosServicosTributos.rotuloOValorDoServicoEInformadoNaTela',
         ),
         divisor(),
-        Marcar(
-          valor: temIntermediario,
-          rotulo: 'Informar intermediário no Brasil (ex.: imobiliária)',
-          desabilitado: t,
-          aoMudar: t
-              ? null
-              : (v) {
-                  temIntermediario = v == true;
-                  d.atualizar();
-                },
-          idLayout: 'Cliente.intermediario.informar',
-        ),
-        if (temIntermediario) ...[
-          Tx(
-            'O cliente continua sendo o tomador do aluguel. Identifique aqui quem intermediou a operação.',
-            tam: Letra.apoio,
-            cor: Colors.grey.shade600,
-            idLayout: 'Cliente.intermediario.orientacao',
-          ),
-          lin(
-            [
-              ListaSuspensa(
-                estado: ddIntermTipo,
-                rotulo: 'Documento do intermediário',
-                largura: 180,
-                desabilitado: t,
-                aoSelecionar: (_) {
-                  fIntermDoc.text = mascaraDocumento(
-                    fIntermDoc.text,
-                    ddIntermTipo.valor,
-                  );
-                  d.atualizar();
-                },
-                idLayout: 'Cliente.intermediario.tipo',
-              ),
-              CampoTexto(
-                controle: fIntermDoc,
-                rotulo: 'CPF/CNPJ do intermediário',
-                desabilitado: t,
-                mascara: (v) => mascaraDocumento(v, ddIntermTipo.valor),
-                idLayout: 'Cliente.intermediario.documento',
-              ),
-              CampoTexto(
-                controle: fIntermNome,
-                rotulo: 'Nome/Razão social do intermediário',
-                desabilitado: t,
-                maximo: 150,
-                ocultarContador: true,
-                mascara: maiusculas,
-                idLayout: 'Cliente.intermediario.nome',
-              ),
-              CampoTexto(
-                controle: fIntermIm,
-                rotulo: 'Inscrição municipal do intermediário (opcional)',
-                desabilitado: t,
-                maximo: 15,
-                ocultarContador: true,
-                idLayout: 'Cliente.intermediario.inscricao',
-              ),
-            ],
-            quebra: true,
-            idLayout: 'Cliente.intermediario.campos',
-          ),
-        ],
+        ...extras.intermediario(travado: t),
         divisor(),
         negrito('Situação tributária'),
         lin(
           [
             lista(
               ddCst,
-              'Situação Tributária do PIS/COFINS (CST)',
+              'Situação tributária do PIS/COFINS (CST)',
               TamanhosServicosTributos.campoSituacaoTributariaDoPISCOFINSCST,
               travado: t,
               aoSelecionar: (_) => acertar(),
@@ -3043,19 +2217,19 @@ Future<void> abrirCliente(
                 [
                   lista(
                     ddDestTipo,
+                    'Tipo',
+                    TamanhosServicosTributos.campoTipoDoDestinatario,
+                    travado: t,
+                  ),
+                  campo(
+                    fDestDoc,
                     'Documento do destinatário',
                     TamanhosServicosTributos.campoDocumentoDoDestinatario,
                     travado: t,
                   ),
                   campo(
-                    fDestDoc,
-                    'Número do documento',
-                    TamanhosServicosTributos.campoNumeroDoDocumento,
-                    travado: t,
-                  ),
-                  campo(
                     fDestNome,
-                    'Nome do destinatário',
+                    'Nome / Razão social do destinatário',
                     TamanhosServicosTributos.campoNomeDoDestinatario,
                     travado: t,
                     mascara: maiusculas,
@@ -3067,17 +2241,30 @@ Future<void> abrirCliente(
               lin(
                 [
                   campo(
-                    fDestMun,
-                    'Município (IBGE)',
-                    TamanhosServicosTributos.campoMunicipioIBGE,
-                    travado: t,
-                  ),
-                  campo(
                     fDestCep,
                     'CEP',
                     TamanhosServicosTributos.campoCEP2,
                     travado: t,
                   ),
+                  CampoMunicipio(
+                    codigo: fDestMun,
+                    rotulo: 'Cód. Muni. (cMun)',
+                    tamanho: TamanhosServicosTributos.campoMunicipioIBGE,
+                    desabilitado: t,
+                  ),
+                  campo(
+                    fDestBairro,
+                    'Bairro',
+                    TamanhosServicosTributos.campoBairro2,
+                    travado: t,
+                    mascara: maiusculas,
+                  ),
+                ],
+                quebra: true,
+                idLayout: 'Grupo.cliente_form.lin.23.municipio',
+              ),
+              lin(
+                [
                   campo(
                     fDestLgr,
                     'Logradouro',
@@ -3098,13 +2285,6 @@ Future<void> abrirCliente(
                     travado: t,
                     mascara: maiusculas,
                   ),
-                  campo(
-                    fDestBairro,
-                    'Bairro',
-                    TamanhosServicosTributos.campoBairro2,
-                    travado: t,
-                    mascara: maiusculas,
-                  ),
                 ],
                 quebra: true,
                 idLayout: 'Grupo.cliente_form.lin.23',
@@ -3118,7 +2298,7 @@ Future<void> abrirCliente(
           [
             lista(
               ddRtcCst,
-              'Situação tributária IBS/CBS (CST)',
+              'Situação tributária do IBS/CBS (CST)',
               TamanhosServicosTributos.campoSituacaoTributariaIBSCBSCST,
               travado: t,
               preservarSelecaoAoBuscar: true,
@@ -3129,7 +2309,7 @@ Future<void> abrirCliente(
             ),
             lista(
               ddRtcClasse,
-              'Classificação tributária IBS/CBS',
+              'Classificação tributária do IBS/CBS',
               TamanhosServicosTributos.campoClassificacaoTributariaIBSCBS,
               travado: t,
               preservarSelecaoAoBuscar: true,
@@ -3142,6 +2322,15 @@ Future<void> abrirCliente(
           quebra: true,
           idLayout: 'Grupo.cliente_form.lin.24',
         ),
+        if (explicacaoIbsCbs.isNotEmpty)
+          Tx(
+            explicacaoIbsCbs,
+            tam: Letra.apoio,
+            cor: Colors.grey.shade600,
+            largura: TamanhosServicosTributos.rotuloExplicacaoIbsCbs.largura,
+            altura: TamanhosServicosTributos.rotuloExplicacaoIbsCbs.altura,
+            idLayout: TamanhosServicosTributos.rotuloExplicacaoIbsCbs.id,
+          ),
         if (compat['conhecido'] == true)
           Marcar(
             rente: true,
@@ -3164,14 +2353,23 @@ Future<void> abrirCliente(
             cor: Colors.orange.shade800,
             idLayout: 'ServicosTributos.avisoCorrelacao',
           ),
-        if (eImovel()) ...blocoImovel(locacao: true),
+        if (eImovel()) ...extras.blocoImovel(locacao: true, travado: t, titulo: negrito),
         if (eCondominio()) ...[
-          ...blocoImovel(locacao: false),
-          ...blocoCobrancas(),
+          ...extras.blocoImovel(locacao: false, travado: t, titulo: negrito),
+          ...extras.blocoCobrancas(travado: t, titulo: negrito),
         ],
-        if (eBemMovel()) ...blocoBens(),
+        if (eBemMovel()) ...extras.blocoBens(travado: t, titulo: negrito),
         divisor(),
-        negrito('Percentuais de PIS/COFINS'),
+        negrito('Cálculo próprio de PIS/COFINS'),
+        Tx(
+          'Só em notas com competência até 28/02/2027. De março em diante o PIS e a COFINS saem da nota, '
+          'e a retenção das contribuições fica só com a CSLL.',
+          tam: Letra.apoio,
+          cor: Colors.grey.shade600,
+          largura: TamanhosServicosTributos.rotuloSemPisCofins.largura,
+          altura: TamanhosServicosTributos.rotuloSemPisCofins.altura,
+          idLayout: TamanhosServicosTributos.rotuloSemPisCofins.id,
+        ),
         lin(
           [
             pct(fPis, 'PIS', 'pAliqPis', travado: semCalc),
@@ -3181,7 +2379,7 @@ Future<void> abrirCliente(
           idLayout: 'Grupo.cliente_form.lin.25',
         ),
         divisor(),
-        negrito('Retenções (IRRF / Contribuições Sociais)'),
+        negrito('Retenções de IRRF/Contribuições Sociais'),
         lin(
           [
             pct(fIrrf, 'IRRF', 'irrf', travado: naoRetido),
@@ -3201,7 +2399,7 @@ Future<void> abrirCliente(
           },
         ),
         divisor(),
-        negrito('Totais aproximados dos tributos (Lei 12.741)'),
+        negrito('Totais aproximados dos tributos'),
         lin(
           [
             pct(fFed, 'Federal', 'pTotTribFed'),
@@ -3224,12 +2422,13 @@ Future<void> abrirCliente(
     servicos[slugAtual] ?? {},
   ); // estado inicial (antes de exibir a janela)
 
-  d.conteudo = (_) => SizedBox(
+  Widget conteudo() => SizedBox(
     height: 520,
     child: emLote
         ? painel(abaServico())
         : Abas(
             inicial: aba,
+            aoCriar: (c) => abas = c,
             rotulos: const [
               ('Dados do cliente', Icons.person),
               ('Serviço & Tributação', Icons.account_balance),
@@ -3243,10 +2442,14 @@ Future<void> abrirCliente(
             paineis: [painel(abaDados()), painel(abaServico())], idLayout: 'Abas.cliente_form',
           ),
   );
+  d.conteudo = (_) {
+    extras.telaRedesenhada();
+    return conteudo();
+  };
   d.acoes = (_) => emLote
       ? [
           Botao.texto('Cancelar', aoClicar: () => app.fecharEsta(d), idLayout: 'ClienteForm.botaoCancelar4'),
-          Botao('Confirmar alterações', icone: Icons.check, aoClicar: salvar, idLayout: 'ClienteForm.botaoConfirmarAlteracoes'),
+          Botao('Confirmar alterações', icone: Icones.confirmar, aoClicar: salvar, idLayout: 'ClienteForm.botaoConfirmarAlteracoes'),
         ]
       : [
           lin(
@@ -3254,7 +2457,7 @@ Future<void> abrirCliente(
               if (abaAtual == 0 && jaSalvo)
                 Botao.contorno(
                   'Excluir cliente',
-                  icone: Icons.delete_forever,
+                  icone: Icones.excluir,
                   cor: Colors.red.shade700,
                   aoClicar: () => app.exigirPermissao(
                     'clientes.excluir',
@@ -3274,7 +2477,7 @@ Future<void> abrirCliente(
                 Botao.contorno(
                   'Excluir serviço',
                   desabilitado: !temServico(),
-                  icone: Icons.delete_outline,
+                  icone: Icones.excluir,
                   cor: Colors.red.shade700,
                   aoClicar: pedirExcluirServico,
                   largura: TamanhosServicosTributos.botaoExcluirServico.largura,
@@ -3293,7 +2496,7 @@ Future<void> abrirCliente(
                   idLayout: 'TamanhosServicosTributos.botaoCancelar',
                 ),
             ],
-            espaco: 8,
+            espaco: Medida.espacoEntreCampos,
             justa: true,
             idLayout: 'Grupo.cliente_form.lin.28',
           ),
@@ -3304,7 +2507,7 @@ Future<void> abrirCliente(
                 Botao.contorno(
                   'Editar',
                   desabilitado: abaAtual == 1 && !temServico(),
-                  icone: Icons.edit,
+                  icone: Icones.editar,
                   aoClicar: () => app.exigirPermissao(
                     abaAtual == 1 ? 'clientes.servicos' : 'clientes.editar',
                     () {
@@ -3332,7 +2535,7 @@ Future<void> abrirCliente(
                   idLayout: 'TamanhosServicosTributos.botaoSalvar',
                 ),
             ],
-            espaco: 8,
+            espaco: Medida.espacoEntreCampos,
             justa: true,
             idLayout: 'Grupo.cliente_form.lin.29',
           ),
@@ -3472,7 +2675,7 @@ void _confirmarExcluirCliente(
       ),
       Botao(
         'Excluir',
-        icone: Icons.delete_forever,
+        icone: Icones.excluir,
         cor: Colors.white,
         fundo: Colors.red.shade700,
         desabilitado: excluindo,
@@ -3487,166 +2690,6 @@ void _confirmarExcluirCliente(
   campo = d.texto();
   focoDoCampo = d.foco();
   app.mostrarDialogo(d);
-}
-
-// ------------------------------------------------------------------------------------------- //
-// Locação (leiaute novo da NFS-e): os campos de cada item das listas do cadastro do serviço.
-// Os controles pertencem à janela (`d`): são descartados com ela.
-// ------------------------------------------------------------------------------------------- //
-const _tiposDeParcela = [
-  Opcao(
-    '01',
-    '01 - Tributos inclusos no aluguel (IPTU, contribuição de melhoria)',
-  ),
-  Opcao('02', '02 - Emolumento incluso no aluguel'),
-  Opcao('03', '03 - Condomínio incluso no aluguel'),
-  Opcao('04', '04 - Redutor social (só locação residencial)'),
-  Opcao('99', '99 - Outras parcelas inclusas no aluguel'),
-];
-
-const _tiposDeCobranca = [
-  Opcao('01', '01 - Condomínio ordinário'),
-  Opcao('02', '02 - Condomínio privativo'),
-  Opcao('03', '03 - Fundo de promoção e propaganda'),
-  Opcao('04', '04 - Impostos e taxas'),
-  Opcao('05', '05 - Fundo de reserva'),
-  Opcao('99', '99 - Outra cobrança'),
-];
-
-const _tiposDeDescontoCond = [
-  Opcao('1', '1 - Incondicionado'),
-  Opcao('2', '2 - Condicionado'),
-];
-
-String _txt(Map<String, dynamic> m, String k) => (m[k] as String?) ?? '';
-
-/// Soma de valores digitados ("1.234,56" ou "1234.56"), em texto decimal.
-String _somaDe(Iterable<String> valores) {
-  var centavos = 0;
-  for (final v in valores) {
-    final n =
-        double.tryParse(v.trim().replaceAll('.', '').replaceAll(',', '.')) ??
-        double.tryParse(v.trim().replaceAll(',', '.'));
-    if (n != null && n.isFinite) centavos += (n * 100).round();
-  }
-  return (centavos / 100).toStringAsFixed(2);
-}
-
-Map<String, dynamic>? _tabelaDeDetalhes;
-
-/// Os tipos de detalhe que um tipo de cobrança admite (sem tipo escolhido, todos). A tabela é a
-/// do núcleo — é ele quem confere —, lida uma vez.
-List<Opcao> _detalhesDe(String? tipoDaCobranca) {
-  final tabela = _tabelaDeDetalhes ??= jaMapa('cadastro.detalhes_de_cobranca');
-  final admitidos =
-      ((tabela['admitidos'] as Map)[tipoDaCobranca ?? ''] as List?)?.toSet();
-  return [
-    for (final par in tabela['tipos'] as List)
-      if (admitidos == null || admitidos.contains((par as List)[0]))
-        Opcao((par as List)[0] as String, par[1] as String),
-  ];
-}
-
-/// Item do detalhamento (opcional) de uma cobrança do condomínio.
-class _Detalhe {
-  _Detalhe(Dialogo d, Map<String, dynamic> m, String? tipoDaCobranca)
-    : tipo = d.suspensa(
-        valor: _txt(m, 'tipo').isEmpty ? null : _txt(m, 'tipo'),
-        opcoes: _detalhesDe(tipoDaCobranca),
-      ),
-      descricao = d.texto(_txt(m, 'descricao')),
-      valor = d.texto(pctVirgula(_txt(m, 'valor')));
-  final Suspensa tipo;
-  final TextEditingController descricao;
-  final TextEditingController valor;
-
-  Map<String, dynamic> mapa() => {
-    'tipo': tipo.valor ?? '',
-    'descricao': descricao.text.trim(),
-    'valor': valor.text.trim(),
-  };
-}
-
-/// Cobrança do condomínio, com o seu detalhamento.
-class _Cobranca {
-  _Cobranca(Dialogo d, Map<String, dynamic> m)
-    : tipo = d.suspensa(
-        valor: _txt(m, 'tipo').isEmpty ? null : _txt(m, 'tipo'),
-        opcoes: _tiposDeCobranca,
-      ),
-      descricao = d.texto(_txt(m, 'descricao')),
-      valor = d.texto(pctVirgula(_txt(m, 'valor'))),
-      detalhes = [
-        for (final x in (m['detalhes'] as List?) ?? const [])
-          _Detalhe(d, Map<String, dynamic>.from(x as Map), _txt(m, 'tipo')),
-      ];
-  final Suspensa tipo;
-  final TextEditingController descricao;
-  final TextEditingController valor;
-  final List<_Detalhe> detalhes;
-
-  /// Com detalhamento, o valor da cobrança é a soma dos itens.
-  void somar() {
-    if (detalhes.isNotEmpty)
-      valor.text = pctVirgula(_somaDe(detalhes.map((x) => x.valor.text)));
-  }
-
-  /// O tipo da cobrança mudou: as listas dos itens passam a oferecer só o que ele admite.
-  void acertarDetalhes() {
-    final opcoes = _detalhesDe(tipo.valor);
-    for (final x in detalhes) {
-      x.tipo.opcoes = opcoes;
-      if (!opcoes.any((o) => o.chave == x.tipo.valor)) x.tipo.por(null);
-      x.tipo.avisar();
-    }
-  }
-
-  Map<String, dynamic> mapa() => {
-    'tipo': tipo.valor ?? '',
-    'descricao': descricao.text.trim(),
-    'valor': valor.text.trim(),
-    'detalhes': [for (final x in detalhes) x.mapa()],
-  };
-}
-
-/// Desconto do condomínio (incondicionado ou condicionado), com descrição.
-class _DescontoCond {
-  _DescontoCond(Dialogo d, Map<String, dynamic> m)
-    : tipo = d.suspensa(
-        valor: _txt(m, 'tipo').isEmpty ? null : _txt(m, 'tipo'),
-        opcoes: _tiposDeDescontoCond,
-      ),
-      descricao = d.texto(_txt(m, 'descricao')),
-      valor = d.texto(pctVirgula(_txt(m, 'valor')));
-  final Suspensa tipo;
-  final TextEditingController descricao;
-  final TextEditingController valor;
-
-  Map<String, dynamic> mapa() => {
-    'tipo': tipo.valor ?? '',
-    'descricao': descricao.text.trim(),
-    'valor': valor.text.trim(),
-  };
-}
-
-/// Parcela do aluguel que não entra na base do IBS/CBS.
-class _Ajuste {
-  _Ajuste(Dialogo d, Map<String, dynamic> m)
-    : tipo = d.suspensa(
-        valor: _txt(m, 'tipo').isEmpty ? null : _txt(m, 'tipo'),
-        opcoes: _tiposDeParcela,
-      ),
-      descricao = d.texto(_txt(m, 'descricao')),
-      valor = d.texto(pctVirgula(_txt(m, 'valor')));
-  final Suspensa tipo;
-  final TextEditingController descricao;
-  final TextEditingController valor;
-
-  Map<String, dynamic> mapa() => {
-    'tipo': tipo.valor ?? '',
-    'descricao': tipo.valor == '99' ? descricao.text.trim() : '',
-    'valor': valor.text.trim(),
-  };
 }
 
 class _ContatoCliente {
@@ -3696,54 +2739,3 @@ class _ContatoCliente {
   };
 }
 
-/// Unidade imobiliária da locação: código CIB OU endereço.
-class _Unidade {
-  _Unidade(Dialogo d, Map<String, dynamic> m)
-    : insc = d.texto(_txt(m, 'inscImobFisc')),
-      cib = d.texto(_txt(m, 'cCIB')),
-      cep = d.texto(_txt(m, 'CEP')),
-      lgr = d.texto(_txt(m, 'xLgr')),
-      nro = d.texto(_txt(m, 'nro')),
-      cpl = d.texto(_txt(m, 'xCpl')),
-      bairro = d.texto(_txt(m, 'xBairro')),
-      ajustes = [
-        for (final a in (m['ajustes'] as List?) ?? const [])
-          _Ajuste(d, Map<String, dynamic>.from(a as Map)),
-      ];
-  final TextEditingController insc;
-  final TextEditingController cib;
-  final TextEditingController cep;
-  final TextEditingController lgr;
-  final TextEditingController nro;
-  final TextEditingController cpl;
-  final TextEditingController bairro;
-  final List<_Ajuste> ajustes;
-
-  Map<String, dynamic> mapa() => {
-    'inscImobFisc': insc.text.trim(),
-    'cCIB': cib.text.trim(),
-    'CEP': cep.text.trim(),
-    'xLgr': lgr.text.trim(),
-    'nro': nro.text.trim(),
-    'xCpl': cpl.text.trim(),
-    'xBairro': bairro.text.trim(),
-    'ajustes': [for (final a in ajustes) a.mapa()],
-  };
-}
-
-/// Bem móvel locado.
-class _Bem {
-  _Bem(Dialogo d, Map<String, dynamic> m)
-    : ncm = d.texto(_txt(m, 'ncm')),
-      descricao = d.texto(_txt(m, 'descricao')),
-      quantidade = d.texto(_txt(m, 'quantidade'));
-  final TextEditingController ncm;
-  final TextEditingController descricao;
-  final TextEditingController quantidade;
-
-  Map<String, dynamic> mapa() => {
-    'ncm': ncm.text.trim(),
-    'descricao': descricao.text.trim(),
-    'quantidade': quantidade.text.trim(),
-  };
-}

@@ -52,6 +52,7 @@ pub const METODOS: &[&str] = &[
     "catalogo.cst_options",
     "catalogo.compatibilidade",
     "catalogo.avisos_correlacao",
+    "catalogo.explicacao_ibs_cbs",
     "catalogo.usar_tabelas_do_servidor",
     "catalogo.recarregar",
     "catalogo.class_options",
@@ -227,6 +228,8 @@ pub fn despachar(metodo: &str, a: &Value) -> Option<Res<Value>> {
             ));
             js(avisos)
         }
+        // O que a classificação faz com as alíquotas do IBS e da CBS ("Redução de 70%…").
+        "catalogo.explicacao_ibs_cbs" => Ok(Value::String(crate::reforma::explicacao(texto_ou(a, "cclasstrib", "")))),
         "catalogo.usar_tabelas_do_servidor" => catalogo::usar_tabelas_do_servidor(a.get("dados").unwrap_or(&Value::Null)),
         "catalogo.recarregar" => {
             catalogo::recarregar();

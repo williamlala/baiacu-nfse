@@ -48,7 +48,7 @@ void abrirPreviaEmissao(
     idLayout: 'Janela.emitir.Dialogo.previa',
   );
   app.mostrarDialogo(d);
-  // A alíquota do município vem do ADN: a prévia abre na hora e o cartão se completa depois.
+  // As alíquotas vêm da internet: a prévia abre na hora e os cartões se completam depois.
   previa.consultarAliquota();
 }
 
@@ -67,6 +67,9 @@ class _Previa {
   /// Alíquota do ISSQN pelos parâmetros do município: `situacao` é 'consultando', 'ok' ou 'erro'
   /// (vazio antes de consultar); com 'ok' vêm os campos de `emissao.aliquota_municipal`.
   final aliquota = ValueNotifier<Map<String, dynamic>>(const {});
+
+  /// A estimativa do IBS e da CBS: {} (ainda não pedida), consultando, ok ou erro.
+  final ibsCbs = ValueNotifier<Map<String, dynamic>>(const {});
 
   bool get _temAssinada => (pv['xml_assinado'] as String?)?.isNotEmpty ?? false;
 
@@ -106,6 +109,13 @@ class _Previa {
               ValueListenableBuilder<Map<String, dynamic>>(
                 valueListenable: aliquota,
                 builder: (context, a, _) => _issqnDoMunicipio(esquema, a),
+              ),
+            ],
+            if (_consultaIbsCbs.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              ValueListenableBuilder<Map<String, dynamic>>(
+                valueListenable: ibsCbs,
+                builder: (context, e, _) => _ibsCbsEstimados(esquema, e),
               ),
             ],
             const SizedBox(height: 14),
@@ -398,7 +408,7 @@ class _Previa {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(flex: 4, child: rotulo),
-        const SizedBox(width: 12),
+        const SizedBox(width: Medida.espacoEntreCampos),
         Expanded(
           flex: 6,
           child: Tx(valor, alinhar: TextAlign.right, tema: (_) => const TextStyle(
@@ -421,7 +431,8 @@ class _Previa {
   /// Pergunta ao ADN a alíquota que o município parametrizou para o serviço na competência.
   Future<void> consultarAliquota() async {
     final consulta = _consulta;
-    if (consulta['consultar'] != true) return;
+    // O ISSQN sai da base do IBS e da CBS: a estimativa deles vem depois desta resposta.
+    if (consulta['consultar'] != true) return estimarIbsCbs();
     if (aliquota.value['situacao'] == 'consultando') return;
     aliquota.value = const {'situacao': 'consultando'};
     try {
@@ -434,6 +445,206 @@ class _Previa {
     } catch (e) {
       aliquota.value = {'situacao': 'erro', 'mensagem': '$e'};
     }
+    await estimarIbsCbs();
+  }
+
+  // ---- IBS e CBS estimados ---------------------------------------------------------------- //
+  /// O que o núcleo leu da DPS para estimar. Vazio: a nota não leva o grupo do IBS e da CBS.
+  Map<String, dynamic> get _consultaIbsCbs {
+    final c = Map<String, dynamic>.from((pv['ibs_cbs'] as Map?) ?? const {});
+    return c['sem_grupo'] == true ? const {} : c;
+  }
+
+  /// Estima o IBS e a CBS com as alíquotas oficiais do ambiente e da competência.
+  Future<void> estimarIbsCbs() async {
+    final consulta = _consultaIbsCbs;
+    if (consulta['estimar'] != true || ibsCbs.value['situacao'] == 'consultando') return;
+    ibsCbs.value = const {'situacao': 'consultando'};
+    try {
+      final r = await chamar<Map>('emissao.estimar_ibs_cbs', {
+        'consulta': consulta,
+        'issqn': aliquota.value['situacao'] == 'ok' ? aliquota.value['issqn'] : null,
+      });
+      ibsCbs.value = {'situacao': 'ok', ...Map<String, dynamic>.from(r)};
+    } catch (e) {
+      ibsCbs.value = {'situacao': 'erro', 'mensagem': '$e'};
+    }
+  }
+
+  /// O cartão "IBS e CBS estimados": a conta da base, a alíquota, a redução e o valor de cada um.
+  /// Só informa: a DPS leva a classificação, e quem calcula é a SEFIN.
+  Widget _ibsCbsEstimados(ColorScheme esquema, Map<String, dynamic> e) {
+    final c = _consultaIbsCbs;
+    final situacao = '${e['situacao'] ?? ''}';
+    final apagado = esquema.onSurfaceVariant;
+    final pronta = situacao == 'ok' && e['estimada'] == true;
+    final linhas = [
+      for (final l in (e['linhas'] as List?) ?? const []) Map<String, dynamic>.from(l as Map),
+    ];
+    final conta = [
+      for (final l in (e['conta'] as List?) ?? const []) Map<String, dynamic>.from(l as Map),
+    ];
+
+    // "R$ 3.500,00 − R$ 150,00 (parcelas fora da base) = R$ 3.350,00"; sem desconto, só a base.
+    String rotulo(Object? r) {
+      final s = '$r';
+      // ISSQN e PIS ficam como são; o resto entra no meio da frase em minúscula.
+      return s.length > 1 && s[1] == s[1].toLowerCase() ? s[0].toLowerCase() + s.substring(1) : s;
+    }
+
+    final somaDaBase = conta.length < 2
+        ? '${e['base_texto']}'
+        : '${conta.first['valor']} ${[for (final p in conta.skip(1)) '${p['valor']} (${rotulo(p['rotulo'])})'].join(' ')} = ${e['base_texto']}';
+
+    Widget celula(String texto, String id, {bool titulo = false, bool forte = false, bool direita = true}) => Tx(
+      texto,
+      tam: titulo ? Letra.apoio : Letra.texto,
+      peso: forte ? FontWeight.w700 : null,
+      cor: titulo ? apagado : esquema.onSurface,
+      alinhar: direita ? TextAlign.right : TextAlign.left,
+      idLayout: 'Texto.previa_emissao.ibsCbs.$id',
+    );
+    TableRow linha(List<Widget> celulas) => TableRow(
+      children: [
+        for (final x in celulas) Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: x),
+      ],
+    );
+
+    final List<Widget> corpo;
+    if (c['estimar'] != true) {
+      corpo = [Tx('${c['motivo'] ?? ''}', cor: apagado, idLayout: 'Texto.previa_emissao.ibsCbs.motivo')];
+    } else if (situacao == 'erro') {
+      corpo = [Tx('${e['mensagem'] ?? ''}', cor: esquema.error, idLayout: 'Texto.previa_emissao.ibsCbs.erro')];
+    } else if (situacao != 'ok') {
+      corpo = [
+        lin(
+          [
+            const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+            Expanded(
+              child: Tx('Consultando as alíquotas oficiais…', cor: apagado, idLayout: 'Texto.previa_emissao.ibsCbs.consultando'),
+            ),
+          ],
+          espaco: 8,
+          idLayout: 'Grupo.previa_emissao.ibsCbs.consultando',
+        ),
+      ];
+    } else if (!pronta) {
+      corpo = [Tx('${e['motivo'] ?? ''}', cor: apagado, idLayout: 'Texto.previa_emissao.ibsCbs.motivo')];
+    } else {
+      corpo = [
+        Tx(
+          'Base de cálculo: $somaDaBase',
+          idLayout: 'Texto.previa_emissao.ibsCbs.base',
+        ),
+        Table(
+          columnWidths: const {0: FlexColumnWidth(1.5)},
+          defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+          children: [
+            linha([
+              celula('Tributo', 'colunaTributo', titulo: true, direita: false),
+              celula('Alíquota', 'colunaAliquota', titulo: true),
+              celula('Redução', 'colunaReducao', titulo: true),
+              celula('Alíquota efetiva', 'colunaEfetiva', titulo: true),
+              celula('Valor', 'colunaValor', titulo: true),
+            ]),
+            for (final l in linhas)
+              linha([
+                celula('${l['tributo']}', '${l['id']}.tributo', direita: false),
+                celula('${l['aliquota']}', '${l['id']}.aliquota'),
+                celula('${l['reducao']}', '${l['id']}.reducao'),
+                celula('${l['efetiva']}', '${l['id']}.efetiva'),
+                celula('${l['valor']}', '${l['id']}.valor', forte: true),
+              ]),
+          ],
+        ),
+        if (e['por_fora'] == true)
+          Ct(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            cor: esquema.primary.withValues(alpha: 0.08),
+            raio: BorderRadius.circular(8),
+            idLayout: 'Cartao.previa_emissao.ibsCbs.total',
+            child: lin(
+              [
+                Expanded(
+                  child: Tx(
+                    'O cliente paga: ${e['liquido_texto']} + ${e['total_texto']} de IBS e CBS',
+                    idLayout: 'Texto.previa_emissao.ibsCbs.soma',
+                  ),
+                ),
+                Tx('${e['nota_texto']}', tam: Letra.subtitulo, peso: FontWeight.w700, cor: esquema.primary, idLayout: 'Texto.previa_emissao.ibsCbs.nota'),
+              ],
+              espaco: 10,
+              idLayout: 'Grupo.previa_emissao.ibsCbs.soma',
+            ),
+          ),
+      ];
+    }
+
+    return Ct(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      cor: esquema.surface,
+      raio: BorderRadius.circular(12),
+      borda: Border.all(color: esquema.outlineVariant),
+      idLayout: 'Cartao.previa_emissao.ibsCbs',
+      child: col(
+        [
+          lin(
+            [
+              Ct(
+                padding: const EdgeInsets.all(6),
+                cor: esquema.primary.withValues(alpha: 0.1),
+                raio: BorderRadius.circular(8),
+                idLayout: 'Cartao.previa_emissao.ibsCbs.fundoIcone',
+                child: Ico(Icons.percent, tamanho: 16, cor: esquema.primary, idLayout: 'Icone.previa_emissao.ibsCbs'),
+              ),
+              Expanded(
+                child: col(
+                  [
+                    Tx('IBS e CBS estimados', tam: Letra.subtitulo, peso: FontWeight.w700, idLayout: 'Texto.previa_emissao.ibsCbs.titulo'),
+                    if ('${c['classe_texto'] ?? ''}'.isNotEmpty)
+                      Tx(
+                        '${c['classe_texto']} · competência ${c['competencia_texto']}',
+                        tam: Letra.apoio,
+                        cor: apagado,
+                        idLayout: 'Texto.previa_emissao.ibsCbs.classe',
+                      ),
+                  ],
+                  espaco: 2,
+                  idLayout: 'Grupo.previa_emissao.ibsCbs.titulo',
+                ),
+              ),
+              if (situacao == 'erro')
+                Botao.texto(
+                  'Tentar de novo',
+                  icone: Icons.refresh,
+                  aoClicar: estimarIbsCbs,
+                  largura: TamanhosEmitir.botaoTentarAliquota.largura,
+                  altura: TamanhosEmitir.botaoTentarAliquota.altura,
+                  idLayout: 'TamanhosEmitir.botaoTentarAliquota',
+                ),
+            ],
+            espaco: 10,
+            idLayout: 'Grupo.previa_emissao.ibsCbs.cabecalho',
+          ),
+          ...corpo,
+          Tx(
+            [
+              'Só para conferir: a DPS leva a classificação, e a SEFIN calcula os valores na emissão.',
+              if (pronta) ...[
+                '${e['fonte']}',
+                for (final n in (e['notas'] as List?) ?? const []) '$n',
+              ],
+            ].join(' '),
+            tam: Letra.apoio,
+            cor: apagado,
+            idLayout: 'Texto.previa_emissao.ibsCbs.nota',
+          ),
+        ],
+        espaco: 10,
+        cruzado: CrossAxisAlignment.stretch,
+        idLayout: 'Grupo.previa_emissao.ibsCbs',
+      ),
+    );
   }
 
   /// O cartão "ISSQN pelos parâmetros do município": a alíquota do ADN, o valor estimado e o
@@ -661,7 +872,7 @@ class _Previa {
                   cor: esquema.onSurfaceVariant, idLayout: 'Texto.previa_emissao.rodape',
                 ),
               ),
-              const SizedBox(width: 12),
+              const SizedBox(width: Medida.espacoEntreCampos),
               Botao.contorno(
                 'Copiar',
                 icone: Icons.copy,

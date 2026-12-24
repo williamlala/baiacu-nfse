@@ -136,6 +136,9 @@ class _PainelServidorState extends State<PainelServidor> {
   /// Uma ação que mexe no serviço está em andamento (com o texto do que acontece).
   String? _ocupado;
   Map<String, dynamic>? _atualizacao;
+
+  /// O relógio do computador do servidor está errado: a frase pronta, que vem do servidor.
+  String? _avisoRelogio;
   String? _etapaAtualizacao;
 
   Dialogo? _janelaConfiguracao;
@@ -386,6 +389,18 @@ class _PainelServidorState extends State<PainelServidor> {
       (v) => _mensagemFase = v,
     );
     definir(_aviso, estado['aviso'] as String?, (v) => _aviso = v);
+    // Sem a chave (servidor ocupado com uma operação demorada), vale o que já se sabia.
+    if (!_emExecucao || estado.containsKey('relogio')) {
+      final relogio = _emExecucao ? estado['relogio'] : null;
+      definir(
+        _avisoRelogio,
+        relogio is Map ? relogio['aviso'] as String? : null,
+        (v) {
+          _avisoRelogio = v;
+          Diagnostico.registrar('servidor', 'relogio', v == null ? 'aviso_saiu' : 'aviso_na_tela');
+        },
+      );
+    }
     definir(
       _configurado,
       estado['configurado'] == true,
@@ -1222,7 +1237,7 @@ class _PainelServidorState extends State<PainelServidor> {
       ),
       Botao(
         criando ? 'Criando…' : 'Criar database',
-        icone: Icons.add,
+        icone: Icones.incluir,
         idLayout: 'Botao.painel_servidor.criarDatabase.criar',
         desabilitado: criando,
         aoClicar: () => criar(janela),
@@ -1275,7 +1290,7 @@ class _PainelServidorState extends State<PainelServidor> {
               aoClicar: escolher,
             ),
           ],
-          espaco: 12,
+          espaco: Medida.espacoEntreCampos,
           idLayout: 'Grupo.painel_servidor.lin.criarDatabase.pasta',
         ),
       ],
@@ -1382,7 +1397,7 @@ class _PainelServidorState extends State<PainelServidor> {
     dialogo.acoes = (janela) => [
       Botao(
         'Anotei a senha mestra',
-        icone: Icons.check,
+        icone: Icones.confirmar,
         idLayout: 'Botao.painel_servidor.senhaMestra.concluir',
         aoClicar: () => Navigator.of(janela).pop(),
       ),
@@ -2026,6 +2041,7 @@ class _PainelServidorState extends State<PainelServidor> {
                 _cabecalho(),
                 divisor(altura: 1),
                 if (_alerta() case final Widget alerta) alerta,
+                if (_avisoRelogio case final String texto) _faixaDoRelogio(texto),
                 Expanded(child: _corpo()),
               ],
               espaco: 0,
@@ -2259,11 +2275,33 @@ class _PainelServidorState extends State<PainelServidor> {
               aoClicar: _sair,
             ),
         ],
-        espaco: 12,
+        espaco: Medida.espacoEntreCampos,
         idLayout: 'Grupo.painel_servidor.lin.cabecalho',
       ),
     );
   }
+
+  /// O relógio do servidor está errado: faixa própria, que aparece junto com outro alerta.
+  Widget _faixaDoRelogio(String texto) => Ct(
+    idLayout: 'Faixa.painel_servidor.relogio',
+    cor: CoresPainel.avisoFundo,
+    padding: const EdgeInsets.fromLTRB(20, 8, 16, 8),
+    child: lin([
+      const Ico(
+        Icones.hora,
+        idLayout: 'Icone.painel_servidor.relogio',
+        cor: CoresPainel.avisoIcone,
+        tamanho: 20,
+      ),
+      Expanded(
+        child: Tx(
+          texto,
+          cor: CoresPainel.avisoTexto,
+          idLayout: 'Texto.painel_servidor.relogio',
+        ),
+      ),
+    ], idLayout: 'Grupo.painel_servidor.lin.relogio'),
+  );
 
   /// Faixa logo abaixo do cabeçalho quando algo precisa de atenção.
   Widget? _alerta() {
@@ -3839,7 +3877,7 @@ class _PainelServidorState extends State<PainelServidor> {
                 aoClicar: () => _alterarComputador(acaoSituacao, pc),
               ),
               BotaoIcone(
-                Icons.delete_outline,
+                Icones.excluir,
                 dica: 'Excluir',
                 cor: cores.error,
                 largura: Medida.botaoDaLinha,

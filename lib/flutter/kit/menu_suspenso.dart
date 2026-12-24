@@ -26,7 +26,13 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'formatos.dart';
+import '../escala.dart' show quandoOcioso;
 import '../trilha.dart';
+
+/// Os menus abertos agora (lista suspensa, ⋮). O Esc fecha só o menu: enquanto houver um aqui, a
+/// janela de trás não fecha e a edição não é desfeita (ver `App._tecla`). Quem anota é o próprio
+/// menu, que também se tira ao sair da tela.
+final Set<Object> menusAbertos = <Object>{};
 
 const double _kDefaultHorizontalPadding = 12.0;
 const double _kInputStartGap = 4.0;
@@ -38,6 +44,7 @@ class ItemSuspenso {
     required this.label,
     this.enabled = true,
     this.naLista,
+    this.cor,
   });
   final String value;
 
@@ -47,6 +54,9 @@ class ItemSuspenso {
 
   /// O que a lista aberta mostra, quando difere de [label].
   final String? naLista;
+
+  /// Cor do texto na lista aberta (ação que cria algo novo, por exemplo); `null` = a do tema.
+  final Color? cor;
 
   // Como a BUSCA enxerga o item: pelo que ele mostra ou pelo código.
   late final TextoDeBusca busca = TextoDeBusca(label);
@@ -74,18 +84,14 @@ void aquecerMenuSuspenso(
     fixo: true,
   );
   int i = 0;
-  void fatia() {
+  quandoOcioso(() {
     final Stopwatch relogio = Stopwatch()..start();
     while (i < rotulos.length && relogio.elapsedMicroseconds < 2500) {
       medidor.altura(rotulos[i++]);
     }
     medidor.fim();
-    if (i < rotulos.length) {
-      SchedulerBinding.instance.scheduleTask<void>(fatia, Priority.idle);
-    }
-  }
-
-  SchedulerBinding.instance.scheduleTask<void>(fatia, Priority.idle);
+    return i < rotulos.length;
+  });
 }
 
 class MenuSuspenso extends StatefulWidget {
@@ -99,6 +105,7 @@ class MenuSuspenso extends StatefulWidget {
     this.hintText,
     this.enableFilter = false,
     this.enableSearch = true,
+    this.pesquisar,
     this.textStyle,
     this.textAlign = TextAlign.start,
     this.inputDecorationTheme,
@@ -126,6 +133,10 @@ class MenuSuspenso extends StatefulWidget {
   final String? hintText;
   final bool enableFilter;
   final bool enableSearch;
+
+  /// Lista grande demais para virar itens (os municípios): com o menu aberto, os itens são o que
+  /// esta pesquisa devolve para o texto digitado, e [entries] só tem o escolhido.
+  final List<ItemSuspenso> Function(String texto)? pesquisar;
   final TextStyle? textStyle;
   final TextAlign textAlign;
   final InputDecorationThemeData? inputDecorationTheme;
@@ -197,6 +208,7 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
 
   @override
   void dispose() {
+    menusAbertos.remove(this);
     _internalFocusNode.dispose();
     _trailingIconButtonFocusNode.dispose();
     _highlightedItemStatesController?.dispose();
@@ -219,8 +231,19 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
     }
     // A original recebia uma lista de itens NOVA a cada montagem de quem a usa, e por isso
     // recomeçava daqui toda vez: continua assim, mesmo com a lista agora reaproveitada.
-    currentHighlight = null;
-    filteredEntries = widget.entries;
+    // Menos no meio da escolha pelas setas do teclado: elas escrevem o item no campo, quem usa a
+    // lista se redesenha por causa do texto, e recomeçar aqui apagava o item realçado. O Enter
+    // seguinte valia como "nenhum", com o nome ainda escrito no campo (cliente do Emitir,
+    // 18/12/2026).
+    final bool escolhendoPelasSetas =
+        _controller.isOpen &&
+        !_enableSearch &&
+        currentHighlight != null &&
+        identical(oldWidget.entries, widget.entries);
+    if (!escolhendoPelasSetas) {
+      currentHighlight = null;
+      filteredEntries = widget.entries;
+    }
     _menuHasEnabledItem = filteredEntries.any(
       (ItemSuspenso entry) => entry.enabled,
     );
@@ -407,7 +430,12 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
       );
     }
 
-    Widget label = Text(entry.naLista ?? entry.label);
+    Widget label = Text(
+      entry.naLista ?? entry.label,
+      style: entry.cor != null && entry.enabled && widget.enabled
+          ? TextStyle(color: entry.cor)
+          : null,
+    );
     const double horizontalPadding = padding + _kDefaultHorizontalPadding;
     label = ConstrainedBox(
       constraints: BoxConstraints(
@@ -504,6 +532,16 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
     });
   }
 
+  /// Sair do campo com o Tab fecha a lista: sem isto ela ficava aberta sobre a tela, sem o foco.
+  KeyEventResult _aoTeclar(FocusNode _, KeyEvent evento) {
+    if (evento is KeyDownEvent &&
+        evento.logicalKey == LogicalKeyboardKey.tab &&
+        _controller.isOpen) {
+      _controller.close();
+    }
+    return KeyEventResult.ignored;
+  }
+
   void handleEnterKey(_EnterIntent _) {
     _handleSubmitted();
   }
@@ -561,7 +599,13 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
     final DropdownMenuThemeData theme = DropdownMenuTheme.of(context);
     final DropdownMenuThemeData defaults = _DropdownMenuDefaultsM3(context);
 
-    if (_enableFilter) {
+    final pesquisar = widget.pesquisar;
+    if (pesquisar != null) {
+      // Escolhendo pelas setas, a lista fica como estava (o texto do campo é o do item).
+      if (_controller.isOpen && (_enableSearch || currentHighlight == null)) {
+        filteredEntries = pesquisar(_effectiveTextEditingController.text);
+      }
+    } else if (_enableFilter) {
       filteredEntries = filter(widget.entries, _effectiveTextEditingController);
     }
     _menuHasEnabledItem = filteredEntries.any(
@@ -624,16 +668,12 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
         : baseTextStyle?.copyWith(color: disabledColor) ??
               TextStyle(color: disabledColor);
 
-    // Menu de largura fixa: o estilo do tema com essa largura; senão, o estilo de fábrica.
+    // Menu de largura fixa: mínimo e máximo iguais. Com `fixedSize`, a altura livre virava o teto, e uma
+    // lista de dois itens abria com um vazio embaixo.
     final double? menuWidth = widget.menuWidth;
     MenuStyle? effectiveMenuStyle =
-        (menuWidth == null
-            ? null
-            : (theme.menuStyle ?? const MenuStyle()).copyWith(
-                fixedSize: WidgetStateProperty.all(Size.fromWidth(menuWidth)),
-              )) ??
         theme.menuStyle ??
-        defaults.menuStyle!;
+        (menuWidth == null ? defaults.menuStyle! : const MenuStyle());
 
     effectiveMenuStyle = effectiveMenuStyle.copyWith(
       minimumSize: WidgetStateProperty.resolveWith<Size?>((
@@ -643,16 +683,20 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
             ?.resolve(states)
             ?.width;
         return Size(
-          math.min(widget.width, effectiveMaximumWidth ?? widget.width),
+          menuWidth ??
+              math.min(widget.width, effectiveMaximumWidth ?? widget.width),
           0.0,
         );
       }),
     );
 
-    if (widget.menuHeight != null) {
+    if (widget.menuHeight != null || menuWidth != null) {
       effectiveMenuStyle = effectiveMenuStyle.copyWith(
         maximumSize: WidgetStatePropertyAll<Size>(
-          Size(double.infinity, widget.menuHeight!),
+          Size(
+            menuWidth ?? double.infinity,
+            widget.menuHeight ?? double.infinity,
+          ),
         ),
       );
     }
@@ -670,6 +714,8 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
       style: effectiveMenuStyle,
       reservedPadding: EdgeInsets.zero,
       controller: _controller,
+      onOpen: () => menusAbertos.add(this),
+      onClose: () => menusAbertos.remove(this),
       menuChildren: menu,
       crossAxisUnconstrained: false,
       builder: (BuildContext context, MenuController controller, Widget? child) {
@@ -778,24 +824,30 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
         _EnterIntent: CallbackAction<_EnterIntent>(onInvoke: handleEnterKey),
         DismissIntent: DismissMenuAction(controller: _controller),
       },
-      child: Stack(
-        children: <Widget>[
-          // Handling keyboard navigation when the Textfield has no focus.
-          Shortcuts(
-            shortcuts: const <ShortcutActivator, Intent>{
-              SingleActivator(LogicalKeyboardKey.arrowUp): _ArrowUpIntent(),
-              SingleActivator(LogicalKeyboardKey.arrowDown): _ArrowDownIntent(),
-              SingleActivator(LogicalKeyboardKey.enter): _EnterIntent(),
-              SingleActivator(LogicalKeyboardKey.escape): DismissIntent(),
-            },
-            child: Focus(
-              focusNode: _internalFocusNode,
-              skipTraversal: true,
-              child: const SizedBox.shrink(),
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        includeSemantics: false,
+        onKeyEvent: _aoTeclar,
+        child: Stack(
+          children: <Widget>[
+            // Handling keyboard navigation when the Textfield has no focus.
+            Shortcuts(
+              shortcuts: const <ShortcutActivator, Intent>{
+                SingleActivator(LogicalKeyboardKey.arrowUp): _ArrowUpIntent(),
+                SingleActivator(LogicalKeyboardKey.arrowDown): _ArrowDownIntent(),
+                SingleActivator(LogicalKeyboardKey.enter): _EnterIntent(),
+                SingleActivator(LogicalKeyboardKey.escape): DismissIntent(),
+              },
+              child: Focus(
+                focusNode: _internalFocusNode,
+                skipTraversal: true,
+                child: const SizedBox.shrink(),
+              ),
             ),
-          ),
-          menuAnchor,
-        ],
+            menuAnchor,
+          ],
+        ),
       ),
     );
   }
@@ -835,7 +887,10 @@ class _MenuSuspensoState extends State<MenuSuspenso> {
           onPressed: !widget.enabled
               ? null
               : () {
-                  handlePressed(controller);
+                  // Na lista de pesquisa, a setinha também põe o cursor no campo para digitar.
+                  final digitar = widget.pesquisar != null && !controller.isOpen;
+                  handlePressed(controller, focusForKeyboard: !digitar);
+                  if (digitar) widget.focusNode.requestFocus();
                 },
         ),
       ),

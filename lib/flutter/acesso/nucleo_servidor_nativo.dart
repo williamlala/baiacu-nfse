@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
 import '../canal_nucleo.dart';
 import '../diagnostico.dart';
 import 'canal_servidor.dart';
+import 'envio_aos_pedacos.dart';
 import 'perfil_servidor.dart';
 
 /// O transporte fica fora do isolate da interface, inclusive durante uma
@@ -144,7 +145,12 @@ class NucleoServidor implements ConexaoServidor {
         _pedidos.send(('cancelar_transferencia', ficha));
       }
     }
-    final pedido = await _argumentosComArquivos(metodo, argumentos);
+    Future<Object?> servidor(String m, Map<String, Object?> a) => rpc<Object?>(m, a);
+    final pedido = await pedidoQueCabe(
+      servidor,
+      await _argumentosComArquivos(metodo, argumentos, servidor, aoAvisar),
+      aoAvisar: aoAvisar,
+    );
     try {
       final resposta = await _enviar<Map>(
         'aplicativo',
@@ -515,6 +521,8 @@ abstract final class _CorreioNativo {
 Future<Map<String, Object?>> _argumentosComArquivos(
   String metodo,
   Map<String, Object?> argumentos,
+  ChamadaServidor servidor,
+  void Function(Object?)? aoAvisar,
 ) async {
   final entrada = switch (metodo) {
     'cadastro.create_prestador_com_certificado' ||
@@ -531,39 +539,32 @@ Future<Map<String, Object?>> _argumentosComArquivos(
   final porFicha = destino is String && destino.isNotEmpty;
   // Certificado já preparado no cliente (Nucleo._certificadoParaEnvio).
   final pronto = parametros.remove('_arquivo_pronto') as String?;
+  // Sem teto: até [maximoNoPedido] o arquivo vai no pedido; maior, sobe antes aos pedaços
+  // (envio_aos_pedacos.dart) e o pedido leva a ficha.
   String? conteudo;
+  String? ficha;
   if (entrada != null && pronto != null) {
     parametros.remove(entrada);
-    if (pronto.length ~/ 4 * 3 > 3 * 1024 * 1024) {
-      throw ErroNucleo(
-        'ValueError',
-        'O arquivo excede 3 MB, limite de envio ao servidor.',
-      );
+    if (pronto.length ~/ 4 * 3 > maximoNoPedido) {
+      ficha = await enviarAosPedacos(servidor, base64Decode(pronto), aoAvisar: aoAvisar);
+    } else {
+      conteudo = pronto;
     }
-    conteudo = pronto;
   } else if (entrada != null) {
     final caminho = parametros.remove(entrada) as String?;
     if (caminho == null) throw ErroNucleo('ValueError', 'Selecione o arquivo.');
-    final arquivo = File(caminho);
-    if (await arquivo.length() > 3 * 1024 * 1024) {
-      throw ErroNucleo(
-        'ValueError',
-        'O arquivo excede 3 MB, limite de envio ao servidor.',
-      );
+    final dados = await File(caminho).readAsBytes();
+    if (dados.length > maximoNoPedido) {
+      ficha = await enviarAosPedacos(servidor, dados, aoAvisar: aoAvisar);
+    } else {
+      conteudo = base64Encode(dados);
     }
-    final dados = await arquivo.readAsBytes();
-    if (dados.length > 3 * 1024 * 1024) {
-      throw ErroNucleo(
-        'ValueError',
-        'O arquivo excede 3 MB, limite de envio ao servidor.',
-      );
-    }
-    conteudo = base64Encode(dados);
   }
   return {
     'metodo': metodo,
     'parametros': parametros,
-    if (conteudo != null) 'arquivo': conteudo,
+    'arquivo': ?conteudo,
+    'arquivo_ficha': ?ficha,
     // O arquivo gerado fica no servidor e vem por ficha (servidor desde a 1.1.1.2; os
     // anteriores ignoram e mandam o arquivo inteiro na resposta, até 32 MB).
     if (porFicha) 'transferencia': true,

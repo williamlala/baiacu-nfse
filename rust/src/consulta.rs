@@ -22,7 +22,7 @@ const TEMPO: Tempo = Tempo {
     conectar: 5.0,
     ler: 12.0,
 };
-const IDENTIFICACAO: &str = "BaiacuNFSe (consulta de cadastro)";
+const IDENTIFICACAO: &str = "Baiacu NFS-e (consulta de cadastro)";
 
 /// O servidor respondeu com erro (4xx/5xx).
 fn erro_http(status: u16, motivo: &str, url: &str) -> Erro {
@@ -117,15 +117,20 @@ pub fn consultar_cep(cep: &str) -> Res<Value> {
     if verdadeiro(d.get("erro")) {
         return Err(Erro::valor("CEP não encontrado."));
     }
-    Ok(objeto(&[
+    Ok(endereco_do_cep(cep, &d))
+}
+
+/// O endereço do ViaCEP. O "complemento" dele fica de fora: é o trecho da rua que o CEP atende
+/// ("de 510/511 a 1118/1119", "lado ímpar"), não o complemento do imóvel, e iria para a nota.
+fn endereco_do_cep(cep: String, d: &Value) -> Value {
+    objeto(&[
         ("CEP", cep),
-        ("xLgr", campo(&d, "logradouro")),
-        ("xCpl", campo(&d, "complemento")),
-        ("xBairro", campo(&d, "bairro")),
-        ("cidade", campo(&d, "localidade")),
-        ("uf", campo(&d, "uf")),
-        ("cMun", campo(&d, "ibge")),
-    ]))
+        ("xLgr", campo(d, "logradouro")),
+        ("xBairro", campo(d, "bairro")),
+        ("cidade", campo(d, "localidade")),
+        ("uf", campo(d, "uf")),
+        ("cMun", campo(d, "ibge")),
+    ])
 }
 
 fn ibge_do_cep(cep: &str) -> String {
@@ -564,3 +569,22 @@ pub fn listar_municipios() -> Vec<(String, String, String)> {
     dados
 }
 
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn o_trecho_da_rua_nao_vira_complemento() {
+        for trecho in ["de 510/511 a 1118/1119", "lado ímpar", "até 1000 - lado par", ""] {
+            let d = json!({"cep": "90010-000", "logradouro": "Rua de Teste", "complemento": trecho, "bairro": "Centro",
+                "localidade": "Porto Alegre", "uf": "RS", "ibge": "4314902"});
+            let e = endereco_do_cep("90010000".into(), &d);
+            assert!(e.get("xCpl").is_none(), "{e}");
+            assert_eq!((e["xLgr"].as_str(), e["xBairro"].as_str(), e["cMun"].as_str()), (Some("Rua de Teste"), Some("Centro"), Some("4314902")));
+        }
+        // O complemento do cadastro da empresa, na consulta do CNPJ, continua vindo.
+        let empresa = dados_brasilapi(&json!({"razao_social": "EMPRESA DE TESTE LTDA", "complemento": "SALA 302"}));
+        assert_eq!(empresa["xCpl"], "SALA 302");
+        assert_eq!(dados_opencnpj(&json!({"complemento": " SALA   302 "}))["xCpl"], "SALA 302");
+    }
+}

@@ -197,6 +197,7 @@ abstract interface class SocketCanal {
   Future<void> close();
 }
 
+
 abstract interface class ConexaoServidor {
   Stream<Map<String, dynamic>> get eventos;
   Future<void> get fim;

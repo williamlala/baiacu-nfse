@@ -515,10 +515,10 @@ pub fn enviar_nfse_email(
         ("prestador".into(), nome_no_email.clone()),
         (
             "valor".into(),
-            crate::texto::fmt_money_br_num(if nota.vLiq != 0.0 {
-                nota.vLiq
-            } else {
-                nota.vServ
+            // De março de 2027 em diante, o total com o IBS e a CBS: é o que o cliente paga.
+            crate::texto::fmt_money_br_num(match cofre::valor_a_receber(&nota)? {
+                0.0 => nota.vServ,
+                v => v,
             }),
         ),
         // url pública conforme o ambiente REAL; nunca da chave

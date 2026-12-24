@@ -797,7 +797,7 @@ Widget _linhaProporcional(List<Widget> filhos) => Row(
   crossAxisAlignment: CrossAxisAlignment.start,
   children: [
     for (var i = 0; i < filhos.length; i++) ...[
-      if (i > 0) const SizedBox(width: 12),
+      if (i > 0) const SizedBox(width: Medida.espacoEntreCampos),
       Expanded(child: filhos[i]),
     ],
   ],
@@ -1086,7 +1086,7 @@ class _Termometro extends StatelessWidget {
             ],
             quebra: true,
             principal: MainAxisAlignment.spaceBetween,
-            espaco: 12,
+            espaco: Medida.espacoEntreCampos,
             idLayout: 'Grupo.dashboard.limite.valores',
           ),
           if (ritmo != null)
@@ -1773,7 +1773,7 @@ void _abrirParametrosLimite(
           ),
           Botao(
             'Salvar',
-            icone: Icons.check,
+            icone: Icones.confirmar,
             desabilitado: gravando,
             aoClicar: () => unawaited(salvar()),
             largura: TamanhosDashboard.salvarParametrosLimite.largura,

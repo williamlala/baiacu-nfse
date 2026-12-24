@@ -7,7 +7,7 @@
 //! só as linhas boas. A exportação usa as mesmas colunas, para backup e migração.
 //! Só a identidade do cliente (documento, nome, endereço, um telefone e um e-mail) entra aqui;
 //! os serviços e a tributação continuam no cadastro de cada cliente.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -285,6 +285,9 @@ fn conferir(linhas: &planilha::Linhas) -> Res<Vec<Linha>> {
 /// Lê e confere a planilha sem gravar nada.
 pub fn previa(prestador: &str, origem: &Path) -> Res<Value> {
     let linhas = conferir(&ler_planilha(origem)?)?;
+    // Uma consulta só: uma por linha levava mais de um minuto numa planilha de 40 mil clientes.
+    let cadastrados: HashSet<String> =
+        cadastro::list_tomadores(prestador)?.into_iter().map(|t| t.documento).collect();
     let mut novos = 0;
     let mut existentes = 0;
     let mut com_erro = 0;
@@ -293,7 +296,7 @@ pub fn previa(prestador: &str, origem: &Path) -> Res<Value> {
         let situacao = if !l.erros.is_empty() {
             com_erro += 1;
             "erro"
-        } else if cadastro::tomador_cadastrado(prestador, &l.documento)? {
+        } else if cadastrados.contains(&only_doc(&l.documento)) {
             existentes += 1;
             "existente"
         } else {

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Touca de Papai Noel do baiacu do Server: sai de dentro da coroa. O quadro tem a largura do baiacu (512) e começa 192 acima dele. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 -192 512 512">
+ <g transform="translate(236 34) rotate(-14) scale(1.04)" stroke-linecap="round" stroke-linejoin="round">
+  <path fill="#E5352B" d="M108 0 C106 -84 62 -160 -18 -164 C-92 -167 -150 -126 -166 -62 C-146 -92 -118 -104 -88 -98 C-102 -68 -108 -36 -108 0 L-108 46 L108 60 Z"/>
+  <path fill="#B9211B" d="M108 0 C107 -40 97 -78 78 -108 C82 -60 60 -24 20 0 Z"/>
+  <path fill="none" stroke="#FF8A7A" stroke-width="13" d="M-96 -132 C-74 -143 -48 -147 -22 -143"/>
+  <path fill="none" stroke="#000000" stroke-width="12" d="M-88 -98 C-68 -105 -50 -103 -34 -92"/>
+  <path fill="none" stroke="#000000" stroke-width="19" d="M108 0 C106 -84 62 -160 -18 -164 C-92 -167 -150 -126 -166 -62 C-146 -92 -118 -104 -88 -98 C-102 -68 -108 -36 -108 0"/>
+  <circle cx="-172" cy="-44" r="36" fill="#000000"/>
+  <circle cx="-172" cy="-44" r="18" fill="#D3E2EC"/>
+  <circle cx="-174" cy="-47" r="14" fill="#FFFFFF"/>
+ </g>
+</svg>

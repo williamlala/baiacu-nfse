@@ -1,9 +1,12 @@
 //! Notícias da NFS-e: as últimas publicações oficiais do portal gov.br/nfse, para o botão
 //! "Notícias" do topo.
 //!
-//! Duas fontes, os feeds RSS do próprio portal (Plone):
-//! - notícias (`portal_type=collective.nitf.content`): avisos do Comitê Gestor, cronogramas;
+//! Duas fontes, da API pública do próprio portal (Plone), a mesma que as páginas dele consultam:
+//! - notícias (`portal_type=News Item`): avisos do Comitê Gestor, cronogramas;
 //! - documentos (`portal_type=File`): Notas Técnicas, anexos de leiaute e pacotes XSD novos.
+//!
+//! Até 18/12/2026 a lista vinha do RSS (`search_rss`) e o texto, do HTML da página. Nesse dia o
+//! portal trocou de plataforma: o RSS passou a responder 404 e o HTML das páginas vem sem o texto.
 //!
 //! Só lê: nada é gravado aqui (o que já foi visto fica nas preferências, pela tela). Roda no
 //! processo da tela, inclusive no modo cliente: cada computador consulta o portal por conta
@@ -17,13 +20,15 @@ use serde_json::{Value, json};
 use crate::erro::{Erro, Res};
 use crate::rede::Sessao;
 
-const BASE: &str = "https://www.gov.br/nfse/pt-br/search_rss";
-const FEED_NOTICIAS: &str = "portal_type=collective.nitf.content&sort_on=effective&sort_order=reverse";
-const FEED_DOCUMENTOS: &str = "portal_type=File&sort_on=effective&sort_order=reverse";
+/// Raiz da API do portal: o endereço público da página, com `++api++` depois de `/nfse/`.
+const PREFIXO_API: &str = "https://www.gov.br/nfse/++api++/";
+const BUSCA_NOTICIAS: &str = "portal_type=News%20Item&b_size=25";
+/// Mais itens que nas notícias: boa parte dos documentos é da NFS-e Via ou dos municípios.
+const BUSCA_DOCUMENTOS: &str = "portal_type=File&b_size=50";
 /// Página de notícias do portal (o "Ver todas" da tela).
 pub const PAGINA_NOTICIAS: &str = "https://www.gov.br/nfse/pt-br/noticias";
 const PREFIXO_LINK: &str = "https://www.gov.br/nfse/";
-/// Os feeds têm ~15 KB; o limite só barra uma resposta que não é a esperada.
+/// As respostas têm ~60 KB; o limite só barra uma resposta que não é a esperada.
 const LIMITE: u64 = 2 << 20;
 /// Itens devolvidos à tela (somando as duas fontes).
 const MAXIMO: usize = 20;
@@ -45,21 +50,11 @@ impl Noticia {
     }
 }
 
-/// "2026/12/04 18:13:00 GMT-3" → "2026-12-04T18:13".
-fn data_do_feed(texto: &str) -> Option<String> {
-    let t = texto.trim();
-    let (dia, hora) = t.split_once(' ')?;
-    let partes: Vec<&str> = dia.split('/').collect();
-    let [a, m, d] = partes.as_slice() else { return None };
-    let ok = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
-    if !(ok(a, 4) && ok(m, 2) && ok(d, 2)) {
-        return None;
-    }
-    let hm = hora.get(..5).filter(|h| {
-        let b = h.as_bytes();
-        b[2] == b':' && ok(&h[..2], 2) && ok(&h[3..], 2)
-    })?;
-    Some(format!("{a}-{m}-{d}T{hm}"))
+/// "2026-12-09T01:45:36+00:00" → "2026-12-08T22:45" (o portal responde em UTC e mostra em Brasília).
+fn data_do_portal(texto: &str) -> Option<String> {
+    let brasilia = chrono::FixedOffset::west_opt(3 * 3600)?;
+    let data = chrono::DateTime::parse_from_rfc3339(texto.trim()).ok()?;
+    Some(data.with_timezone(&brasilia).format("%Y-%m-%dT%H:%M").to_string())
 }
 
 /// Tira espaços repetidos e quebras de linha de um título.
@@ -97,22 +92,16 @@ fn documento_fora_do_assunto(titulo: &str, link: &str) -> bool {
         || [".jpg", ".jpeg", ".png", ".gif", ".webp"].iter().any(|e| t.ends_with(e))
 }
 
-/// Os itens de um feed RSS 1.0 (RDF) do portal.
-pub fn itens_do_feed(xml: &str, tipo: &'static str) -> Res<Vec<Noticia>> {
-    let doc = roxmltree::Document::parse(xml)
-        .map_err(|_| Erro::valor("O portal da NFS-e respondeu num formato inesperado."))?;
-    let filho = |no: roxmltree::Node, nome: &str| {
-        no.children()
-            .find(|c| c.is_element() && c.tag_name().name() == nome)
-            .and_then(|c| c.text())
-            .map(limpar)
-            .unwrap_or_default()
-    };
+/// Os itens de uma busca da API do portal (`@search`).
+pub fn itens_da_busca(corpo: &[u8], tipo: &'static str) -> Res<Vec<Noticia>> {
+    let resposta: Value = serde_json::from_slice(corpo).map_err(|_| formato_inesperado())?;
+    let lista = resposta.get("items").and_then(Value::as_array).ok_or_else(formato_inesperado)?;
+    let campo = |item: &Value, nome: &str| item.get(nome).and_then(Value::as_str).map(limpar).unwrap_or_default();
     let mut itens = Vec::new();
-    for item in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "item") {
-        let titulo = filho(item, "title");
-        let link = filho(item, "link");
-        let Some(data) = data_do_feed(&filho(item, "date")) else { continue };
+    for item in lista {
+        let titulo = campo(item, "title");
+        let link = campo(item, "@id");
+        let Some(data) = data_do_portal(&campo(item, "effective")) else { continue };
         if titulo.is_empty() || !link.starts_with(PREFIXO_LINK) || link.contains(char::is_whitespace) {
             continue;
         }
@@ -125,6 +114,10 @@ pub fn itens_do_feed(xml: &str, tipo: &'static str) -> Res<Vec<Noticia>> {
     Ok(itens)
 }
 
+fn formato_inesperado() -> Erro {
+    Erro::valor("O portal da NFS-e respondeu num formato inesperado.")
+}
+
 /// Junta as fontes: mais nova primeiro, sem repetir link, no máximo [MAXIMO].
 pub fn juntar(mut itens: Vec<Noticia>) -> Vec<Noticia> {
     itens.sort_by(|a, b| b.data.cmp(&a.data).then_with(|| a.titulo.cmp(&b.titulo)));
@@ -134,16 +127,16 @@ pub fn juntar(mut itens: Vec<Noticia>) -> Vec<Noticia> {
     itens
 }
 
-fn baixar_feed(s: &Sessao, consulta: &str) -> Res<String> {
-    let url = format!("{BASE}?{consulta}");
-    let r = s.get_ate(&url, &[("Accept", "application/rss+xml, application/xml, text/xml")], LIMITE)?;
+/// GET na API do portal; confere o endereço final e a situação.
+fn consultar(s: &Sessao, url: &str, limite: u64) -> Res<Vec<u8>> {
+    let r = s.get_ate(url, &[("Accept", "application/json")], limite)?;
     if !r.url.starts_with("https://www.gov.br/") {
         return Err(Erro::valor("O portal da NFS-e redirecionou para outro endereço."));
     }
     if r.status != 200 {
         return Err(Erro::valor(format!("O portal da NFS-e respondeu {}.", r.status)));
     }
-    Ok(String::from_utf8_lossy(&r.corpo).into_owned())
+    Ok(r.corpo)
 }
 
 /// `noticias.buscar`: as últimas publicações. Se só uma das fontes falhar, devolve a outra
@@ -152,16 +145,19 @@ pub fn buscar() -> Res<Value> {
     let s = Sessao::nova(None, crate::rede::Tempo { conectar: 10.0, ler: 20.0 }, "Baiacu-NFS-e (noticias)", false)?;
     let mut itens = Vec::new();
     let mut falhas = Vec::new();
-    for (consulta, tipo) in [(FEED_NOTICIAS, "noticia"), (FEED_DOCUMENTOS, "documento")] {
-        match baixar_feed(&s, consulta).and_then(|xml| itens_do_feed(&xml, tipo)) {
+    for (busca, tipo) in [(BUSCA_NOTICIAS, "noticia"), (BUSCA_DOCUMENTOS, "documento")] {
+        let url = format!("{PREFIXO_API}pt-br/@search?{busca}&sort_on=effective&sort_order=reverse&metadata_fields=effective");
+        match consultar(&s, &url, LIMITE).and_then(|corpo| itens_da_busca(&corpo, tipo)) {
             Ok(mut lidos) => itens.append(&mut lidos),
-            Err(e) => falhas.push(e),
+            Err(e) => {
+                // O endereço vai junto: foi ele que mudou em 18/12/2026.
+                crate::registro::aviso("noticias", &format!("falha ao consultar o portal: {e} ({url})"));
+                falhas.push(e);
+            }
         }
     }
     if falhas.len() == 2 {
-        let e = falhas.remove(0);
-        crate::registro::aviso("noticias", &format!("falha ao consultar o portal: {e}"));
-        return Err(e);
+        return Err(falhas.remove(0));
     }
     let itens = juntar(itens);
     crate::registro::registrar(
@@ -180,7 +176,7 @@ pub fn buscar() -> Res<Value> {
 // Leitura de uma notícia (prévia e janela "ler a notícia")
 // ------------------------------------------------------------------------------------------- //
 
-/// A página de uma notícia tem ~100 KB.
+/// Uma notícia tem ~30 KB na API.
 const LIMITE_NOTICIA: u64 = 4 << 20;
 const MAX_BLOCOS: usize = 300;
 const MAX_TEXTO: usize = 60_000;
@@ -236,29 +232,70 @@ fn link_absoluto(href: &str) -> Option<String> {
     None
 }
 
-/// O trecho HTML do corpo: do `<div ...rnews:articleBody...>` até o `</div>` que o fecha.
-fn corpo_da_pagina(html: &str) -> Option<&str> {
-    let marca = html.find("rnews:articleBody").or_else(|| html.find("id=\"parent-fieldname-text\""))?;
-    let abre = html[..marca].rfind("<div")?;
-    let inicio = html[abre..].find('>')? + abre + 1;
-    let mut nivel = 1usize;
-    let mut i = inicio;
-    // Compara em bytes: depois de um "<" pode vir um caractere de vários bytes ("<“...").
-    let bytes = html.as_bytes();
-    while let Some(pos) = html[i..].find('<') {
-        let j = i + pos;
-        let resto = &bytes[j..];
-        if resto.len() >= 4 && resto[..4].eq_ignore_ascii_case(b"<div") {
-            nivel += 1;
-        } else if resto.len() >= 5 && resto[..5].eq_ignore_ascii_case(b"</div") {
-            nivel -= 1;
-            if nivel == 0 {
-                return Some(&html[inicio..j]);
+/// O endereço de uma página do portal na API dele.
+fn endereco_da_api(link: &str) -> Option<String> {
+    let resto = link.strip_prefix(PREFIXO_LINK)?.split(['?', '#']).next()?.trim_end_matches('/');
+    (!resto.is_empty() && !resto.starts_with("++")).then(|| format!("{PREFIXO_API}{resto}"))
+}
+
+/// O corpo de uma notícia em HTML simples, a partir dos blocos da API, para o leitor de HTML
+/// abaixo. Aproveita o texto de qualquer bloco no formato do editor do portal ("slate"), os de
+/// HTML e as tabelas; título, imagem, data e botões de compartilhar ficam de fora.
+fn html_dos_blocos(pagina: &Value) -> String {
+    fn texto(no: &Value, html: &mut String) {
+        if let Some(t) = no.get("text").and_then(Value::as_str) {
+            html.push_str(&html_escape::encode_text(t).replace('\n', "<br>"));
+            return;
+        }
+        let filhos = no.get("children").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let tipo = no.get("type").and_then(Value::as_str).unwrap_or("");
+        let (abre, fecha) = match tipo {
+            "p" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "b" | "strong" => {
+                (format!("<{tipo}>"), format!("</{tipo}>"))
+            }
+            "link" | "a" => {
+                let url = no.pointer("/data/url").and_then(Value::as_str).unwrap_or("");
+                (format!("<a href=\"{}\">", html_escape::encode_double_quoted_attribute(url)), "</a>".to_string())
+            }
+            _ => Default::default(),
+        };
+        html.push_str(&abre);
+        filhos.iter().for_each(|f| texto(f, html));
+        html.push_str(&fecha);
+    }
+    fn lista<'a>(v: &'a Value, campo: &str) -> &'a [Value] {
+        v.get(campo).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    }
+    fn bloco(b: &Value, html: &mut String) {
+        lista(b, "value").iter().for_each(|no| texto(no, html));
+        if b.get("@type").and_then(Value::as_str) == Some("html") {
+            html.push_str(b.get("html").and_then(Value::as_str).unwrap_or(""));
+            html.push_str("<br>");
+        }
+        for linha in b.get("table").map(|t| lista(t, "rows")).unwrap_or_default() {
+            html.push_str("<tr>");
+            for celula in lista(linha, "cells") {
+                html.push_str("<td>");
+                // Só o conteúdo dos parágrafos: um <p> dentro da célula partiria a linha.
+                lista(celula, "value").iter().flat_map(|no| lista(no, "children")).for_each(|no| texto(no, html));
+            }
+            html.push_str("</tr>");
+        }
+        // Blocos que guardam outros (colunas, sanfona).
+        blocos(b, html);
+        b.get("data").into_iter().for_each(|d| blocos(d, html));
+    }
+    fn blocos(v: &Value, html: &mut String) {
+        let Some(todos) = v.get("blocks") else { return };
+        for id in v.pointer("/blocks_layout/items").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(b) = id.as_str().and_then(|id| todos.get(id)) {
+                bloco(b, html);
             }
         }
-        i = j + 1;
     }
-    Some(&html[inicio..])
+    let mut html = String::new();
+    blocos(pagina, &mut html);
+    html
 }
 
 /// Transforma o HTML do corpo em blocos de texto. Só texto, negrito e links: nada do HTML é
@@ -303,20 +340,23 @@ pub fn blocos_do_html(corpo: &str) -> Vec<Bloco> {
             let t = html_escape::decode_html_entities(bruto);
             let mut limpo = String::with_capacity(t.len());
             let mut espaco = false;
+            // Um espaço só, e nunca no começo do bloco. Vale também para o trecho que é só
+            // espaço, entre um negrito e um link.
+            let cabe_espaco = |limpo: &str, atual: &[Trecho]| {
+                !limpo.is_empty() || atual.last().is_some_and(|x| !x.texto.ends_with(' '))
+            };
             for c in t.chars() {
                 if c.is_whitespace() {
                     espaco = true;
                 } else {
-                    if espaco && (!limpo.is_empty() || self.atual.last().is_some_and(|x| !x.texto.ends_with(' '))) {
-                        limpo.push(' ');
-                    } else if espaco && limpo.is_empty() && !self.atual.is_empty() {
+                    if espaco && cabe_espaco(&limpo, &self.atual) {
                         limpo.push(' ');
                     }
                     espaco = false;
                     limpo.push(c);
                 }
             }
-            if espaco && !limpo.is_empty() {
+            if espaco && cabe_espaco(&limpo, &self.atual) {
                 limpo.push(' ');
             }
             if limpo.is_empty() || self.total >= MAX_TEXTO {
@@ -397,16 +437,6 @@ pub fn blocos_do_html(corpo: &str) -> Vec<Bloco> {
     e.blocos
 }
 
-/// O resumo da página (`<p class="documentDescription">`), quando há.
-fn descricao_da_pagina(html: &str) -> String {
-    let Some(marca) = html.find("documentDescription") else { return String::new() };
-    let Some(abre) = html[marca..].find('>') else { return String::new() };
-    let inicio = marca + abre + 1;
-    let Some(fim) = html[inicio..].find("</") else { return String::new() };
-    let texto = html_escape::decode_html_entities(&html[inicio..inicio + fim]);
-    limpar(&texto)
-}
-
 fn bloco_json(b: &Bloco) -> Value {
     json!({
         "tipo": b.tipo,
@@ -417,29 +447,23 @@ fn bloco_json(b: &Bloco) -> Value {
 /// `noticias.ler`: o texto de uma notícia do portal, em blocos. Só aceita páginas de
 /// www.gov.br/nfse.
 pub fn ler(link: &str) -> Res<Value> {
-    if !link.starts_with(PREFIXO_LINK) || link.contains(char::is_whitespace) {
+    let Some(url) = endereco_da_api(link).filter(|u| !u.contains(char::is_whitespace)) else {
         return Err(Erro::valor("Endereço fora do portal da NFS-e recusado."));
-    }
+    };
     let s = Sessao::nova(None, crate::rede::Tempo { conectar: 10.0, ler: 20.0 }, "Baiacu-NFS-e (noticias)", false)?;
     // Uma queda de conexão passageira não deixa a notícia sem texto: tenta mais uma vez.
-    let r = match s.get_ate(link, &[("Accept", "text/html")], LIMITE_NOTICIA) {
-        Ok(r) => r,
-        Err(e) => {
-            crate::registro::aviso("noticias", &format!("nova tentativa de ler a notícia: {e}"));
-            s.get_ate(link, &[("Accept", "text/html")], LIMITE_NOTICIA)?
-        }
-    };
-    if !r.url.starts_with("https://www.gov.br/") {
-        return Err(Erro::valor("O portal da NFS-e redirecionou para outro endereço."));
+    let corpo = consultar(&s, &url, LIMITE_NOTICIA).or_else(|e| {
+        crate::registro::aviso("noticias", &format!("nova tentativa de ler a notícia: {e} ({url})"));
+        consultar(&s, &url, LIMITE_NOTICIA)
+    })?;
+    let pagina: Value = serde_json::from_slice(&corpo).map_err(|_| formato_inesperado())?;
+    let blocos = blocos_do_html(&html_dos_blocos(&pagina));
+    if blocos.is_empty() {
+        crate::registro::aviso("noticias", &format!("a notícia veio sem texto ({url})"));
     }
-    if r.status != 200 {
-        return Err(Erro::valor(format!("O portal da NFS-e respondeu {}.", r.status)));
-    }
-    let html = String::from_utf8_lossy(&r.corpo);
-    let blocos = corpo_da_pagina(&html).map(blocos_do_html).unwrap_or_default();
     Ok(json!({
         "link": link,
-        "descricao": descricao_da_pagina(&html),
+        "descricao": limpar(pagina.get("description").and_then(Value::as_str).unwrap_or("")),
         "blocos": blocos.iter().map(bloco_json).collect::<Vec<_>>(),
     }))
 }
@@ -448,36 +472,32 @@ pub fn ler(link: &str) -> Res<Value> {
 mod testes {
     use super::*;
 
-    const FEED: &str = r#"<?xml version="1.0" encoding="utf-8" ?>
-<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns="http://purl.org/rss/1.0/">
-<channel rdf:about="https://www.gov.br/nfse/pt-br/search_rss"><title>Português (Brasil)</title></channel>
-  <item rdf:about="https://www.gov.br/nfse/pt-br/noticias/a">
-    <title>Releases 1, 2 e 3 da Nota Técnica 009
-      entram em produção</title>
-    <link>https://www.gov.br/nfse/pt-br/noticias/a</link>
-    <description></description>
-    <dc:date>2026/12/04 18:13:00 GMT-3</dc:date>
-  </item>
-  <item rdf:about="x"><title>Fora</title><link>https://mal.com/x</link><dc:date>2026/12/05 10:00:00 GMT-3</dc:date></item>
-  <item rdf:about="y"><title>Sem data</title><link>https://www.gov.br/nfse/y</link></item>
-  <item rdf:about="z"><title>Esquemas XSD Produção Restrita 20261208</title><link>https://www.gov.br/nfse/pt-br/z.zip/view</link><dc:date>2026/12/08 15:42:48 GMT-3</dc:date></item>
-  <item rdf:about="v"><title>Guia NFS-e Via</title><link>https://www.gov.br/nfse/pt-br/nfs-e-via/doc/v.pdf/view</link><dc:date>2026/12/03 20:23:35 GMT-3</dc:date></item>
-  <item rdf:about="m"><title>PROD-RES-manual-municípios-apis.pdf</title><link>https://www.gov.br/nfse/pt-br/m.pdf/view</link><dc:date>2026/11/25 15:42:50 GMT-3</dc:date></item>
-</rdf:RDF>"#;
+    const BUSCA: &str = r#"{"@id": "https://www.gov.br/nfse/pt-br/@search", "items_total": 7, "items": [
+  {"@id": "https://www.gov.br/nfse/pt-br/noticias/a", "@type": "News Item", "title": "Releases 1, 2 e 3 da Nota Técnica 009\n entram em produção", "effective": "2026-12-04T21:13:00+00:00"},
+  {"@id": "https://mal.com/x", "title": "Fora", "effective": "2026-12-05T13:00:00+00:00"},
+  {"@id": "https://www.gov.br/nfse/y", "title": "Sem data", "effective": null},
+  {"@id": "https://www.gov.br/nfse/pt-br/z.zip", "title": "Esquemas XSD Produção Restrita 20261208", "effective": "2026-12-08T18:42:48+00:00"},
+  {"@id": "https://www.gov.br/nfse/pt-br/nfs-e-via/doc/v.pdf", "title": "Guia NFS-e Via", "effective": "2026-12-03T23:23:35+00:00"},
+  {"@id": "https://www.gov.br/nfse/pt-br/m.pdf", "title": "PROD-RES-manual-municípios-apis.pdf", "effective": "2026-11-25T18:42:50+00:00"},
+  {"title": "Sem endereço", "effective": "2026-11-25T18:42:50+00:00"}
+]}"#;
 
     #[test]
-    fn le_o_feed_do_portal() {
-        let n = itens_do_feed(FEED, "noticia").unwrap();
+    fn le_a_busca_do_portal() {
+        let n = itens_da_busca(BUSCA.as_bytes(), "noticia").unwrap();
         assert_eq!(n.len(), 3, "{n:?}");
         assert_eq!(n[0].titulo, "Releases 1, 2 e 3 da Nota Técnica 009 entram em produção");
         assert_eq!(n[0].data, "2026-12-04T18:13");
         assert!(n.iter().all(|i| i.link.starts_with(PREFIXO_LINK)));
-        let d = itens_do_feed(FEED, "documento").unwrap();
+        let d = itens_da_busca(BUSCA.as_bytes(), "documento").unwrap();
         assert_eq!(d.iter().map(|i| i.titulo.as_str()).collect::<Vec<_>>(), [
             "Releases 1, 2 e 3 da Nota Técnica 009 entram em produção",
             "Esquemas XSD Produção Restrita 20261208",
         ]);
-        assert!(itens_do_feed("<html>", "noticia").is_err());
+        // A página do portal no lugar da API, ou a API com outro formato.
+        assert!(itens_da_busca(b"<!doctype html>", "noticia").is_err());
+        assert!(itens_da_busca(b"{\"message\": \"x\"}", "noticia").is_err());
+        assert!(itens_da_busca(b"{\"items\": []}", "noticia").unwrap().is_empty());
         assert_eq!(titulo_de_documento("ANEXO_I-SEFIN_ADN-DPS_NFSe-v1.02-20261208.xlsx"), "ANEXO I-SEFIN ADN-DPS NFSe-v1.02-20261208");
         assert_eq!(titulo_de_documento("Nota Técnica Nº 009 v1.02"), "Nota Técnica Nº 009 v1.02");
         assert_eq!(titulo_de_documento("manual.pdf"), "manual");
@@ -485,58 +505,67 @@ mod testes {
 
     #[test]
     fn le_o_corpo_da_noticia() {
-        let html = r#"<html><head><script>x()</script></head><body>
-<p class="documentDescription">  Resumo &amp; destaque </p>
-<div id="parent-fieldname-text" class=""><div property="rnews:articleBody"><div class="br-message warning">
-  <div class="icon"><i class="fas"></i></div>
-  <div class="content"><p><strong>Atualização:</strong> adiada para 08/12.</p></div>
-</div>
-<p>A SE/CGNFS-e informa que a <b>NT 009</b> avança. Veja <a href="/nfse/pt-br/cronograma" class="x">aqui</a>.</p>
-<ul><li>Item um</li><li>Item <a href="javascript:alert(1)">dois</a></li></ul>
-<h3>Intertítulo</h3><p>Linha 1<br/>Linha 2</p><img src="x.png"/><style>p{}</style>
-<table><tr><td>A</td><td>B</td></tr></table>
-</div></div><div class="social-links"><a href="http://facebook.com">Compartilhe</a></div></body></html>"#;
-        assert_eq!(descricao_da_pagina(html), "Resumo & destaque");
-        let b = blocos_do_html(corpo_da_pagina(html).unwrap());
+        let pagina: Value = serde_json::from_str(r#"{
+  "blocks_layout": {"items": ["t", "i", "v", "p", "l", "h", "x", "q", "c", "sumiu"]},
+  "blocks": {
+    "q": {"@type": "slateTable", "table": {"rows": [{"cells": [
+      {"type": "header", "value": [{"type": "p", "children": [{"text": "A"}]}]},
+      {"type": "data", "value": [{"type": "p", "children": [{"type": "strong", "children": [{"text": "B"}]}]}]}]}]}},
+    "t": {"@type": "title"},
+    "i": {"@type": "image", "alt": "foto", "url": "x.png"},
+    "v": {"@type": "slate", "value": [{"type": "p", "children": [{"text": "      "}]}]},
+    "p": {"@type": "slate", "value": [{"type": "p", "children": [{"text": "A SE/CGNFS-e informa: 1 < 2 & a "}, {"type": "strong", "children": [{"text": "NT 009"}]},
+      {"text": " avança. Veja "}, {"type": "link", "data": {"url": "/nfse/pt-br/noticias"}, "children": [{"text": ""}, {"type": "i", "children": [{"text": "aqui"}]}]}, {"text": "."}]}]},
+    "l": {"@type": "slate", "value": [{"type": "ul", "children": [{"type": "li", "children": [{"text": "Item um"}]},
+      {"type": "li", "children": [{"text": "Item "}, {"type": "link", "data": {"url": "javascript:alert(1)"}, "children": [{"text": "dois"}]}]}]}]},
+    "h": {"@type": "slate", "value": [{"type": "h3", "children": [{"text": "Intertítulo"}]}, {"type": "p", "children": [{"text": "Linha 1\nLinha 2"}]}]},
+    "x": {"@type": "html", "html": "<div class=\"br-message warning\"><p><b>Atualização:</b> adiada para 08/12.</p></div><script>x()</script><style>p{}</style>"},
+    "c": {"@type": "gridBlock", "blocks_layout": {"items": ["c1"]}, "blocks": {"c1": {"@type": "slate", "value": [{"type": "p", "children": [{"text": " "}, {"type": "b", "children": [{"text": "Na "}]}, {"text": "\u00a0"}, {"type": "link", "data": {"url": "https://www.gov.br/x"}, "children": [{"text": " coluna"}]}, {"text": " "}]}]}}}
+  }}"#).unwrap();
+        let b = blocos_do_html(&html_dos_blocos(&pagina));
         let textos: Vec<(String, &str)> = b
             .iter()
             .map(|x| (x.trechos.iter().map(|t| t.texto.as_str()).collect::<String>(), x.tipo))
             .collect();
         assert_eq!(textos, vec![
-            ("Atualização: adiada para 08/12.".to_string(), "aviso"),
-            ("A SE/CGNFS-e informa que a NT 009 avança. Veja aqui.".to_string(), "p"),
+            ("A SE/CGNFS-e informa: 1 < 2 & a NT 009 avança. Veja aqui.".to_string(), "p"),
             ("Item um".to_string(), "li"),
             ("Item dois".to_string(), "li"),
             ("Intertítulo".to_string(), "h"),
             ("Linha 1".to_string(), "p"),
             ("Linha 2".to_string(), "p"),
+            ("Atualização: adiada para 08/12.".to_string(), "aviso"),
             ("A · B".to_string(), "p"),
+            ("Na coluna".to_string(), "p"),
         ]);
-        assert!(b[0].trechos[0].negrito && b[0].trechos[0].texto == "Atualização:");
-        assert_eq!(b[1].trechos[1].texto, "NT 009");
-        assert!(b[1].trechos[1].negrito);
-        let link = b[1].trechos.iter().find(|t| t.link.is_some()).unwrap();
-        assert_eq!(link.link.as_deref(), Some("https://www.gov.br/nfse/pt-br/cronograma"));
-        assert!(b[3].trechos.iter().all(|t| t.link.is_none()), "javascript: nunca vira link");
-        assert!(ler("https://mal.com/x").is_err());
+        assert_eq!(b[0].trechos[1].texto, "NT 009");
+        assert!(b[0].trechos[1].negrito);
+        let link = b[0].trechos.iter().find(|t| t.link.is_some()).unwrap();
+        assert_eq!(link.link.as_deref(), Some("https://www.gov.br/nfse/pt-br/noticias"));
+        assert!(b[2].trechos.iter().all(|t| t.link.is_none()), "javascript: nunca vira link");
+        assert!(b[6].trechos[0].negrito && b[6].trechos[0].texto == "Atualização:");
+        assert!(html_dos_blocos(&json!({"title": "sem blocos"})).is_empty());
     }
 
     #[test]
-    fn corpo_com_aspas_curvas_logo_apos_o_menor_que() {
-        // "<< “" fazia a comparação de "<div" cortar o caractere de 3 bytes ao meio (panic).
-        let html = "<div property=\"rnews:articleBody\"><p>a << “b” 1<é</p><div>x</div></div><p>fora</p>";
-        let corpo = corpo_da_pagina(html).unwrap();
-        assert!(corpo.ends_with("<div>x</div>"));
-        let b = blocos_do_html(corpo);
-        assert_eq!(b.len(), 2);
+    fn endereco_da_noticia_na_api() {
+        let api = |l: &str| endereco_da_api(l);
+        assert_eq!(api("https://www.gov.br/nfse/pt-br/noticias/a/").as_deref(), Some("https://www.gov.br/nfse/++api++/pt-br/noticias/a"));
+        assert_eq!(api("https://www.gov.br/nfse/pt-br/noticias/a?x=1#y").as_deref(), Some("https://www.gov.br/nfse/++api++/pt-br/noticias/a"));
+        for ruim in ["https://mal.com/x", "http://www.gov.br/nfse/a", "https://www.gov.br/nfse/", "https://www.gov.br/nfse/++api++/a", ""] {
+            assert_eq!(api(ruim), None, "{ruim}");
+            assert!(ler(ruim).is_err(), "{ruim}");
+        }
     }
 
     #[test]
     fn datas_do_portal() {
-        assert_eq!(data_do_feed("2026/12/08 15:42:48 GMT-3").as_deref(), Some("2026-12-08T15:42"));
-        assert_eq!(data_do_feed(" 2026/01/02 07:05:00 GMT-3 ").as_deref(), Some("2026-01-02T07:05"));
-        for ruim in ["", "2026-12-08 15:42", "2026/12/8 15:42:00", "2026/12/08", "2026/12/08 1:42"] {
-            assert_eq!(data_do_feed(ruim), None, "{ruim}");
+        assert_eq!(data_do_portal("2026-12-08T18:42:48+00:00").as_deref(), Some("2026-12-08T15:42"));
+        // Vira o dia: 01h45 em UTC ainda é a noite anterior em Brasília.
+        assert_eq!(data_do_portal("2026-12-09T01:45:36+00:00").as_deref(), Some("2026-12-08T22:45"));
+        assert_eq!(data_do_portal(" 2026-01-02T07:05:00-03:00 ").as_deref(), Some("2026-01-02T07:05"));
+        for ruim in ["", "2026/12/08 15:42:48 GMT-3", "2026-12-08", "None"] {
+            assert_eq!(data_do_portal(ruim), None, "{ruim}");
         }
     }
 

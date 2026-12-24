@@ -443,6 +443,10 @@ fn cabecalho(estado: &Value, login: &str) {
         let nova = limpo(estado["atualizacao"]["versao"].as_str().unwrap_or_default());
         linhas.push(amarelo(&caber(&format!("Versão {nova} disponível: veja Versão e atualização"), l)));
     }
+    if estado["relogio"]["situacao"] == "errado" {
+        let resumo = limpo(estado["relogio"]["resumo"].as_str().unwrap_or_default());
+        linhas.push(amarelo(&caber(&format!("Relógio errado ({resumo}): veja Resumo das configurações"), l)));
+    }
     if !login.is_empty() {
         linhas.push(fraco(&caber(&format!("Conectado como {login}"), l)));
     }
@@ -819,6 +823,9 @@ fn resumo(p: &mut Painel) -> io::Result<Depois> {
     item("Desde", data_hora(e["situacao"]["desde"].as_i64()));
     item("Plataforma", if conteiner { "Linux (contêiner Docker)" } else { "Linux" });
     item("Fuso horário", env::var("TZ").unwrap_or_else(|_| "do sistema".to_owned()));
+    let relogio = limpo(e["relogio"]["resumo"].as_str().unwrap_or("ainda não conferido"));
+    item("Relógio", if e["relogio"]["situacao"] == "errado" { amarelo(&relogio) } else { relogio });
+    aviso(&e["relogio"]);
     item("Pasta de dados", dados.display().to_string());
 
     grupo("Database");

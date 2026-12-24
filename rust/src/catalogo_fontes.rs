@@ -36,8 +36,12 @@ const CALCULADORAS: [(&str, &str); 2] = [
     ("2", "https://piloto-cbs.tributos.gov.br/servico/calculadora-consumo/api/calculadora"),
 ];
 const URL_CFF: &str = "https://dfe-portal.svrs.rs.gov.br/CFF/ClassificacaoTributaria";
-const URL_RTC: &str = "https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/rtc";
-const URL_DOC_ATUAL: &str = "https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual";
+/// Arquivos das pastas "Documentação RTC" e "Documentação atual" do gov.br/nfse, pela API do portal
+/// (desde 18/12/2026 as páginas vêm sem os links no HTML, ver noticias.rs).
+const URL_RTC: &str =
+    "https://www.gov.br/nfse/++api++/pt-br/biblioteca/documentacao-tecnica/rtc/@search?portal_type=File&b_size=200";
+const URL_DOC_ATUAL: &str =
+    "https://www.gov.br/nfse/++api++/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/@search?portal_type=File&b_size=200";
 /// Hosts aceitos (o do pacote é um balde do Serpro: *.hcs.serpro.gov.br).
 const HOSTS: [&str; 4] = [
     "consumo.tributos.gov.br",
@@ -458,22 +462,24 @@ fn tabelas_da_api(s: &Sessao, base: &str, hoje: &str, anexo8: Option<Vec<Correl>
 // ------------------------------------------------------------------------------------------- //
 // Planilhas publicadas (conferência e reserva)
 // ------------------------------------------------------------------------------------------- //
-/// Links de planilhas .xlsx numa página, absolutos, que passam no filtro (nome em minúsculas).
-fn links_xlsx(html: &str, filtro: impl Fn(&str) -> bool) -> Vec<String> {
-    let Ok(rx) = regex::Regex::new(r#"href="([^"]+\.xlsx)""#) else { return Vec::new() };
-    let mut out = Vec::new();
-    for c in rx.captures_iter(html) {
-        let url = c[1].to_string();
+/// Endereços das planilhas .xlsx de uma pasta do portal (resposta do `@search`) que passam no
+/// filtro (nome em minúsculas).
+fn links_xlsx(busca: &str, filtro: impl Fn(&str) -> bool) -> Vec<String> {
+    let resposta: Value = serde_json::from_str(busca).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for url in resposta["items"].as_array().into_iter().flatten().filter_map(|i| i["@id"].as_str()) {
         let nome = url.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-        if !filtro(&nome) {
-            continue;
-        }
-        let url = if url.starts_with("http") { url } else { format!("https://www.gov.br{url}") };
-        if !out.contains(&url) {
-            out.push(url);
+        if nome.ends_with(".xlsx") && filtro(&nome) && !out.iter().any(|u| u == url) {
+            out.push(url.to_string());
         }
     }
     out
+}
+
+/// Baixa uma planilha do portal. O endereço do arquivo abre a página dele; o conteúdo está em
+/// `@@download/file`.
+fn baixar_planilha(s: &Sessao, url: &str) -> Res<Vec<u8>> {
+    baixar(s, &format!("{url}/@@download/file"))
 }
 
 /// Versão no nome do arquivo ("v1-03-00" → (1, 3, 0); "v1.01" → (1, 1, 0)). Uma data depois
@@ -500,25 +506,25 @@ fn mais_novo(links: Vec<String>) -> Option<String> {
     links.into_iter().max_by_key(|u| versao_do_nome(u.rsplit('/').next().unwrap_or("")))
 }
 
-/// O link do Anexo VIII mais novo na página de documentação RTC (pela versão no nome).
-pub fn link_anexo_viii(html: &str) -> Option<String> {
-    mais_novo(links_xlsx(html, |n| n.contains("anexoviii") || n.contains("anexo_viii") || n.contains("anexo-viii")))
+/// O link do Anexo VIII mais novo na pasta de documentação RTC (pela versão no nome).
+pub fn link_anexo_viii(busca: &str) -> Option<String> {
+    mais_novo(links_xlsx(busca, |n| n.contains("anexoviii") || n.contains("anexo_viii") || n.contains("anexo-viii")))
 }
 
-/// O link do Anexo VII (cIndOp do leiaute novo) mais novo na página RTC.
-pub fn link_anexo_vii(html: &str) -> Option<String> {
+/// O link do Anexo VII (cIndOp do leiaute novo) mais novo na pasta RTC.
+pub fn link_anexo_vii(busca: &str) -> Option<String> {
     // "anexovii-indop…": tirar os separadores juntaria "vii" e "indop" num falso "viii".
     let vii = |n: &str| {
         let resto = n.strip_prefix("anexo").unwrap_or("");
         let resto = resto.strip_prefix(['_', '-']).unwrap_or(resto);
         resto.strip_prefix("vii").is_some_and(|r| r.starts_with(['_', '-']))
     };
-    mais_novo(links_xlsx(html, |n| vii(n) && n.contains("indop")))
+    mais_novo(links_xlsx(busca, |n| vii(n) && n.contains("indop")))
 }
 
-/// O link do Anexo C (cIndOp de produção) na página da documentação atual.
-pub fn link_anexo_c(html: &str) -> Option<String> {
-    mais_novo(links_xlsx(html, |n| n.replace(['_', '-'], "").starts_with("anexoc") && n.contains("indop")))
+/// O link do Anexo C (cIndOp de produção) na pasta da documentação atual.
+pub fn link_anexo_c(busca: &str) -> Option<String> {
+    mais_novo(links_xlsx(busca, |n| n.replace(['_', '-'], "").starts_with("anexoc") && n.contains("indop")))
 }
 
 fn normalizar(s: &str) -> String {
@@ -698,7 +704,7 @@ fn referencias(s: &Sessao, hoje: &str, avisar: Avisar) -> Referencias {
     ];
     for (nome, link, id_fixa) in planilhas {
         let baixado = link.as_deref().ok_or_else(|| Erro::valor("link não encontrado")).and_then(|url| {
-            let lista = indop_da_planilha(&baixar(s, url)?)?;
+            let lista = indop_da_planilha(&baixar_planilha(s, url)?)?;
             Ok((format!("{nome} {}", rotulo_versao(url.rsplit('/').next().unwrap_or(""))).trim().to_string(), lista))
         });
         match baixado {
@@ -732,7 +738,7 @@ fn referencias(s: &Sessao, hoje: &str, avisar: Avisar) -> Referencias {
 
     // Anexo VIII: planilha do gov.br (só nota).
     match rtc.as_ref().ok().and_then(|h| link_anexo_viii(h)) {
-        Some(url) => match baixar(s, &url).and_then(|b| correl_do_anexo(&b)) {
+        Some(url) => match baixar_planilha(s, &url).and_then(|b| correl_do_anexo(&b)) {
             Ok(lista) => {
                 let rotulo = format!("Anexo VIII {}", rotulo_versao(url.rsplit('/').next().unwrap_or("")));
                 r.anexo8 = Some((rotulo.trim().to_string(), lista.iter().map(chave_correl).collect()));
@@ -1013,15 +1019,23 @@ mod testes {
 
     #[test]
     fn acha_os_anexos_nas_paginas() {
-        let rtc = r#"<a href="https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/rtc/anexoviii-correlacaoitemnbsindopcclasstrib_ibscbs_v1-01-00.xlsx">
-            <a href="https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/rtc/anexo_viii-tabela-correlacao-v01-02-00-20261026.xlsx">
-            <a href="/nfse/pt-br/x/anexovii-indop_ibscbs_v1-03-00-nt009.xlsx">
-            <a href="/nfse/pt-br/x/anexovii-indop_ibscbs_v1-02-00-nt009.xlsx">"#;
+        let pasta = |nomes: &[&str]| {
+            let itens: Vec<Value> =
+                nomes.iter().map(|n| json!({"@id": format!("https://www.gov.br/nfse/pt-br/x/{n}"), "title": n})).collect();
+            json!({"items_total": itens.len(), "items": itens}).to_string()
+        };
+        let rtc = &pasta(&[
+            "anexoviii-correlacaoitemnbsindopcclasstrib_ibscbs_v1-01-00.xlsx",
+            "anexo_viii-tabela-correlacao-v01-02-00-20261026.xlsx",
+            "anexovii-indop_ibscbs_v1-03-00-nt009.xlsx",
+            "anexovii-indop_ibscbs_v1-02-00.xlsx",
+            "anexovii-indop_ibscbs_v1-09-00.pdf",
+        ]);
         assert!(link_anexo_viii(rtc).unwrap().ends_with("anexo_viii-tabela-correlacao-v01-02-00-20261026.xlsx"));
         assert_eq!(link_anexo_vii(rtc).unwrap(), "https://www.gov.br/nfse/pt-br/x/anexovii-indop_ibscbs_v1-03-00-nt009.xlsx");
         assert_eq!(link_anexo_viii("<p>nada</p>"), None);
-        let atual = r#"<a href="https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/anexo-b-nbs2-lista-servico-nacional-snnfse-v1.01-20260122.xlsx">
-            <a href="https://www.gov.br/nfse/pt-br/biblioteca/documentacao-tecnica/documentacao-atual/anexo-c-indop-ibscbs-snnfse-v1.01.xlsx">"#;
+        assert_eq!(link_anexo_viii(r#"{"message": "x"}"#), None);
+        let atual = &pasta(&["anexo-b-nbs2-lista-servico-nacional-snnfse-v1.01-20260122.xlsx", "anexo-c-indop-ibscbs-snnfse-v1.01.xlsx"]);
         assert!(link_anexo_c(atual).unwrap().ends_with("anexo-c-indop-ibscbs-snnfse-v1.01.xlsx"));
         assert_eq!(rotulo_versao("anexo-c-indop-ibscbs-snnfse-v1.01.xlsx"), "v1.01");
         assert_eq!(rotulo_versao("anexo-a-municipio-ibge-paises-iso2-snnfse-v1.00-20251210.xlsx"), "v1.00");

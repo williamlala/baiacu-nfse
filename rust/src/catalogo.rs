@@ -918,7 +918,8 @@ const CST_INTEGRAL: &str = "000";
 /// O que o Anexo VIII escolhido diz de um NBS na data: indicadores de operação, classificações
 /// e CSTs que combinam com ele (só os que existem nas tabelas escolhidas; a tributação integral
 /// sempre entra) e se o item do cTribNac aparece ligado a ele. `conhecido` = false: o NBS não
-/// está no anexo e nada é filtrado.
+/// está no anexo e nada é filtrado. `nbs`: na locação de imóvel (99.03.xx), os NBS que o anexo liga ao
+/// código, os únicos que a nota aceita; nos outros serviços fica vazio (o anexo só orienta).
 pub fn compatibilidade(amb: &str, data: &str, nbs: &str, trib_nac: &str) -> Value {
     let data = data_de(data);
     let (nbs, trib_nac) = (so_digitos(nbs), so_digitos(trib_nac));
@@ -936,6 +937,16 @@ pub fn compatibilidade(amb: &str, data: &str, nbs: &str, trib_nac: &str) -> Valu
     let csts: BTreeSet<&str> = todas.iter().filter(|c| classes.contains(c.codigo.as_str())).map(|c| c.cst.as_str()).collect();
     let itens: BTreeSet<String> = linhas.iter().map(|l| item_formatado(&l.item)).collect();
     let item_ok = trib_nac.is_empty() || linhas.is_empty() || linhas.iter().any(|l| trib_nac.starts_with(l.item.as_str()));
+    let do_item: BTreeSet<&str> = if trib_nac.starts_with("9903") {
+        anexo
+            .into_iter()
+            .flatten()
+            .filter(|l| trib_nac.starts_with(l.item.as_str()) && l.vig.vale(&data) && valid_nbs(&l.nbs))
+            .map(|l| l.nbs.as_str())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     json!({
         "conhecido": !linhas.is_empty(),
         "indop": indop,
@@ -943,6 +954,7 @@ pub fn compatibilidade(amb: &str, data: &str, nbs: &str, trib_nac: &str) -> Valu
         "csts": csts,
         "itens": itens,
         "item_ok": item_ok,
+        "nbs": do_item,
     })
 }
 

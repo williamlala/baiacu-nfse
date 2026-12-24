@@ -62,7 +62,7 @@ pub fn versao_do_novo() -> Res<String> {
     let v = opcao("versao_nt009");
     if v.is_empty() {
         return Err(Erro::valor(
-            "O leiaute novo da NFS-e (Nota Técnica 009) não está configurado: falta [schemas] versao_nt009 em \
+            "O layout novo da NFS-e (Nota Técnica 009) não está configurado: falta [schemas] versao_nt009 em \
              configs/paths.ini.",
         ));
     }
@@ -197,7 +197,7 @@ pub fn leiaute_pedido_pela_sefin(novo_enviado: bool, corpo: &Value) -> Option<bo
 /// O que dizer quando a nota só existe no leiaute novo e a SEFIN ainda não o aceita no ambiente.
 pub fn recusa(ambiente: &str) -> String {
     format!(
-        "Esta nota usa o leiaute novo da NFS-e (Nota Técnica 009), que a SEFIN ainda não aceita em {}. \
+        "Esta nota usa o layout novo da NFS-e (Nota Técnica 009), que a SEFIN ainda não aceita em {}. \
          Ela pode ser pré-visualizada, mas não transmitida. Quando a SEFIN liberar, ajuste \
          [schemas] nt009_aceito_em em configs/paths.ini.",
         if ambiente.trim() == "1" {

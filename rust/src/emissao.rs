@@ -24,7 +24,7 @@ use crate::{assinatura, banco, caminhos, cofre, dps_xml, jsonpy, pyfmt, registro
 
 /// Tempo máximo (segundos) de cada chamada à SEFIN.
 const TEMPO_SEFIN: f64 = 60.0;
-const IDENTIFICACAO: &str = "BaiacuNFSe/1.0";
+const IDENTIFICACAO: &str = config_dps::EMISSOR;
 
 /// Serializa emissões: evita corrida no contador de numeração (ex.: duplo-clique no botão).
 static TRAVA: Mutex<()> = Mutex::new(());
@@ -375,9 +375,23 @@ fn config_final_e_texto(
         &forcados,
     )?;
     crate::vencimento::aplicar(&mut limpa)?;
+    crate::redutor_social::aplicar(&mut limpa, prestador, ambiente)?;
     crate::leiaute::completar_locacao(&mut limpa)?;
     let texto = limpa.para_texto();
     Ok((texto, limpa.ida_e_volta(true)?))
+}
+
+/// As DPS do prestador que esperam na fila de transmissão (ou num lote): o redutor social delas
+/// já está reservado.
+pub(crate) fn dps_na_fila(prestador: &str) -> Res<Vec<Vec<u8>>> {
+    let con = banco::conn()?;
+    let mut st = con.prepare(
+        "SELECT xml FROM pendente WHERE prestador=?1 AND situacao IN ('fila','lote')",
+    )?;
+    let linhas = st
+        .query_map(params![prestador], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(linhas.into_iter().filter(|x| crate::redutor_social::tem_redutor(x)).collect())
 }
 
 /// A config final de uma emissão, como a emissão a lê (depois de passar por arquivo).
@@ -457,6 +471,8 @@ pub fn preview_emissao_com(
             &do_cadastro
         }
     };
+    let (extra_normalizado, _) = normalizar_data_emissao(extra)?;
+    let extra = &extra_normalizado;
     let competencia = competencia_validada(extra)?;
     let rtc_exigido = cadastro::rtc_required(prestador, form, ambiente, competencia)?;
     let mut erros = form.validate(rtc_exigido);
@@ -497,6 +513,8 @@ pub fn preview_emissao_com(
             &montada.xml,
             &cadastro::cert_da_emissao(prestador, form).unwrap_or_default(),
         ),
+        // O que falta para estimar o IBS e a CBS (a tela pede depois, com o ISSQN do município).
+        "ibs_cbs": crate::ibs_cbs::consulta_da_dps(&montada.xml, ambiente),
         "avisos_tributacao": avisos_tributacao(
             form,
             rtc_exigido,
@@ -504,6 +522,11 @@ pub fn preview_emissao_com(
             &competencia.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
         ),
     });
+    if let Some(aviso) = config_dps::aviso_da_retencao_digitada(&cfg)
+        && let Some(avisos) = r["avisos_tributacao"].as_array_mut()
+    {
+        avisos.push(json!(aviso));
+    }
     if assinar {
         let cert = cadastro::cert_da_emissao(prestador, form)?;
         if aparar(&cert).is_empty() {
@@ -523,6 +546,93 @@ pub fn preview_emissao_com(
         r["xml_assinado_bruto"] = json!(String::from_utf8_lossy(&assinado));
     }
     Ok(r)
+}
+
+/// O que só a SEFIN calcula e muda quanto o cliente paga pela nota, estimado antes de emitir, para o
+/// Vincular pagamento: o ISSQN retido (com a alíquota do município) e, com competência a partir de
+/// 01/03/2027, a CBS e o IBS, que somam ao líquido. Nada é gravado e a numeração não anda.
+///
+/// `iss_retido` (centavos) é nulo quando não há retenção ou o município não informou a alíquota.
+/// Com `estimado`, `centavos` é o total a receber (com o ISSQN retido já descontado) e `ibs_cbs`, a parte
+/// do imposto; sem ele, `motivo` diz por que o IBS e a CBS ficaram de fora.
+pub fn total_estimado(
+    prestador: &str,
+    tomador: &str,
+    ambiente: &str,
+    servico: &str,
+    form: &ServicoForm,
+    extra: &Forcados,
+) -> Res<Value> {
+    if cadastro::ambiente_rotulo(ambiente).is_none() {
+        return Err(Erro::valor("Ambiente inválido."));
+    }
+    let (extra, _) = normalizar_data_emissao(extra)?;
+    let (ns_nfse, _) = namespaces()?;
+    let cfg = config_final(prestador, tomador, servico, Some(form), ambiente, &extra)?;
+    let xml = dps_xml::montar(&cfg, &ns_nfse)?.xml;
+    let raiz = xml::ler(&xml)?;
+    let elementos = raiz.todos();
+    let campo = |nome: &str| {
+        elementos.iter().find(|e| e.nome == nome).map_or("", |e| e.texto_inicial().trim()).to_string()
+    };
+    let retido = matches!(campo("tpRetISSQN").as_str(), "2" | "3");
+    let por_fora = crate::reforma::sem_pis_cofins(&campo("dCompet"));
+    let consulta = crate::ibs_cbs::consulta_da_dps(&xml, ambiente);
+    let com_ibs_cbs = por_fora && consulta["estimar"] == json!(true);
+    let centavos = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.parse::<rust_decimal::Decimal>().ok())
+            .and_then(|d| (d * rust_decimal::Decimal::ONE_HUNDRED).round().to_string().parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    // O ISSQN também sai da base do IBS/CBS: sem a alíquota do município, a estimativa segue sem ele.
+    let issqn = if retido || (com_ibs_cbs && consulta["iss"] == json!(true)) {
+        let pergunta = crate::parametros_municipais::consulta_da_dps(
+            &xml,
+            &cadastro::cert_da_emissao(prestador, form).unwrap_or_default(),
+        );
+        crate::parametros_municipais::aliquota(prestador, ambiente, &pergunta, None)
+            .ok()
+            .and_then(|r| r["issqn"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let iss_retido = issqn.as_ref().filter(|_| retido).map(|v| centavos(&json!(v)));
+    let sem_ibs_cbs = |motivo: &Value| {
+        if retido {
+            registro::info("emissao", &format!(
+                "ISSQN retido estimado para o valor a receber: {}.",
+                iss_retido.map_or("sem a alíquota do município".into(), crate::pagamentos::reais)
+            ));
+        }
+        json!({
+            "estimado": false, "motivo": motivo, "sem_grupo": consulta["sem_grupo"],
+            "iss_retido": iss_retido,
+        })
+    };
+    if !com_ibs_cbs {
+        return Ok(sem_ibs_cbs(if por_fora { &consulta["motivo"] } else { &Value::Null }));
+    }
+    let r = crate::ibs_cbs::estimar(&consulta, issqn.as_deref(), None)?;
+    if r["estimada"] != json!(true) {
+        return Ok(sem_ibs_cbs(&r["motivo"]));
+    }
+    registro::info(
+        "emissao",
+        &format!(
+            "Valor a receber estimado: {} (IBS e CBS: {}).",
+            r["nota_texto"].as_str().unwrap_or(""),
+            r["total_texto"].as_str().unwrap_or("")
+        ),
+    );
+    Ok(json!({
+        "estimado": true,
+        "por_fora": r["por_fora"],
+        "centavos": centavos(&r["nota"]),
+        "ibs_cbs": if r["por_fora"] == json!(true) { centavos(&r["total"]) } else { 0 },
+        "iss_descontado": r["iss_descontado"],
+        "iss_retido": iss_retido,
+    }))
 }
 
 // --------------------------------------------------------------------------------------------- //
@@ -1085,7 +1195,7 @@ impl Andamento {
         let (assinada, _) = assinatura::assinar_dps(&nova.xml, &self.ns_nfse, &self.material)?;
         self.registro.evento(
             "sign",
-            "DPS montada e assinada de novo no leiaute pedido pela SEFIN",
+            "DPS montada e assinada de novo no layout pedido pela SEFIN",
             json!({ "idDps": nova.id_dps, "nDPS": nova.n_dps }),
         );
         Ok(Some((nova, assinada)))
@@ -1391,14 +1501,14 @@ impl Andamento {
             crate::registro::aviso(
                 "emissao",
                 &format!(
-                    "A SEFIN de {} passou a exigir o leiaute {} da NFS-e (E1235). As próximas notas já saem nele.",
+                    "A SEFIN de {} passou a exigir o layout {} da NFS-e (E1235). As próximas notas já saem nele.",
                     if tp_amb == "1" { "produção" } else { "homologação" },
                     if novo { "novo (Nota Técnica 009)" } else { "anterior" },
                 ),
             );
             self.registro.evento(
                 "send",
-                "a SEFIN pediu o outro leiaute (E1235): a mesma DPS vai de novo, no leiaute aceito",
+                "a SEFIN pediu o outro layout (E1235): a mesma DPS vai de novo, no layout aceito",
                 json!({ "leiaute": if novo { "novo" } else { "em_vigor" } }),
             );
             if let Some((nova, assinada)) = self.remontar_no_leiaute(&montada, novo)? {
@@ -1415,7 +1525,7 @@ impl Andamento {
                 envio = self.enviar_recuperando_e0014(&payload, &montada, &assinado);
             }
         }
-        let dados_pendencia = json!({"protocolo": self.operacao.as_ref().map(|op| &op.protocolo), "id_dps": pedido.id_dps});
+        let dados_pendencia = json!({"protocolo": self.operacao.as_ref().map(|op| &op.protocolo), "id_dps": pedido.id_dps, "n_dps": montada.n_dps});
         let aviso_pendente = |mensagem| {
             let tipo = if antiga.is_empty() { "EmissaoEmFila" } else { "SubstituicaoPendente" };
             Erro::novo(tipo, mensagem).com_dados(dados_pendencia.clone())
@@ -1505,6 +1615,44 @@ fn material_do_certificado(prestador: &str, cert: &str) -> Res<Option<Material>>
 
 const SEM_CERTIFICADO: &str = "Certificado do prestador (ou a senha dele) não encontrado. Importe o certificado em Configurações.";
 
+/// Data de emissão escolhida na tela Emitir: chega como `[dps, dhEmi, AAAA-MM-DD]`, só a data
+/// (o protocolo da emissão é calculado sobre ela e fica igual numa nova tentativa). Aqui ela vira
+/// data e hora: hoje = o "agora" de sempre (o forçado sai); data passada = aquela data com a hora
+/// atual e o fuso local; data futura é recusada (E0008: dhEmi não pode passar do processamento).
+/// Um dhEmi completo (data e hora) segue como veio. Devolve também a data passada, para o log.
+pub fn normalizar_data_emissao(extra: &Forcados) -> Res<(Forcados, Option<NaiveDate>)> {
+    normalizar_data_emissao_em(extra, chrono::Local::now().fixed_offset())
+}
+
+pub(crate) fn normalizar_data_emissao_em(
+    extra: &Forcados,
+    agora: chrono::DateTime<chrono::FixedOffset>,
+) -> Res<(Forcados, Option<NaiveDate>)> {
+    let mut out = Forcados::new();
+    let mut passada = None;
+    for ((secao, opcao), valor) in extra {
+        if secao != "dps" || opcao != "dhEmi" || aparar(valor).len() != 10 {
+            out.push(((secao.clone(), opcao.clone()), valor.clone()));
+            continue;
+        }
+        let data = parse_iso_date(aparar(valor))
+            .ok_or_else(|| Erro::valor("Data de emissão inválida."))?;
+        let hoje = agora.date_naive();
+        if data > hoje {
+            return Err(Erro::valor("A data de emissão não pode ser posterior a hoje."));
+        }
+        if data == hoje {
+            continue; // vale o {auto}: a hora exata da montagem
+        }
+        passada = Some(data);
+        out.push((
+            (secao.clone(), opcao.clone()),
+            format!("{}T{}", data.format("%Y-%m-%d"), agora.format("%H:%M:%S%:z")),
+        ));
+    }
+    Ok((out, passada))
+}
+
 /// Emite uma NFS-e para o serviço `servico` do cliente. `ambiente` define o tpAmb ("1" =
 /// produção, "2" = homologação). O certificado e a senha dele são lidos do banco; o serviço deve
 /// já estar salvo no cadastro do cliente. O XML autorizado vai para o banco de notas.
@@ -1570,6 +1718,19 @@ pub(crate) fn emitir_com_preparo(
             "Ambiente inválido: {}. Use '1' (produção) ou '2' (homologação).",
             pyfmt::repr(ambiente)
         )));
+    }
+    // Depois do protocolo (calculado sobre a data escolhida, sem a hora).
+    let (extra_normalizado, emissao_manual) = normalizar_data_emissao(extra)?;
+    let extra = &extra_normalizado;
+    if let Some(data) = emissao_manual {
+        registro::info(
+            "emissao",
+            &format!(
+                "Data de emissão informada manualmente: {} (prestador={}).",
+                data.format("%d/%m/%Y"),
+                registro::mascarar(prestador)
+            ),
+        );
     }
     let form = match form_lote { Some(f) => f.clone(), None => cadastro::get_servico(prestador, tomador, servico)? };
     let competencia = competencia_validada(extra)?;
@@ -1891,24 +2052,78 @@ fn dps_com_nota(prestador: &str, ambiente: &str) -> Res<(Vec<(i64, i64)>, usize)
 
 /// "87-129, 131" a partir de números em ordem.
 fn faixas(numeros: &[i64]) -> String {
-    let mut partes = Vec::new();
-    let mut i = 0;
-    while i < numeros.len() {
-        let inicio = numeros[i];
-        while i + 1 < numeros.len() && numeros[i + 1] == numeros[i] + 1 {
-            i += 1;
+    let mut trechos: Vec<Faixa> = Vec::new();
+    for &n in numeros {
+        match trechos.last_mut() {
+            Some((_, fim)) if *fim + 1 == n => *fim = n,
+            _ => trechos.push((n, n)),
         }
-        partes.push(if numeros[i] == inicio { inicio.to_string() } else { format!("{inicio}-{}", numeros[i]) });
-        i += 1;
     }
+    texto_das_faixas(&trechos)
+}
+
+/// Números seguidos, do primeiro ao último.
+type Faixa = (i64, i64);
+
+fn texto_das_faixas(trechos: &[Faixa]) -> String {
+    let partes: Vec<String> = trechos
+        .iter()
+        .map(|(inicio, fim)| if inicio == fim { inicio.to_string() } else { format!("{inicio}-{fim}") })
+        .collect();
     partes.join(", ")
+}
+
+/// Os números de `inicio` a `fim` que não estão em `fora`, em faixas: o número da DPS vai até 15
+/// dígitos, e listar um a um os de um intervalo desses toma a memória toda do computador.
+fn faixas_sem(inicio: i64, fim: i64, fora: &std::collections::BTreeSet<i64>) -> Vec<Faixa> {
+    let mut trechos = Vec::new();
+    let mut proximo = inicio;
+    if inicio <= fim {
+        for &n in fora.range(inicio..=fim) {
+            if n > proximo {
+                trechos.push((proximo, n - 1));
+            }
+            proximo = n + 1;
+        }
+    }
+    if proximo <= fim {
+        trechos.push((proximo, fim));
+    }
+    trechos
+}
+
+fn quantos(trechos: &[Faixa]) -> i64 {
+    trechos.iter().map(|(inicio, fim)| fim - inicio + 1).sum()
+}
+
+/// Tantos números seguidos sem nota nenhuma são um salto da numeração (outra sequência, de outro
+/// sistema ou de um ajuste antigo), e não números a devolver.
+const SALTO_DA_NUMERACAO: i64 = 10_000;
+
+/// O trecho da numeração em que o Baiacu está: o primeiro número dele e o maior número preso
+/// (ou `inicio - 1`). Um salto que o contador já passou começa o trecho; as DPS depois de um
+/// salto que ele ainda não alcançou são de outra sequência e não puxam o contador.
+fn trecho_da_numeracao(piso: i64, contador: i64, presos: &std::collections::BTreeSet<i64>) -> (i64, i64) {
+    let mut inicio = piso.max(1);
+    let mut ultimo = inicio - 1;
+    for &n in presos.range(inicio..) {
+        if n - ultimo > SALTO_DA_NUMERACAO {
+            if contador < n {
+                break;
+            }
+            inicio = n;
+        }
+        ultimo = n;
+    }
+    (inicio, ultimo)
 }
 
 /// Confere a numeração de DPS do prestador no ambiente com o Cofre e, se `aplicar`, devolve os
 /// números que não viraram nota na série em uso (para a SEFIN, a DPS é única por série e número;
 /// notas de outras séries, como as do Emissor Nacional, não contam). Exige o Cofre em dia nesse
 /// ambiente. DPS que ainda podem ter chegado à SEFIN (na fila, em lote, canceladas aguardando
-/// conferência) prendem o número. Números abaixo de um salto manual da numeração não voltam.
+/// conferência) prendem o número. Números abaixo de um salto da numeração (manual, ou mais de
+/// `SALTO_DA_NUMERACAO` números seguidos sem nota) não voltam.
 pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     if cadastro::ambiente_rotulo(ambiente).is_none() {
@@ -1978,9 +2193,11 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
     let proximo_antes = cadastro::proximo_dps_em(&tx, prestador, ambiente)?;
     let presos: BTreeSet<i64> = numeros_com_nota.iter().chain(&incertas).copied().collect();
     let maior_com_nota = numeros_com_nota.iter().next_back().copied().unwrap_or(0);
-    let novo_contador = presos.iter().next_back().copied().unwrap_or(0).max(piso - 1).max(0);
-    let livres: Vec<i64> = (piso.max(1)..novo_contador).filter(|n| !presos.contains(n)).collect();
-    let sem_nota: Vec<i64> = (piso.max(1)..=contador).filter(|n| !presos.contains(n)).collect();
+    let (inicio, novo_contador) = trecho_da_numeracao(piso, contador, &presos);
+    // Cada intervalo entre dois números presos do trecho tem no máximo SALTO_DA_NUMERACAO.
+    let livres: Vec<i64> = faixas_sem(inicio, novo_contador, &presos).into_iter().flat_map(|(a, b)| a..=b).collect();
+    let sem_nota = faixas_sem(inicio, contador, &presos);
+    let outra_sequencia: Vec<i64> = presos.range(novo_contador + 1..).copied().collect();
     // Os números que uma conferência anterior (ou uma recusa da SEFIN) já devolveu continuam
     // livres: não contam de novo como devolvidos.
     let ja_livres: BTreeSet<i64> = {
@@ -1990,7 +2207,8 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
         st.query_map(params![prestador, ambiente, serie], |r| r.get(0))?.collect::<Result<_, _>>()?
     };
     let livres_conjunto: BTreeSet<i64> = livres.iter().copied().collect();
-    let devolvidos: Vec<i64> = sem_nota.iter().copied().filter(|n| !ja_livres.contains(n)).collect();
+    let devolvidos = faixas_sem(inicio, contador, &presos.union(&ja_livres).copied().collect());
+    let quantidade_devolvida = quantos(&devolvidos);
     let continuam_livres: Vec<i64> = livres.iter().copied().filter(|n| ja_livres.contains(n)).collect();
     // Devolvidos que viraram nota (por outro sistema, por exemplo) ou ainda podem ter chegado à
     // SEFIN saem da lista; os acima do novo contador voltam pelo próprio contador.
@@ -2002,8 +2220,8 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
     let muda = !devolvidos.is_empty() || !retirados.is_empty() || novo_contador != contador
         || ja_livres.iter().any(|n| !livres_conjunto.contains(n));
     if aplicar {
-        for numero in &sem_nota {
-            for (id, situacao) in guardadas.get(numero).into_iter().flatten() {
+        for &(a, b) in &sem_nota {
+            for (id, situacao) in guardadas.range(a..=b).flat_map(|(_, dps)| dps) {
                 let situacao = if situacao == CANCELADA_CONFERIR {
                     // Conferida pelo Cofre: o cancelamento fica confirmado, como na consulta.
                     concluir_operacao_em(&tx, prestador, id, CANCELADA_CONFERIR, "cancelada", &Value::Null)?;
@@ -2034,8 +2252,8 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
     tx.commit()?;
     if aplicar {
         registro::info("emissao", &format!(
-            "Numeração conferida com o Cofre: ambiente {ambiente}, série {serie:05}, último reservado {contador} -> {novo_contador}, {} número(s) devolvido(s).",
-            devolvidos.len()
+            "Numeração conferida com o Cofre: ambiente {ambiente}, série {serie:05}, último reservado {contador} -> {novo_contador}, {quantidade_devolvida} número(s) devolvido(s), {} DPS em outra sequência.",
+            outra_sequencia.len()
         ));
     }
     Ok(json!({
@@ -2053,8 +2271,10 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
         "contador_depois": novo_contador,
         "proximo_antes": proximo_antes,
         "proximo_depois": proximo_depois,
-        "devolvidos": faixas(&devolvidos),
-        "quantidade_devolvida": devolvidos.len(),
+        "devolvidos": texto_das_faixas(&devolvidos),
+        "quantidade_devolvida": quantidade_devolvida,
+        // DPS bem acima da sequência do Baiacu (um salto antes delas): não puxam a numeração.
+        "outra_sequencia": faixas(&outra_sequencia),
         "livres_abaixo": faixas(&livres),
         "ja_devolvidos": faixas(&continuam_livres),
         "quantidade_ja_devolvida": continuam_livres.len(),
@@ -2066,6 +2286,73 @@ pub fn conferir_numeracao(prestador: &str, ambiente: &str, aplicar: bool) -> Res
     }))
 }
 
+
+/// Depois da recusa "o número já foi usado por outra nota" (E0014): leva a numeração para depois
+/// dos números seguidos, a partir de `n_dps`, que o Cofre mostra com nota nesta série. Com o Cofre
+/// atrasado, pula ao menos o número recusado, como antes. Só avança: nunca devolve número, e tira
+/// da lista de devolvidos os que o Cofre mostra com nota. A tela chama logo depois de sincronizar
+/// o Cofre (quando a pessoa pode), para a próxima nota sair com o número certo.
+pub fn pular_numeros_usados(prestador: &str, ambiente: &str, n_dps: &str) -> Res<Value> {
+    use std::collections::BTreeSet;
+    if cadastro::ambiente_rotulo(ambiente).is_none() {
+        return Err(Erro::valor("Ambiente de emissão inválido."));
+    }
+    let recusado = numero_da_dps(n_dps).map_err(|_| Erro::valor("Número da DPS inválido."))?;
+    if recusado <= 0 {
+        return Err(Erro::valor("Número da DPS inválido."));
+    }
+    let _trava = travar();
+    let em_dia: bool = cofre::conn()?
+        .query_row(
+            "SELECT em_dia FROM cursor WHERE dono=?1 AND amb=?2",
+            params![prestador, ambiente],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v == 1);
+    let (com_nota, _) = dps_com_nota(prestador, ambiente)?;
+    let mut con = banco::conn()?;
+    let tx = con.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let serie = cadastro::serie_em(&tx, prestador, ambiente)?;
+    let usados: BTreeSet<i64> = com_nota.iter().filter(|(_, s)| *s == serie).map(|(n, _)| *n).collect();
+    // Os números seguidos com nota depois do recusado (as notas emitidas depois do backup).
+    let mut ate = recusado;
+    for &n in usados.range(recusado + 1..) {
+        if n != ate + 1 {
+            break;
+        }
+        ate = n;
+    }
+    let caminho = cadastro::last_dps_file(prestador, Some(ambiente));
+    let contador = banco::get_contador_em(&tx, &caminho)?.unwrap_or(0);
+    let proximo_antes = cadastro::proximo_dps_em(&tx, prestador, ambiente)?;
+    let mut retirados = 0;
+    for &n in usados.iter().chain(std::iter::once(&recusado)) {
+        retirados += tx.execute(
+            "DELETE FROM dps_numero_livre WHERE prestador=?1 AND ambiente=?2 AND serie=?3 AND numero=?4",
+            params![prestador, ambiente, serie, n],
+        )?;
+    }
+    if ate > contador {
+        banco::set_contador_em(&tx, &caminho, ate)?;
+    }
+    let proximo = cadastro::proximo_dps_em(&tx, prestador, ambiente)?;
+    tx.commit()?;
+    registro::info("emissao", &format!(
+        "Numeração depois da DPS {recusado} já usada na SEFIN: ambiente {ambiente}, série {serie:05}, Cofre {}, com nota até {ate}, contador {contador} -> {}, {retirados} número(s) tirado(s) dos devolvidos, próximo {proximo_antes} -> {proximo}.",
+        if em_dia { "em dia" } else { "atrasado" },
+        contador.max(ate)
+    ));
+    Ok(json!({
+        "ambiente": ambiente,
+        "serie": format!("{serie:05}"),
+        "recusado": recusado,
+        "com_nota_ate": ate,
+        "cofre_em_dia": em_dia,
+        "proximo_antes": proximo_antes,
+        "proximo": proximo,
+    }))
+}
 
 /// Conclui a operação da DPS e, na mesma transação, devolve o número se `devolver`.
 fn concluir_e_devolver_se(
@@ -2086,14 +2373,23 @@ fn concluir_operacao_e_devolver(
     concluir_e_devolver_se(prestador, id, origem, destino, resultado, true)
 }
 
+/// O que fazer quando a SEFIN já tem outra nota com o número da DPS.
+const ACERTAR_NUMERACAO: &str =
+    "Sincronize o Cofre e use Conferir numeração, em Configurações, para acertar o próximo número.";
+
 /// A recusa conta ao usuário que o número da DPS não foi gasto.
 /// A SEFIN tem outra DPS com este número (E0014 e o XML dela não é o desta DPS).
 fn numero_de_outra_nota(n_dps: &str) -> Erro {
     Erro::novo(
         "EmissionRejected",
-        format!("O número {n_dps} da DPS já foi usado na SEFIN por outra nota (por exemplo, emitida depois do backup que foi restaurado). Esta nota não foi emitida. Sincronize o Cofre e use Conferir numeração, em Configurações, para acertar o próximo número."),
+        format!("O número {n_dps} da DPS já foi usado na SEFIN por outra nota (por exemplo, emitida depois do backup que foi restaurado). Esta nota não foi emitida. {ACERTAR_NUMERACAO}"),
     )
-    .com_dados(json!({"status_code": 400, "numero_de_outra_nota": true, "body": {"erros": [{"Codigo": "E0014"}]}}))
+    .com_dados(json!({
+        "status_code": 400, "numero_de_outra_nota": true, "n_dps": aparar(n_dps),
+        // A tela que acerta a numeração sozinha tira esta frase da mensagem.
+        "orientacao": ACERTAR_NUMERACAO,
+        "body": {"erros": [{"Codigo": "E0014"}]},
+    }))
 }
 
 fn numero_devolvido(e: Erro, n_dps: &str, devolvido: bool) -> Erro {
@@ -2118,10 +2414,10 @@ fn registrar_leiaute_pedido(tp_amb: &str, assinado: &[u8], mut e: Erro) -> Erro 
     {
         crate::registro::aviso(
             "emissao",
-            &format!("A SEFIN passou a exigir o leiaute {} da NFS-e (E1235, ambiente {tp_amb}).", if novo { "novo" } else { "anterior" }),
+            &format!("A SEFIN passou a exigir o layout {} da NFS-e (E1235, ambiente {tp_amb}).", if novo { "novo" } else { "anterior" }),
         );
         e.msg = format!(
-            "{} A SEFIN passou a exigir o leiaute {} da NFS-e: as próximas notas já saem nele.",
+            "{} A SEFIN passou a exigir o layout {} da NFS-e: as próximas notas já saem nele.",
             e.msg,
             if novo { "novo (Nota Técnica 009)" } else { "anterior" }
         );
@@ -3285,11 +3581,6 @@ pub fn cancelar_nfse(
     // novo, no endereço novo (produção desde 08/12/2026).
     let (base, evento_novo) = rota_sefin(&tp_amb, leiaute_da_nota(prestador, &chave))?;
     let versao = versao_do_evento(evento_novo)?;
-    let ver_aplic = banco::load_ini(&cadastro::config_prestador_file(prestador), false)?.val(
-        "dps",
-        "verAplic",
-        "emissor-proprio-1.0",
-    );
     let autor = only_doc(prestador);
     let (xml_bytes, id) = montar_cancelamento(
         &ns_nfse,
@@ -3299,7 +3590,7 @@ pub fn cancelar_nfse(
         autor.chars().count() == 14,
         c_motivo,
         x_motivo,
-        &ver_aplic,
+        config_dps::EMISSOR,
         &versao,
         &config_dps::agora_iso(),
     )?;
@@ -3373,4 +3664,71 @@ pub fn cancelar_nfse(
         "body": registro_r.get("body"),
         "id": id,
     }))
+}
+
+#[cfg(test)]
+mod testes_data_emissao {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn agora() -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::FixedOffset::west_opt(3 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 17, 14, 30, 5)
+            .unwrap()
+    }
+
+    fn com(dh: &str) -> Forcados {
+        let mut f = Forcados::new();
+        config_dps::forcar(&mut f, "dps", "dCompet", "2026-12-01");
+        config_dps::forcar(&mut f, "dps", "dhEmi", dh);
+        f
+    }
+
+    #[test]
+    fn hoje_volta_ao_automatico() {
+        let (f, passada) = normalizar_data_emissao_em(&com("2026-12-17"), agora()).unwrap();
+        assert!(passada.is_none());
+        assert!(f.iter().all(|((_, o), _)| o != "dhEmi"));
+        assert!(f.iter().any(|((_, o), _)| o == "dCompet"));
+    }
+
+    #[test]
+    fn data_passada_ganha_a_hora_atual_e_o_fuso() {
+        let (f, passada) = normalizar_data_emissao_em(&com("2026-12-10"), agora()).unwrap();
+        assert_eq!(passada, NaiveDate::from_ymd_opt(2026, 12, 10));
+        let dh = &f.iter().find(|((_, o), _)| o == "dhEmi").unwrap().1;
+        assert_eq!(dh, "2026-12-10T14:30:05-03:00");
+        // a competência continua valendo contra a data escolhida (E0015)
+        assert!(competencia_validada(&f).is_ok());
+    }
+
+    #[test]
+    fn data_futura_e_recusada() {
+        let e = normalizar_data_emissao_em(&com("2026-12-18"), agora()).unwrap_err();
+        assert!(e.to_string().contains("posterior a hoje"));
+    }
+
+    #[test]
+    fn competencia_depois_da_emissao_e_recusada() {
+        let mut f = com("2026-12-05");
+        config_dps::forcar(&mut f, "dps", "dCompet", "2026-12-06");
+        let (f, _) = normalizar_data_emissao_em(&f, agora()).unwrap();
+        let e = competencia_validada(&f).unwrap_err();
+        assert!(e.to_string().contains("posterior à data de emissão"));
+    }
+
+    #[test]
+    fn data_e_hora_completas_seguem_como_vieram() {
+        let (f, passada) =
+            normalizar_data_emissao_em(&com("2026-11-30T08:00:00-03:00"), agora()).unwrap();
+        assert!(passada.is_none());
+        let dh = &f.iter().find(|((_, o), _)| o == "dhEmi").unwrap().1;
+        assert_eq!(dh, "2026-11-30T08:00:00-03:00");
+    }
+
+    #[test]
+    fn data_invalida_e_recusada() {
+        assert!(normalizar_data_emissao_em(&com("2026-13-40"), agora()).is_err());
+    }
 }

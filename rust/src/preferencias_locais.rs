@@ -38,9 +38,9 @@ pub(crate) fn ativas() -> bool {
 /// (`ambiente.<CPF ou CNPJ>`).
 const DA_TELA: [&str; 4] = ["ui.pdf_nativo", "ui.minimizar_ao_fechar", "ui.animacao_login", "ui.noticias"];
 
-/// Preferências de cada usuário, guardadas neste computador: a animação do login e até onde
-/// ele já viu as Notícias da NFS-e.
-const POR_USUARIO: [&str; 2] = ["ui.animacao_login.", "ui.noticias_vistas."];
+/// Preferências de cada usuário, guardadas neste computador: a animação do login, a tarja do
+/// ambiente em produção e até onde ele já viu as Notícias da NFS-e.
+const POR_USUARIO: [&str; 3] = ["ui.animacao_login.", "ui.tarja_producao.", "ui.noticias_vistas."];
 
 fn ambiente_de_prestador(chave: &str) -> bool {
     chave.strip_prefix("ambiente.").is_some_and(|doc| {
@@ -322,6 +322,13 @@ mod testes {
         gravar_da_tela("ui.animacao_login.0123456789ab.u7", "1").unwrap();
         assert_eq!(ler_da_tela("ui.animacao_login.u7", "").unwrap(), "0");
         assert_eq!(usuario_da_preferencia("ui.animacao_login.0123456789ab.u7"), Some(7));
+        // A tarja de produção é só de cada usuário: sem o usuário, a chave não existe.
+        gravar_da_tela("ui.tarja_producao.u7", "0").unwrap();
+        gravar_da_tela("ui.tarja_producao.0123456789ab.u7", "0").unwrap();
+        assert_eq!(ler_da_tela("ui.tarja_producao.u7", "").unwrap(), "0");
+        assert_eq!(ler_da_tela("ui.tarja_producao.u8", "").unwrap(), "");
+        assert_eq!(usuario_da_preferencia("ui.tarja_producao.u7"), Some(7));
+        assert!(gravar_da_tela("ui.tarja_producao", "0").is_err());
         // Até onde cada usuário viu as Notícias, e a chave do computador que liga ou desliga.
         gravar_da_tela("ui.noticias_vistas.u7", "2026-12-08T15:42").unwrap();
         gravar_da_tela("ui.noticias_vistas.0123456789ab.u7", "2026-12-08T15:42").unwrap();

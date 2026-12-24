@@ -70,13 +70,15 @@ fn pares_de(args: &Value, metodo: &str) -> Vec<(String, String)> {
 
 pub(crate) fn executar(sessao: u32, dispositivo: &str, pedido: &Value, avisar: despacho::Avisar) -> Res<Value> {
     let metodo = despacho::texto(pedido, "metodo")?;
-    let mut args = pedido
-        .get("parametros")
-        .cloned()
-        .filter(Value::is_object)
-        .ok_or_else(|| Erro::valor("Parâmetros inválidos."))?;
-    let operador = permissoes::operador_atual()?;
     let dono = Dono::Sessao { sessao, dispositivo: dispositivo.to_owned() };
+    // Um pedido grande (um lote importado) chega antes, aos pedaços; aqui vem só a ficha.
+    let mut args = match pedido["parametros_ficha"].as_str() {
+        Some(ficha) => parametros_enviados(ficha, &dono)?,
+        None => pedido.get("parametros").cloned(),
+    }
+    .filter(Value::is_object)
+    .ok_or_else(|| Erro::valor("Parâmetros inválidos."))?;
+    let operador = permissoes::operador_atual()?;
     if let Some(resposta) = transferencia(metodo, &args, &dono)? {
         return Ok(json!({"ok": {"valor": resposta}}));
     }
@@ -207,6 +209,9 @@ pub(crate) fn executar(sessao: u32, dispositivo: &str, pedido: &Value, avisar: d
         _ => None,
     };
     let destino = match metodo {
+        // O formato vem do nome que a pessoa escolheu ao salvar.
+        "clientes.modelo_planilha" | "clientes.exportar_planilha"
+            if nome_sugerido(pedido, "").to_lowercase().ends_with(".csv") => Some("exportacao.csv"),
         "clientes.modelo_planilha" | "clientes.exportar_planilha" | "exportacao.xlsx" => {
             Some("exportacao.xlsx")
         }
@@ -255,11 +260,31 @@ pub(crate) fn executar(sessao: u32, dispositivo: &str, pedido: &Value, avisar: d
         None
     };
     if let Some(((campo, nome), pasta)) = entrada.zip(pasta.as_ref()) {
-        let dados = STANDARD
-            .decode(despacho::texto(pedido, "arquivo")?)
-            .map_err(|_| Erro::valor("O arquivo enviado é inválido."))?;
-        let local = pasta.path().join(nome);
-        fs::write(&local, dados)?;
+        let mut local = pasta.path().join(nome);
+        if let Some(ficha) = pedido["arquivo_ficha"].as_str() {
+            // Arquivo grande: chegou antes, aos pedaços (`transferencia.enviar`).
+            let enviado = transferencias::tirar_envio(ficha, &dono)?;
+            if fs::rename(&enviado, &local).is_err() {
+                let copia = fs::copy(&enviado, &local);
+                let _ = fs::remove_file(&enviado);
+                copia?;
+            }
+        } else {
+            let dados = STANDARD
+                .decode(despacho::texto(pedido, "arquivo")?)
+                .map_err(|_| Erro::valor("O arquivo enviado é inválido."))?;
+            fs::write(&local, dados)?;
+        }
+        // A planilha pode ser .xlsx, .xls, .ods ou CSV, e o pedido não diz qual: vale o conteúdo.
+        if campo == "origem" {
+            let mut inicio = Vec::new();
+            fs::File::open(&local)?.take(256).read_to_end(&mut inicio)?;
+            let certo = local.with_extension(crate::planilha::extensao_pelo_conteudo(&inicio));
+            if certo != local {
+                fs::rename(&local, &certo)?;
+                local = certo;
+            }
+        }
         args[campo] = caminho_json(&local);
     }
     let saida = destino
@@ -315,6 +340,16 @@ pub(crate) fn executar(sessao: u32, dispositivo: &str, pedido: &Value, avisar: d
     Ok(json!({"ok": {"valor": valor, "arquivo": arquivo}}))
 }
 
+/// Os parâmetros de um pedido grande, que chegaram aos pedaços (JSON).
+fn parametros_enviados(ficha: &str, dono: &Dono) -> Res<Option<Value>> {
+    let caminho = transferencias::tirar_envio(ficha, dono)?;
+    let lido = fs::read(&caminho);
+    let _ = fs::remove_file(&caminho);
+    let valor: Value =
+        serde_json::from_slice(&lido?).map_err(|_| Erro::valor("Os dados enviados estão incompletos. Tente de novo."))?;
+    Ok(Some(valor))
+}
+
 /// Os pedidos das transferências por ficha (o computador busca o arquivo gerado). Nulo: não é
 /// uma delas.
 fn transferencia(metodo: &str, args: &Value, dono: &Dono) -> Res<Option<Value>> {
@@ -329,6 +364,20 @@ fn transferencia(metodo: &str, args: &Value, dono: &Dono) -> Res<Option<Value>> 
             json!({"dados": STANDARD.encode(dados), "tamanho": total})
         }
         "transferencia.fim" => json!(transferencias::encerrar(ficha()?, dono, "concluida")),
+        // Envio aos pedaços (arquivo ou pedido grande): a ficha, depois cada pedaço em ordem.
+        "transferencia.preparar_envio" => {
+            transferencias::conferir_espaco()?;
+            let total = args["total"].as_u64().unwrap_or(0);
+            json!({"ficha": transferencias::criar_envio_de(total, dono.clone())?})
+        }
+        "transferencia.enviar" => {
+            let inicio = args["inicio"].as_u64().unwrap_or(0);
+            let dados = STANDARD
+                .decode(despacho::texto(args, "dados")?)
+                .map_err(|_| Erro::valor("Pedaço do arquivo inválido."))?;
+            let (recebido, total) = transferencias::gravar_envio(ficha()?, dono, inicio, &dados)?;
+            json!({"recebido": recebido, "total": total})
+        }
         "transferencia.cancelar" => json!(transferencias::encerrar(ficha()?, dono, "cancelada")),
         // O Baiacu pelo navegador junta os relatórios ao .zip das notas aqui, num .zip só (a
         // página não grava no disco do computador). Sem `base`, o .zip começa vazio.
@@ -451,6 +500,8 @@ fn permitido(metodo: &str) -> bool {
             // não alcança o gov.br (CORS) e pede ao servidor.
             | "noticias.buscar"
             | "noticias.ler"
+            // A nota é montada aqui: vale a hora deste computador, e não a de quem pediu.
+            | "relogio.conferir"
             // O que o Modo Cliente do Windows faz no próprio computador e o núcleo do navegador
             // (despacho_local.rs) não tem: valores fixos que a página lê uma vez ao entrar e
             // conferências feitas no clique. Nenhuma toca o banco de outro operador.
@@ -472,6 +523,10 @@ fn permitido(metodo: &str) -> bool {
             | "backup.tamanhos"
             | "backup.em_andamento"
             | "catalogo.atualizar_tabelas"
+            | "redutor.situacao"
+            | "redutor.atualizar"
+            | "redutor.definir_oficial"
+            | "redutor.disponivel"
             | "catalogo.situacao_tabelas"
             | "catalogo.escolher_versao"
             | "catalogo.tabelas_em_uso"
@@ -576,6 +631,8 @@ fn permitido(metodo: &str) -> bool {
             | "correio.enviar_nfse"
             | "emissao.preview"
             | "emissao.aliquota_municipal"
+            | "emissao.estimar_ibs_cbs"
+            | "emissao.total_estimado"
             | "emissao.enqueue_pendente"
             | "emissao.arquivar_dps_descartada"
             | "emissao.emitir"
@@ -588,6 +645,7 @@ fn permitido(metodo: &str) -> bool {
             | "emissao.conferir_status_cancelado"
             | "emissao.reenviar_pendente"
             | "emissao.conferir_numeracao"
+            | "emissao.pular_numeros_usados"
             | "emissao.subst_pairs"
             | "lotes.avisos_tributacao"
             | "lotes.config_aviso"
@@ -607,5 +665,88 @@ fn permitido(metodo: &str) -> bool {
             | "lotes.retransmitir"
             | "lotes.repetido_intervalo"
             | "nucleo.cancelar"
+            // Pagamentos: conferido e gravado aqui, numa transação só. Dois computadores não recebem a mesma
+            // parcela nem gastam o mesmo crédito (ver pagamentos.rs).
+            | "pagamentos.listar"
+            | "pagamentos.historico"
+            | "pagamentos.conta_da_nota"
+            | "pagamentos.salvar_mes"
+            | "pagamentos.salvar_conta"
+            | "pagamentos.cancelar_conta"
+            | "pagamentos.reabrir_conta"
+            | "pagamentos.excluir_conta"
+            | "pagamentos.resolver_pendencia"
+            | "pagamentos.salvar_registro"
+            | "pagamentos.renomear_lancamento"
+            | "pagamentos.estornar_pagamento"
+            | "pagamentos.incluir_credito"
+            | "pagamentos.descontar_credito"
     )
+}
+
+/// A operação pode ter mudado os pagamentos do prestador: os outros computadores com a tela aberta
+/// recarregam.
+pub(super) fn muda_pagamentos(metodo: &str, resposta: &Value) -> bool {
+    let deu_certo = resposta.get("ok").is_some();
+    match metodo {
+        "pagamentos.listar" | "pagamentos.historico" | "pagamentos.conta_da_nota" => false,
+        // Com pagamento vinculado, a nota emitida ou em contingência (que volta como erro) já entrou.
+        "emissao.emitir" => ["/ok/valor/pagamentos", "/erro/dados/pagamentos"]
+            .iter()
+            .any(|onde| resposta.pointer(onde).is_some_and(|v| !v.is_null())),
+        // A recusa da SEFIN também muda: os pagamentos vão para PENDÊNCIAS.
+        "emissao.reenviar_pendente" | "emissao.cancelar_pendente" => true,
+        "emissao.cancelar_nfse" | "emissao.marcar_substituida" | "cadastro.save_servico"
+        | "cadastro.delete_servico" | "cadastro.rename_tomador" => deu_certo,
+        _ => deu_certo && metodo.starts_with("pagamentos."),
+    }
+}
+
+#[cfg(test)]
+mod testes_pagamentos {
+    use super::{muda_pagamentos, permitido};
+    use serde_json::json;
+
+    /// Todo método de Pagamentos passa pelo servidor; o que grava avisa os outros computadores e aparece nas
+    /// operações do painel.
+    #[test]
+    fn pagamentos_passam_pelo_servidor() {
+        let certo = json!({"ok": {"valor": {}}});
+        let recusado = json!({"erro": {"msg": "O saldo mudou."}});
+        for (metodo, grava) in [
+            ("listar", false),
+            ("historico", false),
+            ("conta_da_nota", false),
+            ("salvar_mes", true),
+            ("salvar_conta", true),
+            ("cancelar_conta", true),
+            ("reabrir_conta", true),
+            ("excluir_conta", true),
+            ("resolver_pendencia", true),
+            ("salvar_registro", true),
+            ("renomear_lancamento", true),
+            ("estornar_pagamento", true),
+            ("incluir_credito", true),
+            ("descontar_credito", true),
+        ] {
+            let metodo = format!("pagamentos.{metodo}");
+            assert!(permitido(&metodo), "{metodo}");
+            assert_eq!(muda_pagamentos(&metodo, &certo), grava, "{metodo}");
+            assert!(!muda_pagamentos(&metodo, &recusado), "{metodo}");
+            assert_eq!(crate::servidor_operacoes::rotulo(&metodo).is_some(), grava, "{metodo}");
+        }
+        assert!(!permitido("pagamentos.inventado"));
+    }
+
+    #[test]
+    fn a_emissao_so_avisa_quando_tem_pagamento() {
+        let emitir = |resposta| muda_pagamentos("emissao.emitir", &resposta);
+        assert!(!emitir(json!({"ok": {"valor": {"official_nfse": {}}}})));
+        assert!(!emitir(json!({"ok": {"valor": {"pagamentos": null}}})));
+        assert!(emitir(json!({"ok": {"valor": {"pagamentos": {"conta": 1}}}})));
+        // Em contingência a emissão volta como erro, com os pagamentos já na conta.
+        assert!(emitir(json!({"erro": {"dados": {"pagamentos": {"conta": 1}}}})));
+        assert!(muda_pagamentos("emissao.reenviar_pendente", &json!({"erro": {}})));
+        assert!(!muda_pagamentos("emissao.cancelar_nfse", &json!({"erro": {}})));
+    }
 }

@@ -450,6 +450,7 @@ class ConsultarState extends State<TelaConsultar>
           if (automatico && e is ErroNucleo && e.tipo == 'DpsNaoLocalizada') {
             continue;
           }
+          app.avisarPendencias(e);
           falhas.add('nº ${p['n_dps']}: $e');
           registrar(
             'Reenvio do pendente nº ${p['n_dps']} falhou (prestador=$prest): $e',
@@ -514,6 +515,7 @@ class ConsultarState extends State<TelaConsultar>
           nivel: 'error',
         );
         app.toast('Reenvio falhou: $e', erro: true);
+        app.avisarPendencias(e);
         _refazerAvisoFila();
         if (app.prestador == prest && app.navAtual == 2) carregarPagina();
         return;
@@ -580,7 +582,7 @@ class ConsultarState extends State<TelaConsultar>
           ),
           Botao(
             'Cancelar envio',
-            icone: Icons.delete_forever,
+            icone: Icones.excluir,
             cor: Colors.white,
             fundo: Colors.red.shade700,
             aoClicar: () {
@@ -674,6 +676,7 @@ class ConsultarState extends State<TelaConsultar>
           default:
             app.toast('Esta DPS já saiu da fila de envio.');
         }
+        app.avisarPendencias(info);
       } catch (e) {
         app.toast('$e', erro: true);
       }
@@ -872,7 +875,7 @@ class ConsultarState extends State<TelaConsultar>
           [
             CampoTexto(
               controle: busca,
-              rotulo: 'Buscar empresa',
+              rotulo: 'Pesquisar empresa',
               largura: TamanhosConsultar.campoBuscarEmpresa.largura,
               iconePrefixo: const Icon(Icons.search),
               aoMudar: (_) => d.atualizar(),
@@ -1739,54 +1742,12 @@ class ConsultarState extends State<TelaConsultar>
 
   // ---- ações de cada nota -------------------------------------------------------------------- //
   /// Salva uma cópia do XML oficial (lido do banco de notas) num local escolhido.
-  Future<void> _baixarXml(Map<String, dynamic> rec) async {
-    if (!await app.autorizarAcao('consultar.xml')) return;
-    final nome = _ou(rec['chave'], _ou(rec['nNFSe'], 'nfse'));
-    String? destino;
-    try {
-      destino = await salvarArquivo(
-        titulo: 'Baixar XML da NFS-e',
-        nome: '$nome.xml',
-        extensoes: const ['xml'],
-      );
-    } catch (e) {
-      app.toast('Não foi possível abrir o diálogo: $e', erro: true);
-      return;
-    }
-    if (destino == null || destino.isEmpty) return;
-    // Se o usuário renomeou o arquivo na janela do Windows, o nome pode vir SEM a extensão.
-    if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
-    final numero = _ou(rec['nNFSe'], '?');
-    final dest = destino;
-    final dono = app.prestador;
-    Future<void> gravar() async {
-      try {
-        final b64 = await agora<String>('cofre.xml_por_chave', {
-          'dono': dono,
-          'chave': rec['chave'],
-        });
-        await gravarArquivoEscolhido(dest, base64Decode(b64));
-        app.toast(
-          'XML da NFS-e nº $numero (${rec['ambiente_label']}) salvo em: $dest',
-        );
-      } catch (e) {
-        final id = notaComXmlIlegivel(e);
-        if (id != null) {
-          oferecerRebusca(
-            app,
-            dono: dono,
-            notaId: id,
-            rotulo: 'NFS-e nº $numero',
-            aoRecuperar: gravar,
-          );
-          return;
-        }
-        app.toast('Falha ao salvar XML da NFS-e nº $numero: $e', erro: true);
-      }
-    }
-
-    await gravar();
-  }
+  Future<void> _baixarXml(Map<String, dynamic> rec) => baixarXmlDaNota(
+    app,
+    chave: _ou(rec['chave'], ''),
+    numero: _ou(rec['nNFSe'], '?'),
+    ambiente: '${rec['ambiente_label'] ?? ''}',
+  );
 
   // ---- estorno (cancelamento) de NFS-e --------------------------------------------------------- //
   Future<void> _estornar(Map<String, dynamic> rec) async {
@@ -2027,6 +1988,7 @@ class ConsultarState extends State<TelaConsultar>
         );
         return;
       }
+      app.avisarPendencias(res);
       if (res['ok'] == true) {
         registrar('NFS-e nº $n CANCELADA com sucesso');
         final aviso = (res['aviso'] as String?) ?? '';
@@ -2883,6 +2845,58 @@ class ConsultarState extends State<TelaConsultar>
   }
 }
 
+/// Baixa o XML autorizado da nota (do banco de notas) para onde a pessoa escolher: a Consulta e
+/// o resultado da emissão. [numero] e [ambiente] identificam a nota no aviso.
+Future<void> baixarXmlDaNota(
+  App app, {
+  required String chave,
+  required String numero,
+  String ambiente = '',
+}) async {
+  if (!await app.autorizarAcao('consultar.xml')) return;
+  final nome = chave.isNotEmpty ? chave : (numero == '?' ? 'nfse' : numero);
+  String? destino;
+  try {
+    destino = await salvarArquivo(
+      titulo: 'Baixar XML da NFS-e',
+      nome: '$nome.xml',
+      extensoes: const ['xml'],
+    );
+  } catch (e) {
+    app.toast('Não foi possível abrir o diálogo: $e', erro: true);
+    return;
+  }
+  if (destino == null || destino.isEmpty) return;
+  // Se o usuário renomeou o arquivo na janela do Windows, o nome pode vir SEM a extensão.
+  if (!destino.toLowerCase().endsWith('.xml')) destino += '.xml';
+  final dest = destino;
+  final dono = app.prestador;
+  final onde = ambiente.isEmpty ? '' : ' ($ambiente)';
+  Future<void> gravar() async {
+    registrar('Baixar XML: gravando o XML da NFS-e nº $numero$onde.');
+    try {
+      final b64 = await agora<String>('cofre.xml_por_chave', {'dono': dono, 'chave': chave});
+      await gravarArquivoEscolhido(dest, base64Decode(b64));
+      app.toast('XML da NFS-e nº $numero$onde salvo em: $dest');
+    } catch (e) {
+      final id = notaComXmlIlegivel(e);
+      if (id != null) {
+        oferecerRebusca(
+          app,
+          dono: dono,
+          notaId: id,
+          rotulo: 'NFS-e nº $numero',
+          aoRecuperar: gravar,
+        );
+        return;
+      }
+      app.toast('Falha ao salvar XML da NFS-e nº $numero: $e', erro: true);
+    }
+  }
+
+  await gravar();
+}
+
 /// Abre a DANFSe da nota. O PDF não é guardado: é gerado na hora, sem rede, a partir do XML
 /// autorizado que está no banco de notas (já com a marca d'água de cancelada/substituída
 /// quando for o caso), num arquivo temporário. [rotulo] identifica a nota no Registro.
@@ -2898,6 +2912,7 @@ void abrirDanfse(App app, String chave, {String rotulo = ''}) {
       ? 'NFS-e de chave …${chave.length > 8 ? chave.substring(chave.length - 8) : chave}'
       : rotulo;
   final prest = app.prestador;
+  registrar('DANFSe: gerando a da $nome.');
   app.emSegundoPlano(() async {
     String pdf;
     try {
@@ -2921,6 +2936,7 @@ void abrirDanfse(App app, String chave, {String rotulo = ''}) {
       app.toast('Não foi possível gerar a DANFSe da $nome: $e', erro: true);
       return;
     }
+    registrar('DANFSe: a da $nome foi gerada e aberta no visualizador de PDF.');
     abrirCaminho(app, pdf);
   });
 }

@@ -256,7 +256,7 @@ class _ListaOperacoesState extends State<ListaOperacoes> {
           ),
         ),
       ],
-      espaco: 12,
+      espaco: Medida.espacoEntreCampos,
       idLayout: 'Grupo.painel_servidor.operacao',
     );
   }

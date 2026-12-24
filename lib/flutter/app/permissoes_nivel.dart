@@ -90,7 +90,7 @@ Future<void> abrirPermissoesNivel(App app) async {
   }
 
   var valores = Map<String, int>.of(Permissoes.niveis);
-  final indice = _BuscaPermissoes(Permissoes.regras);
+  final indice = _BuscaPermissoes(Permissoes.regras.where(_existeAqui));
   final todos = indice.filtrar(const []);
   var resultados = todos;
   var modulosVisiveis = [for (final modulo in todos.keys) (modulo, 0)];
@@ -348,7 +348,7 @@ Future<void> abrirPermissoesNivel(App app) async {
             const SizedBox(height: 12),
             CampoTexto(
               controle: busca,
-              rotulo: 'Buscar módulo ou ação',
+              rotulo: 'Pesquisar módulo ou ação',
               iconePrefixo: const Icon(Icons.search),
               expandir: true,
               aoMudar: (_) => aoVivo.tecla(filtrar, viva: () => d.aberto), idLayout: 'Campo.permissoes_nivel.busca',
@@ -468,3 +468,11 @@ Future<void> abrirPermissoesNivel(App app) async {
   d.aoDescartar(aoVivo.cancelar);
   app.mostrarDialogo(d);
 }
+
+/// O que um Baiacu Server até a 1.1.1.2 não tem ([App.pagamentosDisponiveis]). Conectada a ele, a árvore
+/// não mostra: o nível ficaria configurado para algo que não aparece.
+const _dePagamentos = {'pagamentos', 'emitir.data_emissao', 'emitir.vincular_pagamento'};
+
+bool _existeAqui(RegraPermissao regra) =>
+    App.pagamentosDisponiveis ||
+    !(_dePagamentos.contains(regra.id) || _dePagamentos.contains(regra.pai));

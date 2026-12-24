@@ -15,7 +15,8 @@
     "fixo": false,
     "metodos": [
       "emissao.preview",
-      "emissao.aliquota_municipal"
+      "emissao.aliquota_municipal",
+      "emissao.estimar_ibs_cbs"
     ]
   },
   {
@@ -26,6 +27,7 @@
     "fixo": false,
     "metodos": [
       "emissao.emitir",
+      "emissao.pular_numeros_usados",
       "emissao.enqueue_pendente",
       "cofre.guardar_emitida",
       "emissao.arquivar_dps_descartada"
@@ -62,6 +64,25 @@
     "padrao": 1,
     "fixo": false,
     "metodos": []
+  },
+  {
+    "id": "emitir.data_emissao",
+    "rotulo": "Alterar a data de emissão",
+    "pai": "emitir",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": []
+  },
+  {
+    "id": "emitir.vincular_pagamento",
+    "rotulo": "Vincular pagamento",
+    "pai": "emitir",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.conta_da_nota",
+      "emissao.total_estimado"
+    ]
   },
   {
     "id": "clientes",
@@ -349,6 +370,72 @@
     ]
   },
   {
+    "id": "pagamentos",
+    "rotulo": "Pagamentos",
+    "pai": "",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": []
+  },
+  {
+    "id": "pagamentos.consultar",
+    "rotulo": "Consultar contas e pagamentos",
+    "pai": "pagamentos",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.listar",
+      "pagamentos.historico"
+    ]
+  },
+  {
+    "id": "pagamentos.lancar",
+    "rotulo": "Criar e editar contas, lançamentos e créditos",
+    "pai": "pagamentos",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.salvar_mes",
+      "pagamentos.salvar_registro",
+      "pagamentos.renomear_lancamento",
+      "pagamentos.salvar_conta",
+      "pagamentos.incluir_credito"
+    ]
+  },
+  {
+    "id": "pagamentos.receber",
+    "rotulo": "Dar baixa e estornar pagamentos",
+    "pai": "pagamentos",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.estornar_pagamento"
+    ]
+  },
+  {
+    "id": "pagamentos.pendencias",
+    "rotulo": "Resolver pendências de notas canceladas",
+    "pai": "pagamentos",
+    "padrao": 2,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.resolver_pendencia"
+    ]
+  },
+  {
+    "id": "pagamentos.excluir",
+    "rotulo": "Cancelar e excluir lançamentos e contas, e descontar crédito",
+    "pai": "pagamentos",
+    "padrao": 3,
+    "fixo": false,
+    "metodos": [
+      "pagamentos.cancelar_conta",
+      "pagamentos.reabrir_conta",
+      "pagamentos.excluir_conta",
+      "pagamentos.descontar_credito"
+    ]
+  },
+  {
     "id": "config",
     "rotulo": "Configurações",
     "pai": "",
@@ -590,7 +677,9 @@
     "padrao": 3,
     "fixo": false,
     "metodos": [
-      "catalogo.atualizar_tabelas"
+      "catalogo.atualizar_tabelas",
+      "redutor.atualizar",
+      "redutor.definir_oficial"
     ]
   },
   {

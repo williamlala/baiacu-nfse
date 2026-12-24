@@ -169,7 +169,7 @@ class CartaoDialogo extends StatelessWidget {
       if (esquerda != null || acoes.isNotEmpty) {
         final direita = lin(
           acoes,
-          espaco: 8,
+          espaco: Medida.espacoEntreCampos,
           quebra: true,
           principal: d.alinhamentoAcoes,
           idLayout: 'Grupo.dialogo.lin.2',
@@ -181,7 +181,7 @@ class CartaoDialogo extends StatelessWidget {
               child: esquerda == null
                   ? direita
                   : Row(
-                      spacing: 8,
+                      spacing: Medida.espacoEntreCampos,
                       children: [
                         esquerda,
                         Expanded(child: direita),

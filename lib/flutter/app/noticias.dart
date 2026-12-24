@@ -805,7 +805,7 @@ class _LinhaNoticiaState extends State<_LinhaNoticia> {
             idLayout: 'Noticias.linha.ponto',
           ),
         ],
-        espaco: 12,
+        espaco: Medida.espacoEntreCampos,
         cruzado: CrossAxisAlignment.start,
         idLayout: 'Grupo.noticias.lin.linha',
       ),
@@ -888,7 +888,7 @@ class _PreviaNoticia extends StatelessWidget {
             ),
             if (n.documento)
               corpo(
-                'Arquivo publicado no portal da NFS-e (leiaute, esquema XSD, manual ou Nota Técnica).',
+                'Arquivo publicado no portal da NFS-e (layout, esquema XSD, manual ou Nota Técnica).',
               )
             else
               FutureBuilder<Map<String, dynamic>>(
@@ -1132,7 +1132,7 @@ class _LeitorNoticiaState extends State<_LeitorNoticia> {
         [
           dados,
           Tx(
-            'Arquivo publicado no portal da NFS-e (leiaute, esquema XSD, manual ou Nota Técnica). Use "Abrir no gov.br" para ver e baixar.',
+            'Arquivo publicado no portal da NFS-e (layout, esquema XSD, manual ou Nota Técnica). Use "Abrir no gov.br" para ver e baixar.',
             tam: Letra.texto,
             cor: esquema.onSurfaceVariant,
             idLayout: 'Noticias.leitor.documento',

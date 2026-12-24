@@ -43,14 +43,6 @@
     "TamanhosTributosEmissao.campoRotulo": {
       "largura": 440.0
     },
-    "TamanhosTributosEmissao.campoCTribMun": {
-      "largura": 165.0
-    },
-    "TamanhosTributosEmissao.campoLocalDePrestacaoCMun": {
-      "largura": 165.0,
-      "texto": "Local prestação (cMun)",
-      "oculto": false
-    },
     "TamanhosEmitir.rotuloT:Situação tributária": {
       "tamanhoFonte": 13.0
     },
@@ -60,37 +52,21 @@
     "TamanhosEmitir.rotuloT:Cálculo próprio de PIS/COFINS": {
       "tamanhoFonte": 13.0
     },
-    "TamanhosEmitir.rotuloT:Retenções (IRRF / Contribuições Sociais)": {
-      "tamanhoFonte": 13.0,
-      "texto": "Retenções de IRRF/Contribuições Sociais",
-      "oculto": false
+    "TamanhosEmitir.rotuloT:Retenções de IRRF/Contribuições Sociais": {
+      "tamanhoFonte": 13.0
     },
-    "TamanhosEmitir.rotuloT:Totais aproximados dos tributos (Lei 12.741)": {
-      "tamanhoFonte": 13.0,
-      "texto": "Totais aproximados dos tributos",
-      "oculto": false
-    },
-    "TamanhosTributosEmissao.campoSituacaoTributariaDoPISCOFINSCST": {
-      "largura": 450.0
-    },
-    "TamanhosTributosEmissao.campoTipoDeRetencaoDoPISCOFINSCSLL": {
-      "largura": 250.0
+    "TamanhosEmitir.rotuloT:Totais aproximados dos tributos": {
+      "tamanhoFonte": 13.0
     },
     "Grupo.emitir.lin.6": {},
     "Grupo.emitir.lin.5": {},
     "TamanhosTributosEmissao.campoDestinatarioEOProprioAdquirente": {
       "largura": 300.0
     },
-    "TamanhosTributosEmissao.campoSituacaoTributariaIBSCBSCST": {
-      "largura": 250.0
-    },
     "Grupo.emitir.lin.10": {},
     "Grupo.emitir.lin.7": {},
     "TamanhosTributosEmissao.campoIndicadorDaOperacaoCIndOp": {
       "largura": 450.0
-    },
-    "TamanhosTributosEmissao.campoClassificacaoTributariaIBSCBS": {
-      "largura": 300.0
     },
     "Grupo.emitir.lin.12": {},
     "Grupo.emitir.lin.11": {},
@@ -131,41 +107,6 @@
     },
     "TamanhosDadosCliente.campoGrupo": {
       "largura": 245.0
-    },
-    "TamanhosServicosTributos.campoLocalPrestacaoCMun": {
-      "largura": 165.0
-    },
-    "TamanhosDadosCliente.campoCMunIBGE": {
-      "texto": "Cód. Muni. (cMun)",
-      "oculto": false
-    },
-    "TamanhosServicosTributos.campoCTribMun": {
-      "texto": "Cód. Tribut. Mun. (cTribMun)",
-      "oculto": false,
-      "largura": 165.0
-    },
-    "TamanhosServicosTributos.campoDescricaoDoServico": {
-      "largura": 700.0
-    },
-    "TamanhosServicosTributos.campoSituacaoTributariaDoPISCOFINSCST": {
-      "largura": 380.0
-    },
-    "TamanhosServicosTributos.campoTipoDeRetencaoDoPISCOFINSCSLL": {
-      "largura": 310.0
-    },
-    "TamanhosServicosTributos.campoDestinatarioEOProprioAdquirente": {
-      "largura": 300.0
-    },
-    "TamanhosServicosTributos.campoSituacaoTributariaIBSCBSCST": {
-      "largura": 620.0
-    },
-    "TamanhosDadosCliente.rotuloT:Retenções (IRRF / Contribuições Sociais)": {
-      "texto": "Retenções de IRRF/Contribuições Sociais",
-      "oculto": false
-    },
-    "TamanhosDadosCliente.rotuloT:Totais aproximados dos tributos (Lei 12.741)": {
-      "texto": "Totais aproximados dos tributos",
-      "oculto": false
     },
     "TamanhosServicosTributos.rotuloOValorDoServicoEInformadoNaTela": {
       "oculto": true
@@ -446,9 +387,6 @@
     "Lotes.coluna.acoes": {
       "largura": 150.0
     },
-    "Emitir.competencia": {
-      "largura": 170.0
-    },
     "Lotes.valor.competencia": {
       "altura": 32.0
     },
@@ -513,6 +451,23 @@
     },
     "TamanhosPrestadores.rotuloResumoReceita": {
       "negrito": true
+    },
+    "Vencimento.abrirConfiguracao": {
+      "largura": 140.0
+    },
+    "Vencimento.meses": {
+      "largura": 300.0
+    },
+    "Grupo.cliente_form.lin.5": {
+      "largura": 730.0,
+      "espaco": 10.0
+    },
+    "Grupo.cliente_form.lin.6": {
+      "largura": 730.0,
+      "espaco": 10.0
+    },
+    "Grupo.cliente_form.lin.2": {
+      "espaco": 10.0
     }
   }
 }

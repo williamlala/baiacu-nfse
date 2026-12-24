@@ -67,6 +67,10 @@ class Nucleo {
   /// Identidade da base do servidor em que o modo cliente entrou (nula fora dele).
   static String? baseServidor;
 
+  /// O que ele oferece além do que os servidores até a 1.1.1.2 tinham (`recursos` da identidade): a tela
+  /// esconde o que ele não diz que tem.
+  static Set<String> recursosServidor = const {};
+
   static const _locaisComAutorizacao = {
     'atualizacao.configurar',
     'atualizacao.verificar',

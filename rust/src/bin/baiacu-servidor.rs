@@ -24,6 +24,8 @@ mod config;
 mod database;
 #[path = "servidor/motor.rs"]
 mod motor;
+#[path = "servidor/relogio.rs"]
+mod relogio;
 #[path = "servidor/web.rs"]
 mod web;
 #[cfg(target_os = "linux")]

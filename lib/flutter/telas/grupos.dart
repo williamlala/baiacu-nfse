@@ -82,7 +82,7 @@ Future<void> abrirGrupos(App app) async {
               ),
             ),
             BotaoIcone(
-              Icons.edit,
+              Icones.editar,
               dica: 'Renomear',
               desabilitado: !editavel,
               cursorTravado: true,
@@ -92,7 +92,7 @@ Future<void> abrirGrupos(App app) async {
               idLayout: 'TamanhosGrupos.botaoRenomear',
             ),
             BotaoIcone(
-              Icons.delete,
+              Icones.excluir,
               cor: Colors.red.shade400,
               dica: 'Remover',
               desabilitado: !editavel,
@@ -157,7 +157,7 @@ Future<void> abrirGrupos(App app) async {
     acoes: (_) => [
       Botao(
         'Adicionar grupo',
-        icone: Icons.add,
+        icone: Icones.incluir,
         aoClicar: () => _adicionar(app, p, refazer),
         largura: TamanhosGrupos.botaoAdicionarGrupo.largura,
         altura: TamanhosGrupos.botaoAdicionarGrupo.altura,
@@ -166,7 +166,7 @@ Future<void> abrirGrupos(App app) async {
       if (!editavel && grupos.isNotEmpty)
         Botao.contorno(
           'Editar',
-          icone: Icons.edit,
+          icone: Icones.editar,
           aoClicar: () => app.exigirPermissao('clientes.grupos', () {
             editavel = true;
             d.atualizar();
@@ -247,7 +247,7 @@ void _adicionar(App app, String prestador, VoidCallback refazer) {
       ),
       Botao(
         'Adicionar',
-        icone: Icons.add,
+        icone: Icones.incluir,
         aoClicar: salvar,
         largura: TamanhosGrupos.botaoAdicionar.largura,
         altura: TamanhosGrupos.botaoAdicionar.altura,

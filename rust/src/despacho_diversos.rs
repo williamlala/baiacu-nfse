@@ -27,8 +27,17 @@ pub fn executar(metodo: &str, a: &Value, avisar: crate::despacho::Avisar) -> Opt
         // ---- notícias do portal da NFS-e (só leitura, no processo da tela) ----------------- //
         "noticias.buscar" => crate::noticias::buscar(),
         "noticias.ler" => (|| crate::noticias::ler(texto(a, "link")?))(),
+        // ---- data e hora do computador que monta a nota (só leitura) ---------------------- //
+        "relogio.conferir" => Ok(crate::relogio::conferir()),
         // ---- tabelas tributárias oficiais ------------------------------------------------ //
         "catalogo.atualizar_tabelas" => crate::catalogo::atualizar_tabelas(avisar),
+        // ---- redutor social da locação (IPCA e o que já foi usado no mês) ---------------- //
+        "redutor.situacao" => crate::redutor_social::situacao(),
+        "redutor.atualizar" => crate::redutor_social::atualizar_agora(),
+        "redutor.definir_oficial" => {
+            (|| crate::redutor_social::definir_oficial(texto(a, "mes")?, texto_ou(a, "valor", "")))()
+        }
+        "redutor.disponivel" => crate::redutor_social::disponivel(a),
         // ---- atualização --------------------------------------------------------------- //
         "atualizacao.estado" => crate::atualizacao::estado(),
         "atualizacao.configurar" => crate::atualizacao::configurar(

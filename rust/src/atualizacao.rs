@@ -43,7 +43,7 @@ use crate::erro::{Erro, Res};
 use crate::rede::{Sessao, Tempo};
 
 /// Versão deste programa. `compilar_exe.py` confere que é a mesma do `pubspec.yaml`.
-pub const VERSAO: &str = "1.1.1.2";
+pub const VERSAO: &str = "1.1.1.3";
 /// Versão mínima do instalador para esta versão funcionar por inteiro. Uma instalação cujo último
 /// instalador é anterior (ou que veio pelo botão de uma versão sem o registro, como a 1.0.0.7)
 /// pede, uma vez, para concluir a atualização pelo instalador. `compilar_exe.py` grava este
@@ -57,7 +57,7 @@ pub const NOME_EXE: &str = "Baiacu NFS-e.exe";
 /// Pasta (sob a raiz) onde a versão nova é baixada e preparada.
 const PASTA: &str = "atualizacao";
 const CHAVE_META: &str = "atualizacao";
-const IDENTIFICACAO: &str = "Baiacu-NFS-e (atualizacao)";
+const IDENTIFICACAO: &str = "Baiacu NFS-e (atualizacao)";
 /// Intervalos da procura automática que o usuário pode escolher (horas). 0 = só ao abrir o
 /// programa: a cada login, sem procurar de novo com o programa aberto.
 pub const OPCOES_INTERVALO: [u32; 4] = [0, 1, 6, 24];

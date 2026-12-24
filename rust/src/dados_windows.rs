@@ -144,6 +144,8 @@ pub(crate) fn metodo_local(metodo: &str) -> bool {
                 | "nucleo.raiz"
                 | "noticias.buscar"
                 | "noticias.ler"
+                // O serviço de dados fica neste mesmo computador: o relógio é um só.
+                | "relogio.conferir"
                 | "pdf.abrir_no_leitor"
                 | "pdf.aquecer_danfse"
                 | "cofre.limpar_temporarios"

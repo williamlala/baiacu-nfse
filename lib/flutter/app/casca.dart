@@ -13,7 +13,7 @@ import '../kit/flet.dart';
 import '../kit/formatos.dart' show diaBr;
 import '../kit/tabela.dart' show estiloBotaoDaLinha;
 import '../tema.dart';
-import '../telas/cliente_form.dart' show aquecerMunicipios;
+import '../telas/municipios.dart' show aquecerMunicipios;
 import '../telas/cofre.dart';
 import '../telas/clientes.dart';
 import '../telas/config.dart';
@@ -21,6 +21,7 @@ import '../telas/consultar.dart';
 import '../telas/dashboard.dart';
 import '../telas/emitir.dart';
 import '../telas/lotes.dart';
+import '../telas/pagamentos.dart';
 import 'ajuda.dart';
 import 'app.dart';
 import 'atualizacao.dart';
@@ -30,6 +31,7 @@ import 'menu_usuario.dart';
 import 'noticias.dart';
 import 'prestador_novo.dart';
 import 'registros.dart';
+import 'relogio.dart';
 import 'usuarios.dart';
 
 class Casca extends StatefulWidget {
@@ -107,6 +109,9 @@ class _CascaState extends State<Casca> {
       }
 
       app.agendar(const Duration(seconds: 3), certificados);
+      // Data e hora: a nota leva as do relógio de quem a monta. Confere ao entrar e de hora em
+      // hora; com o relógio errado, a faixa avisa.
+      app.relogio.iniciar();
       // Backup automático: confere de tempos em tempos e só roda vencido e com o programa
       // parado (no Modo Cliente, não roda: os bancos são do servidor).
       void backup() {
@@ -285,9 +290,13 @@ class _CascaState extends State<Casca> {
       ]),
       ValueListenableBuilder<int>(
         valueListenable: app.tiqueCasca,
-        builder: (context, _, _) =>
-            app.prestador.isEmpty ? const SizedBox.shrink() : _faixaAmbiente(),
+        builder: (context, _, _) => app.prestador.isEmpty
+            ? const SizedBox.shrink()
+            : app.faixaLisa
+            ? _faixaLisa()
+            : _faixaAmbiente(),
       ),
+      FaixaRelogio(app: app),
       ValueListenableBuilder<int>(
         valueListenable: app.tiqueCertificados,
         builder: (context, _, _) => app.avisoCertificado
@@ -324,6 +333,17 @@ class _CascaState extends State<Casca> {
       child: _faixa(producao),
     );
   }
+
+  /// A faixa de produção sem o aviso: a cor do fundo um tom mais escura, e mais fina que a outra.
+  /// Acompanha a Personalização na hora, inclusive durante a edição.
+  Widget _faixaLisa() => ValueListenableBuilder<String?>(
+    valueListenable: app.fundoPrevia,
+    builder: (context, previa, _) => Ct(
+      cor: corFaixaLisa(corHex(previa ?? aparenciaAtual.fundo)),
+      altura: TamanhosNavegacao.faixaLisa.altura,
+      idLayout: TamanhosNavegacao.faixaLisa.id,
+    ),
+  );
 
   Widget _faixa(bool producao) {
     return Ct(
@@ -370,7 +390,7 @@ class _CascaState extends State<Casca> {
         child: lin(
           [
             Ico(
-              _vencido(primeiro) ? Icons.event_busy : Icons.warning_amber_rounded,
+              _vencido(primeiro) ? Icones.validade : Icons.warning_amber_rounded,
               cor: Colors.white,
               idLayout: 'Casca.faixaCertificado.icone',
             ),
@@ -506,7 +526,7 @@ Widget _linhaCertificado(BuildContext context, App app, Map<String, dynamic> c) 
   return lin(
     [
       Ico(
-        vencido ? Icons.event_busy : Icons.warning_amber_rounded,
+        vencido ? Icones.validade : Icons.warning_amber_rounded,
         cor: cor,
         idLayout: 'Casca.avisoCertificado.icone',
       ),
@@ -555,7 +575,7 @@ Widget _linhaCertificado(BuildContext context, App app, Map<String, dynamic> c) 
         idLayout: 'TamanhosAvisoCertificado.botaoAbrir',
       ),
     ],
-    espaco: 12,
+    espaco: Medida.espacoEntreCampos,
     idLayout: 'Grupo.casca.avisoCertificado.linha',
   );
 }
@@ -575,6 +595,10 @@ class _Telas extends StatelessWidget {
       TelaCofre(app: app),
       TelaLotes(app: app),
       TelaDashboard(app: app),
+      if (App.pagamentosDisponiveis)
+        TelaPagamentos(app: app)
+      else
+        const SizedBox.shrink(),
     ];
     return ValueListenableBuilder<int>(
       valueListenable: app.tiqueCasca,
@@ -654,7 +678,7 @@ class _TrilhoState extends State<_Trilho> {
         context,
         id: 'ajuda',
         selecionado: false,
-        icone: Icons.help_outline,
+        icone: Icones.ajuda,
         iconeSel: Icons.help,
         rotulo: 'Ajuda',
         tamanho: TamanhosNavegacao.rotuloAjuda,
@@ -731,13 +755,16 @@ class _TrilhoState extends State<_Trilho> {
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
     valueListenable: app.tiqueCasca,
     builder: (context, _, _) {
-      const destinos = [
+      final destinos = [
         (Icons.space_dashboard_outlined, Icons.space_dashboard, 'Dashboard'),
         (Icons.receipt_long_outlined, Icons.receipt_long, 'Emitir'),
         (Icons.library_books_outlined, Icons.library_books, 'Emitir em Lote'),
         (Icons.people_outline, Icons.people, 'Clientes'),
         (Icons.search, Icons.manage_search, 'Consultar'),
         (Icons.lock_outlined, Icons.lock, 'Cofre'),
+        // Um servidor até a 1.1.1.2 não tem (App.pagamentosDisponiveis).
+        if (App.pagamentosDisponiveis)
+          (Icons.payments_outlined, Icons.payments, 'Pagamentos'),
       ];
       // Sem prestador ativo (instalação nova, ou o último foi excluído) não há o que emitir,
       // cadastrar, consultar nem sincronizar: os quatro destinos ficam apagados e só as
@@ -799,7 +826,7 @@ class _TrilhoState extends State<_Trilho> {
       // MÃOZINHA só sobre os botões: uma camada do tamanho exato do grupo de destinos,
       // posicionada pela mesma conta do trilho, que possui o cursor e deixa os cliques e
       // o hover atravessarem.
-      return Stack(
+      final pilha = Stack(
         clipBehavior: Clip.hardEdge,
         children: [
           Container(child: trilho),
@@ -828,6 +855,16 @@ class _TrilhoState extends State<_Trilho> {
             ),
           ),
         ],
+      );
+      // Janela baixa (900×640 com um aviso no topo): com os sete destinos e o rodapé, o
+      // trilho não cabe; ele rola, na altura natural, em vez de cortar Configurações e Ajuda.
+      final alturaNatural = _topo + destinos.length * _destinoH + _destinoH * 2;
+      return LayoutBuilder(
+        builder: (context, limites) => limites.maxHeight >= alturaNatural
+            ? pilha
+            : SingleChildScrollView(
+                child: SizedBox(height: alturaNatural, child: pilha),
+              ),
       );
     },
   );

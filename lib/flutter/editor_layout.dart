@@ -11,6 +11,7 @@ import 'package:flutter/material.dart';
 import 'estilo.dart' show revisaoDoEstilo, Medida, TamanhosPrestadores;
 import 'kit/contorno_campo.dart';
 import 'arquivo_elemento.dart';
+import 'icones.dart' show Icones;
 
 bool editorLayoutAtivo = false;
 
@@ -1364,7 +1365,7 @@ class _EditorLayoutState extends State<EditorLayout> {
                     icon: Icon(
                       controle.de(controle.selecionado!).oculto
                           ? Icons.visibility
-                          : Icons.delete_outline,
+                          : Icones.excluir,
                     ),
                     label: Text(
                       controle.de(controle.selecionado!).oculto
